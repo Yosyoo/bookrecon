@@ -49,8 +49,20 @@ from pydantic import BaseModel, Field
 
 from ..config import VLMConfig
 from ..facsimile.stylesheet import infer_book_period_style, normalize_text_period_style
-from ..glyphs.font_catalog import InferredFontPalette, infer_book_font_palette_mllm
+from ..glyphs.font_catalog import (
+    InferredFontPalette,
+    discover_multiscript_catalog,
+    infer_book_font_palette_mllm,
+)
 from ..program import BookProgram
+from ..spec.book_census import (
+    WholeBookCensus,
+    build_whole_book_detail_crops,
+    build_whole_book_visual_boards,
+    probe_exemplar_period_style,
+    render_whole_book_exemplars,
+    scan_whole_book_census,
+)
 from ..spec.template import BookTemplate
 from ..typst_engine.compiler import TypstCompileResult, compile_book_typst
 from ..typst_engine.palette import BookTypstPalette, build_typst_palette
@@ -71,6 +83,7 @@ from .page_metrology import (
     _split_page_slots,
     _strip_code_fence,
 )
+from .table_builder import emit_complex_table_typst, extract_complex_table_from_scan
 
 FontRole = Literal["body", "heading", "secondary", "fangsong", "mono"]
 AlignRole = Literal["left", "center", "right"]
@@ -276,6 +289,11 @@ class HierarchicalVLMResult(BaseModel):
     total_style_violations_stripped: int
     compare_images: list[str] = Field(default_factory=list)
     page_telemetry: list[RelationalPageTelemetry] = Field(default_factory=list)
+    whole_book_census_path: str | None = None
+    whole_book_pages_scanned: int = 0
+    whole_book_total_pages: int = 0
+    spec_cache_hit: bool = False
+    tables_subinspected: int = 0
 
 
 _THEME_API_DOC = """\
@@ -298,7 +316,7 @@ LOCKED BOOK THEME API (`book_theme.typ`) — USE ONLY THESE SEMANTIC MACROS!
    - `#indent-quote[...]` — Unbordered left-indented secondary-font (Kaiti/Fangsong) blockquote (use for archival/literary block quotations WITHOUT a border box!)
    - `#quote-box[...]` — Bordered secondary-font callout/quotation box (use ONLY when a visible border box surrounds the quote!)
    - `#callout-box(title: [算法 1])[...]` — Shaded / accent-bar callout, tip, abstract, or algorithm/code box
-   - `#table-block(caption: [表 1-1 ...], note: [资料来源：...])[#table(...)]` — Locked book-wide table container (reuse prebuilt `#table(...)` verbatim inside!)
+   - `#table-block(caption: [表 1-1 ...], note: [资料来源：...])[#table(...)]` — Locked book-wide table container (reuse prebuilt `#table-block(...)` verbatim! Supports optional `size: 6.4pt, compact: true` for dense multi-table pages and `#vcell("竖排表头")` for vertical CJK column headers!)
    - `#exercise-block[...]` — Numbered exercise / answer-key list container (locked book-wide exercise font size & leading!)
    - `#uwave[子数列]` — Pure-vector baseline wavy underline
    - `#fn[Footnote text...]` — Inline footnote (auto-styled `①②③` or `123` per book spec!). Place `#fn[...]` INLINE right where the marker belongs, REPLACING literal `①`–`⑧` (NEVER keep both `①` and `#fn[...]`, NEVER dump `#fn[...]` at the bottom, NEVER repeat `①` inside `#fn[...]`)!
@@ -310,8 +328,8 @@ LOCKED BOOK THEME API (`book_theme.typ`) — USE ONLY THESE SEMANTIC MACROS!
      `#wrap-box(side: left, width: 38%, note: [Sidebar text...], beside: [ONLY lines beside box...], below: [Remaining lines returning to FULL PAGE WIDTH beneath box!])`
    - Side-by-Side Text + Prebuilt Pure-Vector Figure (put ALL lines vertically BESIDE the figure inside `[...]`; use optional `below:` ONLY for lines strictly BELOW the bottom edge of the figure!):
      `#side-figure(side: right, width: 34%, fig: "assets/fig-p0300-01.pdf", caption: [图 6-17], below: [Optional lines strictly BELOW figure...])[ALL equations & prose lines sitting BESIDE the figure!]`
-   - Two or Three Figures Side-by-Side (with aligned individual captions):
-     `#figure-row(items: ((fig: "assets/fig-p0019-01.pdf", caption: [图 1-1]), (fig: "assets/fig-p0019-02.pdf", caption: [图 1-2])))`
+   - Two or Three Figures Side-by-Side (with aligned individual captions; pass `fig-width: 55%` for compact/quad subfigures so they match scan scale!):
+     `#figure-row(fig-width: 72%, items: ((fig: "assets/fig-p0019-01.pdf", caption: [图 1-1]), (fig: "assets/fig-p0019-02.pdf", caption: [图 1-2])))`
    - Centered Standalone Figure:
      `#block-figure(fig: "assets/fig-p0300-01.pdf", width: 55%, caption: [图 6-17])`
    - 2-Column / 3-Column Sub-Items & True Multi-Column Flow:
@@ -524,6 +542,7 @@ def compile_book_theme_typst(
         f"#let BODY_LEADING = {base_lead:.2f}pt",
         f"#let PAR_SPACING = {par_spacing:.2f}pt",
         "#let IS_ODD_PAGE = true",
+        '#let FIG_SCALE_STATE = state("bookrecon-fig-scale", 1.0)',
         "",
         f'#set text(font: FONT_BODY, size: BODY_SIZE, weight: "{body_wt}", lang: "zh", region: "cn", cjk-latin-spacing: auto)',
         f"#set par(leading: BODY_LEADING, spacing: PAR_SPACING, justify: {justify_str}, first-line-indent: (amount: {spec.body_indent_em:.2f}em, all: true))",
@@ -630,16 +649,29 @@ def compile_book_theme_typst(
         "  v(0.40em)",
         "}",
         "",
-        "#let table-block(caption: none, note: none, body) = {",
-        f"  v({tbl.space_v_em:.2f}em)",
+        "#let vcell(body) = {",
+        "  set par(first-line-indent: 0pt, leading: 0.16em)",
+        "  if type(body) == str {",
+        "    align(center + horizon)[#body.clusters().join(linebreak())]",
+        "  } else {",
+        "    align(center + horizon)[#body]",
+        "  }",
+        "}",
+        "",
+        "#let table-block(caption: none, note: none, size: none, compact: false, body) = {",
+        f"  let v_sp = if compact {{ 0.22em }} else {{ {tbl.space_v_em:.2f}em }}",
+        f"  let t_sz = if size != none {{ size }} else if compact {{ {max(5.8, tbl.size_pt - 1.6):.2f}pt }} else {{ {tbl.size_pt:.2f}pt }}",
+        f"  let cap_sz = if compact {{ {max(7.2, tbl.caption_size_pt - 1.0):.2f}pt }} else {{ {tbl.caption_size_pt:.2f}pt }}",
+        f"  let nt_sz = if compact {{ {max(6.4, tbl.note_size_pt - 1.0):.2f}pt }} else {{ {tbl.note_size_pt:.2f}pt }}",
+        "  v(v_sp)",
         "  block(width: 100%, breakable: true)[",
         "    #set par(first-line-indent: 0pt)",
-        f"    #if caption != none {{ align(center)[#text(font: {_font_role_var(tbl.caption_font_role)}, weight: \"bold\", size: {tbl.caption_size_pt:.2f}pt)[#caption]]; v(0.28em) }}",
-        f"    #set text(font: {_font_role_var(tbl.font_role)}, size: {tbl.size_pt:.2f}pt)",
+        f"    #if caption != none {{ align(center)[#text(font: {_font_role_var(tbl.caption_font_role)}, weight: \"bold\", size: cap_sz)[#caption]]; v(if compact {{ 0.14em }} else {{ 0.28em }}) }}",
+        f"    #set text(font: {_font_role_var(tbl.font_role)}, size: t_sz)",
         "    #align(center)[#body]",
-        f"    #if note != none {{ v(0.25em); text(font: {_font_role_var(tbl.font_role)}, size: {tbl.note_size_pt:.2f}pt)[#note] }}",
+        f"    #if note != none {{ v(if compact {{ 0.12em }} else {{ 0.25em }}); text(font: {_font_role_var(tbl.font_role)}, size: nt_sz)[#note] }}",
         "  ]",
-        f"  v({tbl.space_v_em:.2f}em)",
+        "  v(v_sp)",
         "}",
         "",
         "#let exercise-block(body) = {",
@@ -697,30 +729,35 @@ def compile_book_theme_typst(
         "  }",
         "}",
         "",
-        "#let figure-row(items: ()) = {",
-        "  v(0.35em)",
+        "#let figure-row(items: (), fig-width: 72%, max-height: none) = context {",
+        "  let fs = FIG_SCALE_STATE.get()",
+        "  v(0.28em)",
         "  let n = calc.max(1, items.len())",
         "  grid(",
         "    columns: (1fr,) * n,",
-        "    column-gutter: 14pt,",
+        "    column-gutter: 12pt,",
         "    align: bottom + center,",
         "    ..items.map(it => block(width: 100%)[",
         "      #set par(first-line-indent: 0pt)",
-        '      #if "fig" in it { align(center)[#image(it.fig, width: 88%)] }',
-        '      #if "caption" in it and it.caption != none { v(0.22em); align(center)[#text(size: 8.8pt)[#it.caption]] }',
+        '      #if "fig" in it {',
+        '        let w_eff = (if "width" in it { it.width } else { fig-width }) * fs',
+        '        if max-height != none { align(center)[#image(it.fig, width: w_eff, height: max-height * fs, fit: "contain")] } else { align(center)[#image(it.fig, width: w_eff)] }',
+        "      }",
+        '      #if "caption" in it and it.caption != none { v(0.18em); align(center)[#text(size: 8.8pt)[#it.caption]] }',
         "    ]),",
         "  )",
-        "  v(0.35em)",
+        "  v(0.28em)",
         "}",
         "",
-        "#let block-figure(fig: none, width: 60%, caption: none) = {",
-        "  v(0.4em)",
+        "#let block-figure(fig: none, width: 60%, caption: none) = context {",
+        "  let fs = FIG_SCALE_STATE.get()",
+        "  v(0.35em)",
         "  align(center)[",
         "    #set par(first-line-indent: 0pt)",
-        "    #if fig != none { image(fig, width: width) }",
-        "    #if caption != none { v(0.25em); text(size: 9.0pt)[#caption] }",
+        "    #if fig != none { image(fig, width: width * fs) }",
+        "    #if caption != none { v(0.22em); text(size: 9.0pt)[#caption] }",
         "  ]",
-        "  v(0.4em)",
+        "  v(0.35em)",
         "}",
         "",
         "#let two-col(left_item, right_item) = {",
@@ -831,9 +868,16 @@ def _fix_math_and_bare_frac(src: str) -> str:
         inner = m.group(0)
         for pat, rep in latex_to_typst_tokens:
             inner = re.sub(pat, rep, inner)
-        # Recover common stripped-escape typos like `arepsilon` (from `\v` eaten) or `ots` (from `\d` eaten)
-        inner = re.sub(r"\barepsilon\b", "epsilon", inner)
-        inner = re.sub(r"\bots\b", "dots", inner)
+        # Recover common stripped-escape typos and bare LaTeX Greek/symbol names in Typst math
+        inner = re.sub(r"\b(?:varphi|arepsilon)\b", lambda mm: "phi" if mm.group(0) == "varphi" else "epsilon", inner)
+        inner = re.sub(r"\bvarepsilon\b", "epsilon", inner)
+        inner = re.sub(r"\bvartheta\b", "theta.alt", inner)
+        inner = re.sub(r"\bvarrho\b", "rho.alt", inner)
+        inner = re.sub(r"\bcdots\b", "dots.c", inner)
+        inner = re.sub(r"\b(?:ldots|ots)\b", "dots", inner)
+        inner = re.sub(r"\binfty\b", "infinity", inner)
+        inner = re.sub(r"\bleqslant\b", "⩽", inner)
+        inner = re.sub(r"\bgeqslant\b", "⩾", inner)
         inner = re.sub(r"\bdiff\b", "dif", inner)
         inner = re.sub(r"\bbar\s*\(\s*([A-Za-z\\]+)\s*\)", r"overline(\1)", inner)
         # Upgrade baseline `dots` between binary operators (`+ dots +`, `- dots -`, `times dots times`, `plus.o dots plus.o`) to centered `dots.c`
@@ -974,23 +1018,77 @@ def _page_setup_block(
     footer_descent: float,
     micro_scale: float = 1.0,
     text_scale: float = 1.0,
+    fig_scale: float = 1.0,
 ) -> str:
     odd_s = "true" if is_odd else "false"
     hdr_arg = f"header: [{header_content}], " if header_content else "header: none, "
     ftr_arg = f"footer: [{footer_content}], " if footer_content else "footer: none, "
     fit_lines = ""
     if micro_scale < 0.995:
-        fit_lines += f"#set par(leading: BODY_LEADING * {micro_scale:.3f}, spacing: PAR_SPACING * {micro_scale:.3f})\n"
+        eq_gap = round(0.65 * micro_scale * micro_scale, 3)
+        fit_lines += (
+            f"#set par(leading: BODY_LEADING * {micro_scale:.3f}, spacing: PAR_SPACING * {micro_scale:.3f})\n"
+            f"#show math.equation.where(block: true): set block(above: {eq_gap:.3f}em, below: {eq_gap:.3f}em)\n"
+        )
     if text_scale < 0.995:
         fit_lines += f"#set text(size: BODY_SIZE * {text_scale:.3f})\n"
     return (
         f"#let IS_ODD_PAGE = {odd_s}\n"
+        f"#FIG_SCALE_STATE.update({fig_scale:.3f})\n"
         f"#set page(width: {pw:.2f}pt, height: {ph:.2f}pt, "
         f"margin: (left: {m_l:.2f}pt, right: {m_r:.2f}pt, top: {m_top:.2f}pt, bottom: {m_bot:.2f}pt), "
         f"header-ascent: {header_ascent:.2f}pt, footer-descent: {footer_descent:.2f}pt, "
         f"{hdr_arg}{ftr_arg})\n"
         f"{fit_lines}"
     )
+
+
+_LATEX_BARE_MATH_ALIASES: dict[str, str] = {
+    "varphi": "phi",
+    "varepsilon": "epsilon",
+    "vartheta": "theta.alt",
+    "varrho": "rho.alt",
+    "varsigma": "sigma.alt",
+    "varpi": "pi.alt",
+    "cdots": "dots.c",
+    "ldots": "dots",
+    "infty": "infinity",
+    "cdot": "dot.c",
+    "leqslant": "⩽",
+    "geqslant": "⩾",
+    "leq": "<=",
+    "geq": ">=",
+    "neq": "!=",
+    "pm": "plus.minus",
+    "mp": "minus.plus",
+}
+
+
+def _auto_fix_unknown_math_var(typst_src: str, err_msg: str) -> str | None:
+    """Deterministically repair Typst 0.15 `unknown variable: px/ax/xOy/dx/varphi` inside `$...$` math spans (0ms, 0 tokens)."""
+    m_var = re.search(r"unknown variable:\s*([A-Za-z]{2,10})\b", err_msg)
+    if not m_var:
+        return None
+    ident = m_var.group(1)
+    if ident in _LATEX_BARE_MATH_ALIASES:
+        repl = _LATEX_BARE_MATH_ALIASES[ident]
+    elif len(ident) == 2 and ident[0] == "d" and ident[1].islower():
+        repl = f"dif {ident[1]}"
+    else:
+        repl = " ".join(ident)
+    pat = re.compile(rf"(?<![A-Za-z]){re.escape(ident)}(?![A-Za-z])")
+    changed = False
+
+    def _fix_math_span(mm: re.Match[str]) -> str:
+        nonlocal changed
+        span = mm.group(0)
+        new_span, n = pat.subn(repl, span)
+        if n > 0:
+            changed = True
+        return new_span
+
+    fixed = re.sub(r"\$[^$]+\$", _fix_math_span, typst_src)
+    return fixed if changed else None
 
 
 def infer_book_hierarchy_spec(
@@ -1003,10 +1101,22 @@ def infer_book_hierarchy_spec(
     *,
     printed_parity: dict[int, bool] | None = None,
     rule_geom: dict[str, Any] | None = None,
+    whole_book_census: WholeBookCensus | None = None,
+    exemplar_grays: dict[int, np.ndarray] | None = None,
+    boards_output_dir: Path | None = None,
 ) -> BookHierarchySpec:
-    """Stage 1: Cross-Page Global VLM Book Hierarchy Inversion -> Locked `BookHierarchySpec`."""
+    """Stage 1: Whole-Book Cross-Page VLM Hierarchy Inversion -> Locked `BookHierarchySpec`."""
     period_style, period_char, period_votes = infer_book_period_style(program, scan_grays)
-    has_circled_fn = _detect_circled_footnotes(program)
+    # Upgrade period detection with whole-book exemplar 2D topology when target-page sample has low votes!
+    if whole_book_census is not None and exemplar_grays:
+        local_votes = sum(int(v) for v in period_votes.values()) if isinstance(period_votes, dict) else 0
+        if local_votes < 5:
+            wb_period = probe_exemplar_period_style(exemplar_grays, whole_book_census)
+            if wb_period is not None:
+                period_style, period_char, period_votes = wb_period
+    has_circled_fn = _detect_circled_footnotes(program) or (
+        whole_book_census is not None and whole_book_census.footnote_marker_style == "circled"
+    )
     parities = (
         printed_parity
         if printed_parity is not None
@@ -1026,9 +1136,12 @@ def infer_book_hierarchy_spec(
     ftr_odd_default = str(geom.get("footer_odd_align") or "right")
     ftr_even_default = str(geom.get("footer_even_align") or "left")
     ftr_dec_default = str(geom.get("footer_decoration") or "plain")
-    has_body_dividers = int(geom.get("body_divider_rule_pages", 0)) >= max(
-        2, (int(geom.get("pages_analyzed", 1)) + 1) // 2
-    )
+    if geom.get("source") == "whole_book_census":
+        has_body_dividers = float(geom.get("body_divider_rule_frac", 0.0)) >= 0.35
+    else:
+        has_body_dividers = int(geom.get("body_divider_rule_pages", 0)) >= max(
+            2, (int(geom.get("pages_analyzed", 1)) + 1) // 2
+        )
 
     default_spec = BookHierarchySpec(
         period_style=period_style,
@@ -1054,18 +1167,48 @@ def infer_book_hierarchy_spec(
         footnote=FootnoteSpec(marker_style="circled" if has_circled_fn else "arabic"),
     )
 
-    sheet = _build_contact_sheet(scan_grays, max_pages=4, printed_parity=parities)
-    hf_sheet = _build_header_footer_zoom_sheet(scan_grays, max_pages=4, printed_parity=parities)
+    detail_sheet: np.ndarray | None = None
+    if whole_book_census is not None and exemplar_grays:
+        sheet, hf_sheet = build_whole_book_visual_boards(exemplar_grays, whole_book_census)
+        detail_sheet = build_whole_book_detail_crops(exemplar_grays, whole_book_census)
+        if boards_output_dir is not None:
+            if sheet is not None:
+                cv2.imwrite(str(boards_output_dir / "whole_book_contact.png"), sheet)
+            if hf_sheet is not None:
+                cv2.imwrite(str(boards_output_dir / "whole_book_hf.png"), hf_sheet)
+            if detail_sheet is not None:
+                cv2.imwrite(str(boards_output_dir / "whole_book_details.png"), detail_sheet)
+    else:
+        sheet = _build_contact_sheet(scan_grays, max_pages=4, printed_parity=parities)
+        hf_sheet = _build_header_footer_zoom_sheet(scan_grays, max_pages=4, printed_parity=parities)
+
     if sheet is None or not vlm_is_configured(vlm_config):
         return default_spec
 
-    imgs = [sheet] + ([hf_sheet] if hf_sheet is not None else [])
+    imgs = [sheet]
+    if hf_sheet is not None:
+        imgs.append(hf_sheet)
+    if detail_sheet is not None:
+        imgs.append(detail_sheet)
+
+    census_banner = ""
+    if whole_book_census is not None:
+        census_banner = (
+            f"WHOLE-BOOK CENSUS COVERAGE: scanned {whole_book_census.pages_scanned} strided odd/even spread pages "
+            f"across the ENTIRE {whole_book_census.total_pages}-page book ({whole_book_census.scan_seconds:.1f}s)!\n"
+            f"- Whole-book archetype distribution: {whole_book_census.archetype_counts}\n"
+            f"- Selected diverse whole-book exemplar pages shown in Image 1: {whole_book_census.exemplar_roles}\n"
+            f"- Image 3 (when present) shows crisp native-resolution zoomed details of tables, footnotes, quotes, openers, and theorems!\n"
+        )
+
     prompt = (
         "You are a Master Book Designer & Typographic Architect.\n"
-        "Inspect Image 1 (sampled pages across the WHOLE BOOK, labeled with TRUE PRINTED ODD/EVEN parity) "
-        "and Image 2 (high-res TOP/BOTTOM header & footer zoom strips).\n"
-        "Your ONLY job is to infer the BOOK-WIDE LOCKED HIERARCHY & STYLE CONTRACT so EVERY page in the book obeys the EXACT SAME rules!\n\n"
-        f"Measured Objective Facts (pixel-verified across sampled pages — DO NOT contradict!):\n"
+        "Inspect Image 1 (stratified exemplar pages sampled across the ENTIRE BOOK, labeled with TRUE PRINTED ODD/EVEN parity & archetype role), "
+        "Image 2 (high-res mirrored ODD/EVEN TOP/BOTTOM header & footer zoom strips)"
+        + (", and Image 3 (crisp native-res fine-detail crops of tables, footnotes, indented quotes, openers & theorems).\n" if detail_sheet is not None else ".\n")
+        + "Your ONLY job is to infer ONE BOOK-WIDE LOCKED HIERARCHY & STYLE CONTRACT so EVERY page in the book obeys the EXACT SAME typographic system!\n\n"
+        + census_banner
+        + f"Measured Objective Facts (pixel-verified across {geom.get('pages_analyzed')} pages — DO NOT contradict!):\n"
         f"- Body size: {template.body_size_pt:.1f}pt, pitch: {template.body_leading_pt:.1f}pt\n"
         f"- Period topology (2D verified {period_votes}): `{period_style}` (`{period_char}`)\n"
         f"- Footnote markers detected: `{'circled (①②③)' if has_circled_fn else 'arabic (123)'}`\n"
@@ -1149,6 +1292,8 @@ def infer_book_hierarchy_spec(
                 if data["header"].get("even_align") == "right":
                     data["header"]["even_align"] = "left"
         if isinstance(data.get("footer"), dict):
+            if geom.get("source") == "whole_book_census":
+                data["footer"]["present"] = ftr_present_default
             if geom.get("footer_odd_align") and geom.get("footer_even_align"):
                 data["footer"]["odd_align"] = geom["footer_odd_align"]
                 data["footer"]["even_align"] = geom["footer_even_align"]
@@ -1385,6 +1530,8 @@ def _calibrate_global_hierarchy_across_pages(
                         v_clean.pop("odd_align", None)
                         v_clean.pop("even_align", None)
                 if k == "footer" and rule_geom is not None:
+                    if rule_geom.get("source") == "whole_book_census":
+                        v_clean.pop("present", None)
                     if rule_geom.get("footer_odd_align") and rule_geom.get("footer_even_align"):
                         v_clean.pop("odd_align", None)
                         v_clean.pop("even_align", None)
@@ -1412,8 +1559,12 @@ def run_hierarchical_vlm_harness(
     vlm_config: VLMConfig,
     max_rounds: int = 3,
     ppi: float = 144.0,
+    source_pdf: str | Path | None = None,
+    whole_book_census: WholeBookCensus | None = None,
+    book_spec_cache: str | Path | None = None,
+    enable_table_subinspector: bool = True,
 ) -> HierarchicalVLMResult:
-    """Execute the BookRecon v14 Global Book-Hierarchy Constrained VLM Engine end-to-end (ZERO Red/Blue Diff!)."""
+    """Execute the BookRecon v15 Whole-Book Hierarchy Constrained VLM Engine end-to-end (ZERO Red/Blue Diff!)."""
     out = Path(output_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     asset_dir = out / "assets"
@@ -1422,19 +1573,83 @@ def run_hierarchical_vlm_harness(
     if trace_file.exists():
         trace_file.unlink()
 
-    # Stage 0: Multi-Script Font Catalog + S4/Visual Font Arbitration
+    cache_dir = Path(book_spec_cache).resolve() if book_spec_cache is not None else None
+    spec_cache_hit = False
+
+    # Stage 0A: Whole-Book Layout Census (scans entire book PDF in ~2-4s -> eliminates single-page blindness!)
+    census = whole_book_census
+    census_path: Path | None = None
+    if census is None and cache_dir is not None and (cache_dir / "whole_book_census.json").is_file():
+        try:
+            census = WholeBookCensus.model_validate_json(
+                (cache_dir / "whole_book_census.json").read_text(encoding="utf-8")
+            )
+        except Exception:  # noqa: BLE001
+            census = None
+    if census is None and source_pdf is not None and Path(source_pdf).is_file():
+        census = scan_whole_book_census(source_pdf)
+    if census is not None:
+        census_path = out / "whole_book_census.json"
+        census_path.write_text(census.model_dump_json(indent=2), encoding="utf-8")
+        _append_trace(
+            trace_file,
+            {
+                "stage": "whole_book_census",
+                "total_pages": census.total_pages,
+                "pages_scanned": census.pages_scanned,
+                "scan_seconds": census.scan_seconds,
+                "parity_flip": census.printed_parity_flip,
+                "header_rule_style": census.header_rule_style,
+                "footer_decoration": census.footer_decoration,
+                "footnote_marker_style": census.footnote_marker_style,
+                "exemplar_roles": {str(k): v for k, v in census.exemplar_roles.items()},
+            },
+        )
+
+    # Check if a locked Book Design System already exists in `book_spec_cache` (zero-drift cross-chapter reuse!)
+    cached_spec: BookHierarchySpec | None = None
+    cached_fonts: InferredFontPalette | None = None
+    if (
+        cache_dir is not None
+        and (cache_dir / "hierarchy_spec.json").is_file()
+        and (cache_dir / "font_palette.json").is_file()
+    ):
+        try:
+            cached_spec = BookHierarchySpec.model_validate_json(
+                (cache_dir / "hierarchy_spec.json").read_text(encoding="utf-8")
+            )
+            cached_fonts = InferredFontPalette.model_validate_json(
+                (cache_dir / "font_palette.json").read_text(encoding="utf-8")
+            )
+            spec_cache_hit = True
+            _append_trace(trace_file, {"stage": "book_spec_cache_hit", "cache_dir": str(cache_dir)})
+        except Exception:  # noqa: BLE001
+            cached_spec = None
+            cached_fonts = None
+
+    # Render 6 whole-book exemplar pages ONLY when we need to infer the design system (not on cache hit)
+    exemplar_grays: dict[int, np.ndarray] = {}
+    if not spec_cache_hit and census is not None and source_pdf is not None and Path(source_pdf).is_file():
+        exemplar_grays = render_whole_book_exemplars(source_pdf, census, dpi=240.0)
+
+    # Stage 0B: Multi-Script Font Catalog + S4/Visual Font Arbitration (grounded across whole-book exemplars!)
     base_palette = build_typst_palette(template)
-    s4_hint: dict[str, Any] = {
-        "family": base_palette.songti_family,
-        "tracking_em": float(program.spec.styles["body"].tracking_em) if "body" in program.spec.styles else 0.0,
-    }
-    inferred_fonts, catalog = infer_book_font_palette_mllm(
-        program,
-        scan_grays,
-        out,
-        vlm_config=vlm_config,
-        s4_hint=s4_hint,
-    )
+    if cached_fonts is not None:
+        inferred_fonts = cached_fonts
+        catalog = discover_multiscript_catalog()
+    else:
+        s4_hint: dict[str, Any] = {
+            "family": base_palette.songti_family,
+            "tracking_em": float(program.spec.styles["body"].tracking_em) if "body" in program.spec.styles else 0.0,
+        }
+        font_scan_pool = {**exemplar_grays, **scan_grays} if exemplar_grays else scan_grays
+        inferred_fonts, catalog = infer_book_font_palette_mllm(
+            program,
+            font_scan_pool,
+            out,
+            vlm_config=vlm_config,
+            s4_hint=s4_hint,
+        )
     palette = _merge_inferred_fonts_into_palette(base_palette, inferred_fonts, catalog)
     (out / "font_palette.json").write_text(inferred_fonts.model_dump_json(indent=2), encoding="utf-8")
 
@@ -1442,25 +1657,54 @@ def run_hierarchical_vlm_harness(
     ph_def = float(template.trim_height_bp)
 
     # Objective book-wide printed parity & header/footer/divider geometry metrology!
-    printed_parities = _infer_book_printed_parities(program, ph_def)
-    rule_geom = _analyze_book_rule_geometry(program, scan_grays, printed_parities)
+    local_parities = _infer_book_printed_parities(program, ph_def)
+    if census is not None:
+        all_target_pnums = set(scan_grays.keys()) | {int(pg["page_number"]) for pg in program.content.get("pages", [])}
+        printed_parities = {pnum: census.is_printed_odd(pnum) for pnum in all_target_pnums}
+    else:
+        printed_parities = local_parities
 
-    # Stage 1: Cross-Page Global Book Hierarchy Inversion -> Locked `BookHierarchySpec` + `book_theme.typ`
-    spec = infer_book_hierarchy_spec(
-        program,
-        scan_grays,
-        template,
-        inferred_fonts,
-        vlm_config,
-        trace_file,
-        printed_parity=printed_parities,
-        rule_geom=rule_geom,
-    )
+    local_rule_geom = _analyze_book_rule_geometry(program, scan_grays, printed_parities)
+    if census is not None:
+        rule_geom = census.to_rule_geom_dict()
+        # Preserve exact pixel-verified per-target-page `page_has_header` (catches target-page openers!)
+        merged_hdr_presence = dict(rule_geom.get("page_has_header", {}))
+        merged_hdr_presence.update(local_rule_geom.get("page_has_header", {}))
+        rule_geom["page_has_header"] = merged_hdr_presence
+    else:
+        rule_geom = local_rule_geom
+
+    # Stage 1: Whole-Book Cross-Page Hierarchy Inversion -> Locked `BookHierarchySpec` + `book_theme.typ`
+    if cached_spec is not None:
+        spec = cached_spec
+    else:
+        spec = infer_book_hierarchy_spec(
+            program,
+            scan_grays,
+            template,
+            inferred_fonts,
+            vlm_config,
+            trace_file,
+            printed_parity=printed_parities,
+            rule_geom=rule_geom,
+            whole_book_census=census,
+            exemplar_grays=exemplar_grays or None,
+            boards_output_dir=out,
+        )
     spec_path = out / "hierarchy_spec.json"
     spec_path.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
     theme_typ = compile_book_theme_typst(spec, palette, template, program, inferred_fonts=inferred_fonts)
     theme_path = out / "book_theme.typ"
     theme_path.write_text(theme_typ, encoding="utf-8")
+
+    # Persist reusable book design system to `book_spec_cache` if newly inferred
+    if cache_dir is not None and not spec_cache_hit:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / "hierarchy_spec.json").write_text(spec.model_dump_json(indent=2), encoding="utf-8")
+        (cache_dir / "font_palette.json").write_text(inferred_fonts.model_dump_json(indent=2), encoding="utf-8")
+        (cache_dir / "book_theme.typ").write_text(theme_typ, encoding="utf-8")
+        if census is not None:
+            (cache_dir / "whole_book_census.json").write_text(census.model_dump_json(indent=2), encoding="utf-8")
 
     bold_vec_hint = (
         "Use solid bold upright math letters (`bold(upright(R))`, `bold(upright(F))`, `bold(upright(C))`) — NOT blackboard `RR`/`CC`."
@@ -1472,7 +1716,8 @@ def run_hierarchical_vlm_harness(
         "(keep decimal points like `3.14` intact)."
     )
 
-    # Prepare per-page state so we can run Round 1 -> Tier-A Global Calibration -> Round 2..N Relational Spatial QA!
+    # Prepare per-page state (including 300-DPI Complex Table Sub-Inspector for empty/wide multi-col tables!)
+    tables_subinspected = 0
     page_states: list[dict[str, Any]] = []
     for prog_page in program.content.get("pages", []):
         pnum = int(prog_page["page_number"])
@@ -1486,7 +1731,56 @@ def run_hierarchical_vlm_harness(
         is_odd = printed_parities.get(pnum, (pnum % 2) == 1)
         body_h = max(120.0, ph - m_top - m_bot)
 
-        manifest_txt, ref_cjk, ref_lines = _build_page_reference_manifest(prog_page, palette, asset_dir, body_h)
+        # Stage 1.5: Dedicated 300-DPI Complex Table Sub-Inspector (triggers on empty or >=8-column tables!)
+        prebuilt_tables: dict[int, tuple[str, list[str]]] = {}
+        nt_blocks = prog_page.get("nontext_blocks", []) or []
+        n_tbls_on_page = sum(1 for nt in nt_blocks if nt.get("kind") == "table")
+        if enable_table_subinspector and n_tbls_on_page > 0 and vlm_is_configured(vlm_config):
+            for nt_idx, nt in enumerate(nt_blocks):
+                if nt.get("kind") != "table":
+                    continue
+                t_rows = nt.get("table_rows") or []
+                max_cols = max((sum(int(c.get("colspan", 1) or 1) for c in r) for r in t_rows), default=0)
+                if not t_rows or max_cols >= 8:
+                    bx0, by0, bx1, by1 = (float(v) for v in nt["bbox_bp"])
+                    tbl_spec = extract_complex_table_from_scan(
+                        scan_g,
+                        (bx0, by0, bx1, by1),
+                        pw,
+                        ph,
+                        vlm_config,
+                        caption_hint=str(nt.get("caption", "") or ""),
+                        note_hint=str(nt.get("note", "") or ""),
+                    )
+                    if tbl_spec is not None and tbl_spec.rows:
+                        snippet, plain_txts = emit_complex_table_typst(
+                            tbl_spec,
+                            n_tables_on_page=n_tbls_on_page,
+                            box_height_bp=max(0.0, by1 - by0),
+                        )
+                        prebuilt_tables[nt_idx] = (snippet, plain_txts)
+                        tables_subinspected += 1
+                        _append_trace(
+                            trace_file,
+                            {
+                                "stage": "complex_table_subinspected",
+                                "page": pnum,
+                                "table_index": nt_idx,
+                                "n_cols": tbl_spec.n_cols,
+                                "n_rows": len(tbl_spec.rows),
+                                "n_header_rows": tbl_spec.n_header_rows,
+                                "style": tbl_spec.table_style,
+                                "caption": tbl_spec.caption[:60],
+                            },
+                        )
+
+        manifest_txt, ref_cjk, ref_lines = _build_page_reference_manifest(
+            prog_page,
+            palette,
+            asset_dir,
+            body_h,
+            prebuilt_tables=prebuilt_tables or None,
+        )
         ref_formulas = [
             str(ln.get("text", "")).strip()
             for ln in (prog_page.get("lines", []) or [])
@@ -1559,69 +1853,105 @@ def run_hierarchical_vlm_harness(
             return None, None, None, violations
 
         for c_try in range(3):
-            hdr_c, ftr_c, clean_body = _split_page_slots(cand_body)
-            setup = _page_setup_block(
-                st["pw"],
-                st["ph"],
-                st["m_l"],
-                st["m_r"],
-                st["m_top"],
-                st["m_bot"],
-                is_odd=st["is_odd"],
-                header_content=hdr_c,
-                footer_content=ftr_c,
-                header_ascent=st["hdr_asc"],
-                footer_descent=st["ftr_desc"],
-            )
-            full_doc = cur_theme_typ + "\n" + setup + "\n" + clean_body + "\n"
-            try:
-                res = compile_book_typst(full_doc, palette, st["p_work"], ppi=ppi)
-                if res.page_count > 1 and allow_micro_fit:
-                    for m_sc, t_sc in ((0.93, 1.0), (0.87, 1.0), (0.80, 1.0), (0.80, 0.96), (0.75, 0.93), (0.70, 0.90)):
-                        setup_f = _page_setup_block(
-                            st["pw"],
-                            st["ph"],
-                            st["m_l"],
-                            st["m_r"],
-                            st["m_top"],
-                            st["m_bot"],
-                            is_odd=st["is_odd"],
-                            header_content=hdr_c,
-                            footer_content=ftr_c,
-                            header_ascent=st["hdr_asc"],
-                            footer_descent=st["ftr_desc"],
-                            micro_scale=m_sc,
-                            text_scale=t_sc,
-                        )
-                        try:
-                            res_f = compile_book_typst(cur_theme_typ + "\n" + setup_f + "\n" + clean_body + "\n", palette, st["p_work"], ppi=ppi)
-                            if res_f.page_count == 1:
-                                res = res_f
-                                setup = setup_f
-                                _append_trace(trace_file, {"stage": "micro_leading_fit", "page": st["pnum"], "scale": m_sc, "text_scale": t_sc})
-                                break
-                        except Exception:  # noqa: BLE001, S112
-                            continue
-                return cand_body, setup, res, violations
-            except Exception as exc:  # noqa: BLE001
-                err_msg = str(exc)[:500]
-                _append_trace(trace_file, {"stage": "compile_error", "page": st["pnum"], "round": rnd, "try": c_try + 1, "error": err_msg})
-                if c_try == 2:
-                    return None, None, None, violations
-                fix_p = (
-                    f"Your constrained Typst 0.15 page code for PDF page {st['pnum']} failed to compile:\n```\n{err_msg}\n```\n\n"
-                    f"Code:\n```typst\n{cand_body}\n```\n\n"
-                    f"{_THEME_API_DOC}\n\n"
-                    "Fix ONLY the Typst syntax error cleanly while preserving all text, math, figures, and hierarchy calls. "
-                    "Return ONLY the fixed ```typst ... ``` block."
+            # Deterministic zero-token loop for Typst `unknown variable: px/ax/xOy` math adjacency errors
+            for _det_try in range(6):
+                hdr_c, ftr_c, clean_body = _split_page_slots(cand_body)
+                setup = _page_setup_block(
+                    st["pw"],
+                    st["ph"],
+                    st["m_l"],
+                    st["m_r"],
+                    st["m_top"],
+                    st["m_bot"],
+                    is_odd=st["is_odd"],
+                    header_content=hdr_c,
+                    footer_content=ftr_c,
+                    header_ascent=st["hdr_asc"],
+                    footer_descent=st["ftr_desc"],
                 )
-                fixed = call_mllm_vision(fix_p, [], vlm_config, max_tokens=4096, temperature=0.0)
-                if not fixed:
-                    return None, None, None, violations
-                cand_body, v_fix, s_err = enforce_page_hierarchy_constraints(fixed, period_char=spec.period_char)
-                violations += v_fix
-                if s_err or not cand_body:
-                    return None, None, None, violations
+                full_doc = cur_theme_typ + "\n" + setup + "\n" + clean_body + "\n"
+                try:
+                    res = compile_book_typst(full_doc, palette, st["p_work"], ppi=ppi)
+                    if res.page_count > 1 and allow_micro_fit:
+                        for m_sc, t_sc, f_sc in (
+                            (0.93, 1.0, 1.0),
+                            (0.86, 1.0, 0.92),
+                            (0.80, 1.0, 0.85),
+                            (0.80, 0.96, 0.78),
+                            (0.75, 0.93, 0.68),
+                            (0.70, 0.90, 0.56),
+                        ):
+                            setup_f = _page_setup_block(
+                                st["pw"],
+                                st["ph"],
+                                st["m_l"],
+                                st["m_r"],
+                                st["m_top"],
+                                st["m_bot"],
+                                is_odd=st["is_odd"],
+                                header_content=hdr_c,
+                                footer_content=ftr_c,
+                                header_ascent=st["hdr_asc"],
+                                footer_descent=st["ftr_desc"],
+                                micro_scale=m_sc,
+                                text_scale=t_sc,
+                                fig_scale=f_sc,
+                            )
+                            try:
+                                res_f = compile_book_typst(
+                                    cur_theme_typ + "\n" + setup_f + "\n" + clean_body + "\n",
+                                    palette,
+                                    st["p_work"],
+                                    ppi=ppi,
+                                )
+                                if res_f.page_count == 1:
+                                    res = res_f
+                                    setup = setup_f
+                                    _append_trace(
+                                        trace_file,
+                                        {
+                                            "stage": "micro_leading_fit",
+                                            "page": st["pnum"],
+                                            "scale": m_sc,
+                                            "text_scale": t_sc,
+                                            "fig_scale": f_sc,
+                                        },
+                                    )
+                                    break
+                            except Exception:  # noqa: BLE001, S112
+                                continue
+                    return cand_body, setup, res, violations
+                except Exception as exc:  # noqa: BLE001
+                    err_msg = str(exc)[:500]
+                    det_fixed = _auto_fix_unknown_math_var(cand_body, err_msg)
+                    if det_fixed is not None and det_fixed != cand_body:
+                        _append_trace(
+                            trace_file,
+                            {"stage": "auto_fixed_math_var", "page": st["pnum"], "error": err_msg[:120]},
+                        )
+                        cand_body = det_fixed
+                        continue
+                    _append_trace(
+                        trace_file,
+                        {"stage": "compile_error", "page": st["pnum"], "round": rnd, "try": c_try + 1, "error": err_msg},
+                    )
+                    if c_try == 2:
+                        return None, None, None, violations
+                    fix_p = (
+                        f"Your constrained Typst 0.15 page code for PDF page {st['pnum']} failed to compile:\n```\n{err_msg}\n```\n\n"
+                        f"Code:\n```typst\n{cand_body}\n```\n\n"
+                        f"{_THEME_API_DOC}\n\n"
+                        "Fix ONLY the Typst syntax error cleanly while preserving all text, math, figures, and hierarchy calls. "
+                        "Return ONLY the fixed ```typst ... ``` block."
+                    )
+                    fixed = call_mllm_vision(fix_p, [], vlm_config, max_tokens=4096, temperature=0.0)
+                    if not fixed:
+                        return None, None, None, violations
+                    cand_body, v_fix, s_err = enforce_page_hierarchy_constraints(fixed, period_char=spec.period_char)
+                    violations += v_fix
+                    if s_err or not cand_body:
+                        return None, None, None, violations
+                    break
         return None, None, None, violations
 
     def _evaluate_and_update_state(
@@ -1727,13 +2057,13 @@ def run_hierarchical_vlm_harness(
         raw = call_mllm_vision(prompt_r1, [st["scan_clean_bgr"]], vlm_config, max_tokens=4096, temperature=0.0)
         if not raw:
             continue
-        cb, setup, cres, viol = _compile_page_candidate(st, raw, theme_typ, rnd=1, allow_micro_fit=False)
+        cb, setup, cres, viol = _compile_page_candidate(st, raw, theme_typ, rnd=1, allow_micro_fit=(max_rounds <= 1))
         if cb and setup and cres and cres.page_images:
             _evaluate_and_update_state(st, cb, setup, cres, viol, rnd=1)
 
-    # === TIER A: Cross-Page Global Book Theme Calibration (ONCE for entire book — NO Red/Blue Diff!) ===
+    # === TIER A: Cross-Page Global Book Theme Calibration (ONCE for entire book — skipped when locked cache hit!) ===
     r1_panels = [(st["pnum"], st["cur_panel"]) for st in page_states if st["cur_panel"] is not None]
-    if max_rounds >= 2 and r1_panels:
+    if max_rounds >= 2 and r1_panels and not spec_cache_hit:
         new_spec = _calibrate_global_hierarchy_across_pages(
             spec, r1_panels, vlm_config, trace_file, rule_geom=rule_geom
         )
@@ -1742,6 +2072,9 @@ def run_hierarchical_vlm_harness(
             spec_path.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
             theme_typ = compile_book_theme_typst(spec, palette, template, program, inferred_fonts=inferred_fonts)
             theme_path.write_text(theme_typ, encoding="utf-8")
+            if cache_dir is not None:
+                (cache_dir / "hierarchy_spec.json").write_text(spec.model_dump_json(indent=2), encoding="utf-8")
+                (cache_dir / "book_theme.typ").write_text(theme_typ, encoding="utf-8")
             for st in page_states:
                 if st["cur_body"]:
                     cb, setup, cres, viol = _compile_page_candidate(st, st["cur_body"], theme_typ, rnd=1, allow_micro_fit=False)
@@ -1761,7 +2094,7 @@ def run_hierarchical_vlm_harness(
             hard_issues: list[str] = []
             if tel.page_count > 1:
                 hard_issues.append(
-                    f"OVERFLOW: page spilled onto {tel.page_count} pages! Remove redundant blank lines or unnecessary nested blocks so content fits cleanly on 1 page (NEVER add negative #v!)."
+                    f"OVERFLOW: page spilled onto {tel.page_count} pages! Fit cleanly on 1 page by: (a) putting ALL equations/lines sitting beside a `#side-figure` inside its `[...]` body (not below!), (b) setting compact `fig-width: 52%` on `#figure-row` when subfigures are oversized, and (c) removing redundant blank lines (NEVER add negative #v!)."
                 )
             if tel.missing_figures:
                 hard_issues.append(
@@ -1870,6 +2203,11 @@ def run_hierarchical_vlm_harness(
         total_style_violations_stripped=sum(t.style_violations_stripped for t in page_tels),
         compare_images=compare_images,
         page_telemetry=page_tels,
+        whole_book_census_path=str(census_path) if census_path is not None else None,
+        whole_book_pages_scanned=census.pages_scanned if census is not None else 0,
+        whole_book_total_pages=census.total_pages if census is not None else 0,
+        spec_cache_hit=spec_cache_hit,
+        tables_subinspected=tables_subinspected,
     )
     (out / "hierarchy_report.json").write_text(result.model_dump_json(indent=2), encoding="utf-8")
     _append_trace(

@@ -237,6 +237,7 @@ def _run_pipeline_impl(
     rounds: int,
     config: Path | None,
     dpi: int,
+    spec_cache: Path | None = None,
 ) -> None:
     from .util import parse_pages
     from .v2_pipeline import run_v2_book_pipeline
@@ -257,8 +258,72 @@ def _run_pipeline_impl(
         vlm_config=vlm_cfg,
         engine=engine,
         dpi=dpi,
+        book_spec_cache=spec_cache,
     )
     emit(summary)
+
+
+@app.command("census")
+def cmd_census(
+    pdf: Annotated[Path, typer.Argument(exists=True)],
+    output: Path = DEFAULT_RUN_DIR / "census",
+    max_samples: int = 44,
+    exemplars: int = 6,
+) -> None:
+    """[v15 全书普查] 3秒扫描整本书版式共识（奇偶页眉页脚、装饰符、脚注、原型分布与视觉代表页展板）。"""
+    import cv2
+
+    from .spec import (
+        build_whole_book_detail_crops,
+        build_whole_book_visual_boards,
+        render_whole_book_exemplars,
+        scan_whole_book_census,
+    )
+
+    output.mkdir(parents=True, exist_ok=True)
+    census = scan_whole_book_census(pdf, max_sample_pages=max_samples, max_exemplars=exemplars)
+    (output / "whole_book_census.json").write_text(census.model_dump_json(indent=2), encoding="utf-8")
+    ex_grays = render_whole_book_exemplars(pdf, census, dpi=240.0)
+    contact, hf = build_whole_book_visual_boards(ex_grays, census)
+    details = build_whole_book_detail_crops(ex_grays, census)
+    boards: dict[str, str] = {}
+    if contact is not None:
+        p = output / "whole_book_contact.png"
+        cv2.imwrite(str(p), contact)
+        boards["contact_sheet"] = str(p)
+    if hf is not None:
+        p = output / "whole_book_hf.png"
+        cv2.imwrite(str(p), hf)
+        boards["header_footer_sheet"] = str(p)
+    if details is not None:
+        p = output / "whole_book_details.png"
+        cv2.imwrite(str(p), details)
+        boards["detail_sheet"] = str(p)
+    emit(
+        {
+            "output": str(output),
+            "census_json": str(output / "whole_book_census.json"),
+            "boards": boards,
+            "summary": {
+                "total_pages": census.total_pages,
+                "pages_scanned": census.pages_scanned,
+                "scan_seconds": census.scan_seconds,
+                "printed_parity_flip": census.printed_parity_flip,
+                "header_rule_style": census.header_rule_style,
+                "header_rule_confidence": census.header_rule_confidence,
+                "header_odd_align": census.header_odd_align,
+                "header_even_align": census.header_even_align,
+                "footer_present": census.footer_present,
+                "footer_odd_align": census.footer_odd_align,
+                "footer_even_align": census.footer_even_align,
+                "footer_decoration": census.footer_decoration,
+                "footnote_marker_style": census.footnote_marker_style,
+                "body_divider_rule_frac": census.body_divider_rule_frac,
+                "archetype_counts": census.archetype_counts,
+                "exemplar_roles": {str(k): v for k, v in census.exemplar_roles.items()},
+            },
+        }
+    )
 
 
 @app.command("run")
@@ -273,16 +338,30 @@ def cmd_run(
         str,
         typer.Option(
             "--engine",
-            help="Reconstruction engine: hierarchy (v14 global-hierarchy VLM default) or facsimile (v12 offline baseline)",
+            help="Reconstruction engine: hierarchy (v15 whole-book VLM default) or facsimile (v12 offline baseline)",
         ),
     ] = "hierarchy",
     rounds: int = 3,
     config: ConfigOption = None,
     dpi: int = 144,
+    spec_cache: Annotated[
+        Path | None,
+        typer.Option("--spec-cache", help="Reusable whole-book design-system cache directory across chapter runs"),
+    ] = None,
 ) -> None:
-    """[全流程重建] 物理测绘与字库检索 + v14 全局层级 VLM 重建（默认）或 v12 离线 facsimile 基线。"""
+    """[全流程重建] 全书版式普查 + 物理测绘与字库检索 + v15 全书层级约束 VLM 重建（默认）或 v12 离线基线。"""
     _run_pipeline_impl(
-        pdf, output, pages, exclude, atlas_pages, reconstruct_font, engine, rounds, config, dpi
+        pdf,
+        output,
+        pages,
+        exclude,
+        atlas_pages,
+        reconstruct_font,
+        engine,
+        rounds,
+        config,
+        dpi,
+        spec_cache=spec_cache,
     )
 
 

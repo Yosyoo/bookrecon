@@ -59,6 +59,7 @@ def run_v2_book_pipeline(
     vlm_config: VLMConfig | None = None,
     engine: str = "hierarchy",
     dpi: int = 144,
+    book_spec_cache: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run the BookRecon pipeline (Stage 0 metrology/OCR -> Stage 1-3 hierarchy or facsimile engine).
 
@@ -212,21 +213,32 @@ def run_v2_book_pipeline(
             vlm_config=vlm_config,
             max_rounds=max(1, refine_max_rounds),
             ppi=float(dpi),
+            source_pdf=src,
+            book_spec_cache=book_spec_cache,
         )
         shutil.copy2(hier_res.book_typ_path, out / "book.typ")
         shutil.copy2(hier_res.book_pdf_path, out / "book-typst.pdf")
         shutil.copy2(hier_res.book_pdf_path, book_pdf)
         shutil.copy2(hier_res.theme_typ_path, out / "book_theme.typ")
         shutil.copy2(hier_res.hierarchy_spec_path, out / "hierarchy_spec.json")
+        if hier_res.whole_book_census_path and Path(hier_res.whole_book_census_path).is_file():
+            shutil.copy2(hier_res.whole_book_census_path, out / "whole_book_census.json")
         if (hier_dir / "assets").is_dir() and any((hier_dir / "assets").iterdir()):
             shutil.copytree(hier_dir / "assets", out / "assets", dirs_exist_ok=True)
         chars_extracted = _count_pdf_chars(book_pdf)
         stage_summary = {
-            "mode": "hierarchical_vlm_v14",
+            "mode": "hierarchical_vlm_v15_whole_book",
             "book_typ": str(out / "book.typ"),
             "book_pdf": str(book_pdf),
             "book_theme_typ": str(out / "book_theme.typ"),
             "hierarchy_spec_json": str(out / "hierarchy_spec.json"),
+            "whole_book_census_json": str(out / "whole_book_census.json")
+            if (out / "whole_book_census.json").is_file()
+            else None,
+            "whole_book_total_pages": hier_res.whole_book_total_pages,
+            "whole_book_pages_scanned": hier_res.whole_book_pages_scanned,
+            "spec_cache_hit": hier_res.spec_cache_hit,
+            "tables_subinspected": hier_res.tables_subinspected,
             "pages": hier_res.pages,
             "chars_extracted": chars_extracted,
             "image_xobjects": hier_res.total_image_xobjects,

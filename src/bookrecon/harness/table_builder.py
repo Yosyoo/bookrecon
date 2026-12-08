@@ -1,0 +1,654 @@
+"""BookRecon v15 High-Resolution Complex Table Sub-Inspector & Deterministic Grid Builder.
+
+Handles arbitrary complex book tables (wide multi-column statistical tables, 2-4 level
+merged headers with `colspan`/`rowspan`, vertical CJK header columns via `#vcell(...)`,
+full-grid / open-sides / booktabs border conventions, and multi-table dense pages):
+
+  1. Crops each complex table directly from the native 300-DPI scan (with caption/note padding)
+     at crisp readable resolution (up to 1800px wide) so tiny 6pt vertical CJK headers are legible.
+  2. Extracts a strictly typed `StructuredTableSpec` JSON via VLM.
+  3. Runs a deterministic 2D occupancy-matrix grid validator (`validate_table_grid`) that verifies
+     EVERY row fills exact `n_cols` slots accounting for active `rowspan`s — running 1 targeted
+     VLM repair call if any row is ragged, then deterministically guaranteeing rectangularity.
+  4. Emits a locked, compact-aware Typst 0.15 `#table-block(...)` snippet using `#vcell(...)`
+     for vertical CJK headers and proportional `fr` column widths.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Literal
+
+import cv2
+import numpy as np
+from pydantic import BaseModel, Field
+
+from ..config import VLMConfig
+from ..vlm_client import call_mllm_vision, vlm_is_configured
+
+
+class TableCellSpec(BaseModel):
+    text: str = ""
+    colspan: int = 1
+    rowspan: int = 1
+    vertical: bool = False
+    align: Literal["l", "c", "r"] = "c"
+    bold: bool = False
+
+
+class StructuredTableSpec(BaseModel):
+    caption: str = ""
+    note: str = ""
+    n_cols: int = 1
+    n_header_rows: int = 1
+    table_style: Literal["full_grid", "open_sides", "booktabs"] = "full_grid"
+    body_h_rules: bool = True
+    col_weights: list[float] = Field(default_factory=list)
+    rows: list[list[TableCellSpec]] = Field(default_factory=list)
+
+
+def validate_table_grid(spec: StructuredTableSpec) -> tuple[bool, list[str]]:
+    """Deterministically verify 2D grid occupancy across all rows with `colspan`/`rowspan`."""
+    errors: list[str] = []
+    n_cols = int(spec.n_cols)
+    n_rows = len(spec.rows)
+    if n_cols < 1 or n_rows < 1:
+        return False, [f"Empty table grid (n_rows={n_rows}, n_cols={n_cols})"]
+
+    occ = [[False] * n_cols for _ in range(n_rows)]
+    for r, row in enumerate(spec.rows):
+        c = 0
+        for ci, cell in enumerate(row):
+            while c < n_cols and occ[r][c]:
+                c += 1
+            if c >= n_cols:
+                errors.append(
+                    f"Row {r + 1} overflows n_cols={n_cols} at cell #{ci + 1} ({cell.text!r})"
+                )
+                break
+            cs = max(1, int(cell.colspan))
+            rs = max(1, int(cell.rowspan))
+            if c + cs > n_cols:
+                errors.append(
+                    f"Row {r + 1} cell #{ci + 1} ({cell.text!r}) col={c + 1} colspan={cs} exceeds n_cols={n_cols}"
+                )
+                cs = n_cols - c
+            if r + rs > n_rows:
+                errors.append(
+                    f"Row {r + 1} cell #{ci + 1} ({cell.text!r}) rowspan={rs} exceeds remaining rows={n_rows - r}"
+                )
+                rs = n_rows - r
+            # Check collision with an earlier rowspan
+            collided = False
+            for rr in range(r, r + rs):
+                for cc in range(c, c + cs):
+                    if occ[rr][cc]:
+                        collided = True
+                    occ[rr][cc] = True
+            if collided:
+                errors.append(
+                    f"Row {r + 1} cell #{ci + 1} ({cell.text!r}) overlaps an active rowspan at col={c + 1}"
+                )
+            c += cs
+
+        missing = sum(1 for flag in occ[r] if not flag)
+        if missing > 0:
+            errors.append(
+                f"Row {r + 1} filled {n_cols - missing}/{n_cols} columns (missing {missing} cell slot(s))"
+            )
+
+    return len(errors) == 0, errors
+
+
+def repair_table_grid_deterministic(spec: StructuredTableSpec) -> StructuredTableSpec:
+    """Guarantee a 100% valid, non-overlapping rectangular grid for Typst `#table(...)`."""
+    n_rows = len(spec.rows)
+    if n_rows == 0:
+        return spec
+    n_cols = max(1, int(spec.n_cols))
+    occ = [[False] * n_cols for _ in range(n_rows)]
+    fixed_rows: list[list[TableCellSpec]] = []
+
+    for r, row in enumerate(spec.rows):
+        out_row: list[TableCellSpec] = []
+        c = 0
+        for cell in row:
+            while c < n_cols and occ[r][c]:
+                c += 1
+            if c >= n_cols:
+                break
+            # Clamp colspan to contiguous free slots on this row
+            max_cs = 0
+            while c + max_cs < n_cols and not occ[r][c + max_cs]:
+                max_cs += 1
+            cs = max(1, min(int(cell.colspan), max_cs))
+            # Clamp rowspan so it doesn't exceed grid or collide below
+            max_rs = min(int(cell.rowspan), n_rows - r)
+            rs = 1
+            for test_rs in range(1, max(1, max_rs) + 1):
+                rr = r + test_rs - 1
+                if any(occ[rr][cc] for cc in range(c, c + cs)):
+                    break
+                rs = test_rs
+            for rr in range(r, r + rs):
+                for cc in range(c, c + cs):
+                    occ[rr][cc] = True
+            out_row.append(cell.model_copy(update={"colspan": cs, "rowspan": rs}))
+            c += cs
+
+        # Pad any remaining unoccupied slots in row `r` with clean empty cells
+        while True:
+            while c < n_cols and occ[r][c]:
+                c += 1
+            if c >= n_cols:
+                break
+            occ[r][c] = True
+            out_row.append(TableCellSpec(text="", colspan=1, rowspan=1))
+            c += 1
+        fixed_rows.append(out_row)
+
+    n_hdr = max(1, min(int(spec.n_header_rows), n_rows))
+    return spec.model_copy(update={"n_cols": n_cols, "n_header_rows": n_hdr, "rows": fixed_rows})
+
+
+def _escape_typst_cell_text(s: str) -> str:
+    """Escape plain text cleanly for Typst content `[...]` inside a table cell."""
+    t = s.strip()
+    if not t:
+        return ""
+    for ch in ("\\", "#", "$", "*", "_", "[", "]", "<", ">", "@", "~", "`"):
+        t = t.replace(ch, f"\\{ch}")
+    return t
+
+
+def _escape_typst_string(s: str) -> str:
+    """Escape a string literal for Typst `\"...\"`."""
+    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+
+
+def _estimate_col_weights(spec: StructuredTableSpec) -> list[float]:
+    """Compute balanced proportional column weights (`fr`) from spec or measured cell text widths."""
+    n_cols = max(1, spec.n_cols)
+    if (
+        len(spec.col_weights) == n_cols
+        and all(w > 0.1 for w in spec.col_weights)
+        and (max(spec.col_weights) - min(spec.col_weights)) >= 0.15
+    ):
+        mn = min(spec.col_weights)
+        return [round(max(0.7, min(5.0, w / max(mn, 1e-6))), 2) for w in spec.col_weights]
+
+    # Measure effective display width of single-column cells per logical column
+    col_lens = [1.5] * n_cols
+    n_rows = len(spec.rows)
+    occ = [[False] * n_cols for _ in range(n_rows)]
+    for r, row in enumerate(spec.rows):
+        c = 0
+        for cell in row:
+            while c < n_cols and occ[r][c]:
+                c += 1
+            if c >= n_cols:
+                break
+            cs = max(1, min(cell.colspan, n_cols - c))
+            rs = max(1, min(cell.rowspan, n_rows - r))
+            for rr in range(r, r + rs):
+                for cc in range(c, c + cs):
+                    occ[rr][cc] = True
+            if cs == 1:
+                txt = cell.text.strip()
+                if cell.vertical:
+                    eff = 1.4
+                else:
+                    # CJK chars weigh ~1.0, ASCII digits/letters weigh ~0.55
+                    eff = sum(1.0 if ord(ch) > 127 else 0.56 for ch in txt)
+                col_lens[c] = max(col_lens[c], min(eff, 11.0))
+            c += cs
+
+    mn = max(1.2, min(col_lens))
+    return [round(max(0.85, min(3.8, cl / mn)), 2) for cl in col_lens]
+
+
+def emit_complex_table_typst(
+    spec: StructuredTableSpec,
+    *,
+    n_tables_on_page: int = 1,
+    box_height_bp: float = 0.0,
+) -> tuple[str, list[str]]:
+    """Emit a verified, compact-aware Typst 0.15 `#table-block(...)` call + extracted plain cell texts."""
+    clean = repair_table_grid_deterministic(spec)
+    n_cols = clean.n_cols
+    n_rows = len(clean.rows)
+    n_hdr = clean.n_header_rows
+    weights = _estimate_col_weights(clean)
+
+    # Adaptive font size & tight padding strictly derived from column density & multi-table crowding
+    compact = n_cols >= 10 or n_tables_on_page >= 2 or n_rows >= 14
+    if n_cols >= 14:
+        size_pt = 5.8 if n_tables_on_page >= 2 else 6.4
+        inset_x, inset_y = 1.2, 1.8
+    elif n_cols >= 10:
+        size_pt = 6.3 if n_tables_on_page >= 2 else 7.0
+        inset_x, inset_y = 1.6, 2.0
+    elif n_cols >= 7:
+        size_pt = 7.0 if n_tables_on_page >= 2 else 7.6
+        inset_x, inset_y = 2.4, 2.4
+    else:
+        size_pt = 7.6 if n_tables_on_page >= 3 else (8.0 if n_tables_on_page == 2 else 8.4)
+        inset_x, inset_y = 3.6, 2.8
+
+    # Extra vertical tightening if the scanned table bbox itself is very compact relative to row count
+    if box_height_bp > 20.0 and n_rows >= 4:
+        pt_per_row = box_height_bp / float(n_rows)
+        if pt_per_row < 11.5:
+            size_pt = min(size_pt, 6.2)
+            inset_y = min(inset_y, 1.5)
+            compact = True
+
+    cols_expr = "(" + ", ".join(f"{w:.2f}fr" for w in weights) + ")"
+
+    if clean.table_style == "booktabs":
+        stroke_expr = (
+            f"(x, y) => (left: none, right: none, "
+            f"top: if y == 0 {{ 0.9pt + black }} else if y == {n_hdr} {{ 0.5pt + black }} else {{ none }}, "
+            f"bottom: if y == {n_rows - 1} {{ 0.9pt + black }} else {{ none }})"
+        )
+    elif clean.table_style == "open_sides":
+        body_top = "0.35pt + luma(90)" if clean.body_h_rules else "none"
+        stroke_expr = (
+            f"(x, y) => ("
+            f"left: if x == 0 {{ none }} else {{ 0.4pt + black }}, "
+            f"right: none, "
+            f"top: if y == 0 {{ 0.9pt + black }} else if y <= {n_hdr} {{ 0.45pt + black }} else {{ {body_top} }}, "
+            f"bottom: if y == {n_rows - 1} {{ 0.9pt + black }} else {{ none }})"
+        )
+    else:
+        # Classic closed full-grid statistical table (outer box + internal dividers)
+        body_top = "0.38pt + black" if clean.body_h_rules else "none"
+        stroke_expr = (
+            f"(x, y) => ("
+            f"left: 0.42pt + black, "
+            f"right: if x == {n_cols - 1} {{ 0.42pt + black }} else {{ none }}, "
+            f"top: if y == 0 {{ 0.85pt + black }} else if y <= {n_hdr} {{ 0.42pt + black }} else {{ {body_top} }}, "
+            f"bottom: if y == {n_rows - 1} {{ 0.85pt + black }} else {{ none }})"
+        )
+
+    align_map = {"l": "left + horizon", "c": "center + horizon", "r": "right + horizon"}
+    cell_lines: list[str] = []
+    plain_texts: list[str] = []
+
+    if clean.caption.strip():
+        plain_texts.append(clean.caption.strip())
+    if clean.note.strip():
+        plain_texts.append(clean.note.strip())
+
+    for r_idx, row in enumerate(clean.rows):
+        row_items: list[str] = []
+        for cell in row:
+            raw_t = cell.text.strip()
+            if raw_t:
+                plain_texts.append(raw_t)
+            # Use `#vcell("...")` when cell is vertical and contains >=2 CJK/printable chars
+            use_vcell = bool(cell.vertical and len(raw_t) >= 2 and re.search(r"[\u4e00-\u9fff]", raw_t))
+            if use_vcell:
+                content_expr = f'[#vcell("{_escape_typst_string(raw_t)}")]'
+            else:
+                esc_t = _escape_typst_cell_text(raw_t)
+                if cell.bold and esc_t:
+                    content_expr = f"[#strong[{esc_t}]]"
+                else:
+                    content_expr = f"[{esc_t}]"
+
+            needs_wrapper = cell.colspan > 1 or cell.rowspan > 1 or cell.align != "c"
+            if needs_wrapper:
+                args: list[str] = []
+                if cell.colspan > 1:
+                    args.append(f"colspan: {cell.colspan}")
+                if cell.rowspan > 1:
+                    args.append(f"rowspan: {cell.rowspan}")
+                if cell.align != "c":
+                    args.append(f"align: {align_map.get(cell.align, 'center + horizon')}")
+                row_items.append(f"table.cell({', '.join(args)}){content_expr}")
+            else:
+                row_items.append(content_expr)
+        cell_lines.append("    " + ", ".join(row_items) + ",")
+
+    tbl_lines = [
+        "  #table(",
+        f"    columns: {cols_expr},",
+        "    align: center + horizon,",
+        f"    inset: (x: {inset_x:.1f}pt, y: {inset_y:.1f}pt),",
+        f"    stroke: {stroke_expr},",
+        *cell_lines,
+        "  )",
+    ]
+
+    blk_args: list[str] = []
+    if clean.caption.strip():
+        blk_args.append(f"caption: [{_escape_typst_cell_text(clean.caption.strip())}]")
+    if clean.note.strip():
+        blk_args.append(f"note: [{_escape_typst_cell_text(clean.note.strip())}]")
+    blk_args.append(f"size: {size_pt:.1f}pt")
+    if compact:
+        blk_args.append("compact: true")
+
+    snippet = f"#table-block({', '.join(blk_args)})[\n" + "\n".join(tbl_lines) + "\n]"
+    return snippet, plain_texts
+
+
+def _parse_table_json(raw: str) -> StructuredTableSpec | None:
+    if not raw:
+        return None
+    m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+        if not isinstance(data, dict) or not data.get("rows"):
+            return None
+        # Normalize lenient shorthand cell formats (`"foo"` -> `{"text": "foo"}`)
+        norm_rows: list[list[dict[str, Any]]] = []
+        for row in data["rows"]:
+            if not isinstance(row, list):
+                continue
+            nrow: list[dict[str, Any]] = []
+            for item in row:
+                if isinstance(item, str):
+                    nrow.append({"text": item})
+                elif isinstance(item, (int, float)):
+                    nrow.append({"text": str(item)})
+                elif isinstance(item, dict):
+                    nrow.append(
+                        {
+                            "text": str(item.get("text", "")),
+                            "colspan": max(1, int(item.get("colspan", 1) or 1)),
+                            "rowspan": max(1, int(item.get("rowspan", 1) or 1)),
+                            "vertical": bool(item.get("vertical", False)),
+                            "align": item.get("align", "c") if item.get("align") in ("l", "c", "r") else "c",
+                            "bold": bool(item.get("bold", False)),
+                        }
+                    )
+            if nrow:
+                norm_rows.append(nrow)
+        if not norm_rows:
+            return None
+        data["rows"] = norm_rows
+        if not data.get("n_cols"):
+            data["n_cols"] = max(sum(c["colspan"] for c in r) for r in norm_rows)
+        if data.get("table_style") not in ("full_grid", "open_sides", "booktabs"):
+            data["table_style"] = "full_grid"
+        return StructuredTableSpec.model_validate(data)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _detect_table_grid_and_annotate(
+    crop_gray: np.ndarray,
+    tbl_top_px: int,
+    tbl_bot_px: int,
+) -> tuple[np.ndarray, int | None, int | None, str | None]:
+    """Pure-CV morphological vertical/horizontal gridline counter + crisp numbered column/row ruler overlay.
+
+    Measures exact physical leaf columns (`cv_n_cols`) and row bands (`cv_n_rows`) on ruled tables
+    (both `full_grid` and `open_sides`) and overlays numbered red column headers `1..N` and row
+    markers `R1..M` in a clean margin strip so the VLM never miscounts wide merged tables!
+    """
+    ch, cw = crop_gray.shape[:2]
+    y0 = max(0, min(ch - 10, tbl_top_px))
+    y1 = max(y0 + 10, min(ch, tbl_bot_px))
+    sub = crop_gray[y0:y1, :]
+    sh_s, sw_s = sub.shape[:2]
+    bgr = cv2.cvtColor(crop_gray, cv2.COLOR_GRAY2BGR)
+    if sh_s < 24 or sw_s < 40:
+        return bgr, None, None, None
+
+    paper = float(np.percentile(sub, 92))
+    ink = (sub.astype(np.float32) < max(60.0, paper - 22.0)).astype(np.uint8)
+
+    # Detect horizontal rules (>= 14% of width to catch sub-header spans too!)
+    h_k = max(18, int(0.14 * sw_s))
+    h_closed = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1)))
+    h_open = cv2.morphologyEx(h_closed, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (h_k, 1)))
+    row_active = np.where(h_open.sum(axis=1) >= h_k)[0]
+    h_groups: list[list[int]] = []
+    for y in row_active:
+        if not h_groups or y - h_groups[-1][-1] > max(4, int(0.015 * sh_s)):
+            h_groups.append([int(y)])
+        else:
+            h_groups[-1].append(int(y))
+    h_centers = [int(np.mean(g)) for g in h_groups]
+
+    # Horizontal span of the table frame (from wide horizontal rules >= 50% width)
+    wide_h = cv2.morphologyEx(
+        h_closed, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(30, int(0.45 * sw_s)), 1))
+    )
+    wide_xs = np.where(wide_h.any(axis=0))[0]
+    if len(wide_xs) < 20:
+        return bgr, None, None, None
+    hx0, hx1 = int(wide_xs[0]), int(wide_xs[-1])
+
+    # Detect vertical rules (>= 18% of table height)
+    v_k = max(12, int(0.18 * sh_s))
+    v_closed = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5)))
+    v_open = cv2.morphologyEx(v_closed, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_k)))
+    col_active = np.where(v_open.sum(axis=0) >= v_k)[0]
+    v_groups: list[list[int]] = []
+    for x in col_active:
+        if not v_groups or x - v_groups[-1][-1] > max(4, int(0.006 * sw_s)):
+            v_groups.append([int(x)])
+        else:
+            v_groups[-1].append(int(x))
+    v_centers = [int(np.mean(g)) for g in v_groups if (hx0 - 12) <= int(np.mean(g)) <= (hx1 + 12)]
+
+    if len(v_centers) < 2:
+        cv_style = "booktabs" if len(h_centers) >= 2 else None
+        return bgr, None, (len(h_centers) - 1 if len(h_centers) >= 2 else None), cv_style
+
+    has_left_border = abs(v_centers[0] - hx0) <= max(14, int(0.025 * sw_s))
+    has_right_border = abs(v_centers[-1] - hx1) <= max(14, int(0.025 * sw_s))
+    if has_left_border and has_right_border:
+        cv_style = "full_grid"
+        col_bounds = v_centers
+    else:
+        cv_style = "open_sides"
+        col_bounds = [hx0, *[x for x in v_centers if (hx0 + 12) < x < (hx1 - 12)], hx1]
+
+    cv_n_cols = len(col_bounds) - 1
+    cv_n_rows = (len(h_centers) - 1) if len(h_centers) >= 2 else None
+    if cv_n_cols < 2 or cv_n_cols > 40:
+        return bgr, None, cv_n_rows, cv_style
+
+    # Add a clean white top column-ruler banner (28px) & left row-ruler strip (34px) — ZERO overlap with table ink!
+    top_bar_h = 28
+    left_bar_w = 34
+    canvas = np.full((ch + top_bar_h, cw + left_bar_w, 3), 255, dtype=np.uint8)
+    canvas[top_bar_h:, left_bar_w:] = bgr
+
+    # Draw numbered column indices `1 .. cv_n_cols` aligned strictly with every physical vertical interval
+    for ci in range(cv_n_cols):
+        cx0 = left_bar_w + col_bounds[ci]
+        cx1 = left_bar_w + col_bounds[ci + 1]
+        cx_mid = (cx0 + cx1) // 2
+        cv2.line(canvas, (cx0, 0), (cx0, top_bar_h + y0), (190, 190, 240), 1)
+        lbl = str(ci + 1)
+        f_sc = 0.42 if (cx1 - cx0) >= 34 else 0.34
+        tw_px = cv2.getTextSize(lbl, cv2.FONT_HERSHEY_SIMPLEX, f_sc, 1)[0][0]
+        cv2.putText(
+            canvas,
+            lbl,
+            (max(cx0 + 1, cx_mid - tw_px // 2), 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            f_sc,
+            (15, 15, 210),
+            1,
+            cv2.LINE_AA,
+        )
+    cv2.line(canvas, (left_bar_w + col_bounds[-1], 0), (left_bar_w + col_bounds[-1], top_bar_h + y0), (190, 190, 240), 1)
+
+    # Draw row indices `R1 .. RM` along the left strip aligned with horizontal rules
+    if cv_n_rows is not None and 2 <= cv_n_rows <= 60:
+        for ri in range(cv_n_rows):
+            ry0 = top_bar_h + y0 + h_centers[ri]
+            ry1 = top_bar_h + y0 + h_centers[ri + 1]
+            ry_mid = (ry0 + ry1) // 2 + 4
+            cv2.line(canvas, (0, ry0), (left_bar_w + hx0, ry0), (220, 200, 190), 1)
+            cv2.putText(
+                canvas,
+                f"R{ri + 1}",
+                (4, min(canvas.shape[0] - 4, max(top_bar_h + 12, ry_mid))),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.38,
+                (180, 40, 20),
+                1,
+                cv2.LINE_AA,
+            )
+
+    return canvas, cv_n_cols, cv_n_rows, cv_style
+
+
+def extract_complex_table_from_scan(
+    scan_gray: np.ndarray,
+    bbox_bp: tuple[float, float, float, float],
+    page_w_bp: float,
+    page_h_bp: float,
+    vlm_config: VLMConfig,
+    *,
+    caption_hint: str = "",
+    note_hint: str = "",
+) -> StructuredTableSpec | None:
+    """High-res 300-DPI table crop + CV gridline ruler -> VLM structured JSON -> deterministic grid validation + repair."""
+    if not vlm_is_configured(vlm_config) or scan_gray.size == 0:
+        return None
+
+    sh, sw = scan_gray.shape[:2]
+    sx = sw / max(page_w_bp, 1.0)
+    sy = sh / max(page_h_bp, 1.0)
+    bx0, by0, bx1, by1 = bbox_bp
+
+    # Pad above to catch table caption, keep bottom pad tight (+6pt) so we NEVER swallow trailing body paragraphs!
+    px0 = max(0, int((bx0 - 10.0) * sx))
+    px1 = min(sw, int((bx1 + 10.0) * sx))
+    py0 = max(0, int((by0 - 26.0) * sy))
+    py1 = min(sh, int((by1 + 6.0) * sy))
+    if px1 - px0 < 30 or py1 - py0 < 24:
+        return None
+
+    raw_crop = scan_gray[py0:py1, px0:px1]
+    tbl_top_rel = max(0, int((by0 - 4.0) * sy) - py0)
+    tbl_bot_rel = min(raw_crop.shape[0], int((by1 + 4.0) * sy) - py0)
+    cw, ch = raw_crop.shape[1], raw_crop.shape[0]
+    # Ensure crisp width (~1600px, max 1.8x upscale) so 6pt vertical CJK characters are crystal clear
+    target_w = min(1800, max(cw, min(1600, round(cw * 1.6))))
+    scale = target_w / float(cw) if abs(target_w - cw) > 20 else 1.0
+    if abs(scale - 1.0) > 1e-3:
+        interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+        crop_rs = cv2.resize(raw_crop, (target_w, max(32, round(ch * scale))), interpolation=interp)
+        tbl_top_rel = round(tbl_top_rel * scale)
+        tbl_bot_rel = round(tbl_bot_rel * scale)
+    else:
+        crop_rs = raw_crop
+
+    crop_bgr, cv_n_cols, cv_n_rows, cv_style = _detect_table_grid_and_annotate(
+        crop_rs, tbl_top_rel, tbl_bot_rel
+    )
+
+    hint_lines: list[str] = []
+    if caption_hint or note_hint:
+        hint_lines.append(f"OCR hints (verify directly on crop!): caption={caption_hint!r}, note={note_hint!r}")
+    if cv_n_cols is not None:
+        hint_lines.append(
+            f"OBJECTIVE PHYSICAL GRIDLINE MEASUREMENT (numbered red ruler along top/left of image!): "
+            f"EXACT leaf columns = {cv_n_cols} (columns 1 through {cv_n_cols}!), "
+            + (f"detected horizontal row bands = {cv_n_rows} (R1..R{cv_n_rows}), " if cv_n_rows else "")
+            + (f"outer border style = `{cv_style}`." if cv_style else "")
+            + f" You MUST set `n_cols: {cv_n_cols}` and account for EVERY SINGLE COLUMN 1..{cv_n_cols} from left to right (do NOT drop the rightmost columns or misalign data rows!)."
+        )
+    hint_block = ("\n".join(hint_lines) + "\n") if hint_lines else ""
+
+    prompt = (
+        "You are a Precision Table Structure Extractor reading a high-resolution crop of ONE single table from a scanned book.\n"
+        f"{hint_block}"
+        "Extract EVERY header row, EVERY data row, EVERY column, EVERY merged cell (`colspan`, `rowspan`), and EVERY number with 100% precision.\n\n"
+        "CRITICAL RULES FOR MULTI-LEVEL & VERTICAL-HEADER TABLES:\n"
+        "1. Follow the red numbered column ruler `1, 2, ..., N` along the top edge! Count EVERY leaf column from 1 through N — including narrow leftmost row-label columns and the rightmost `共计`/`合计` column!\n"
+        "2. For EVERY row (R1, R2, ... including multi-level merged header rows!), verify that `sum(colspan of cells in this row) + (columns occupied by active rowspans from earlier rows) == n_cols`!\n"
+        "   Double-check `rowspan` on header cells carefully: header cells MUST ONLY span the header rows (e.g. R1..R3 -> `rowspan: 3`), NEVER spilling into the first data row (R4)!\n"
+        "3. When a narrow column header stacks Chinese characters VERTICALLY top-to-bottom (e.g. `报/了/后/悔/的`, `压/（押）/送/来/的`, `被/斗/户/来/的`, `共/计`), read it top-to-bottom as a normal string (`\"报了后悔的\"`, `\"共计\"`) and set `\"vertical\": true`!\n"
+        "4. Preserve exact numbers, decimals, `%`, blank cells (`\"\"`), and row totals (`合计`/`总计`/`共计`). Read each data cell strictly aligned under its column number `1..N`!\n"
+        "5. Leave `\"note\"` as `\"\"` unless a complete short `资料来源：` / `注：` line sits cleanly inside this crop (NEVER put a partial/truncated paragraph in `note`!).\n"
+        "6. Check the outer borders (`full_grid`, `open_sides`, `booktabs`) and `body_h_rules` (`true` if horizontal lines separate data rows).\n\n"
+        "Return ONLY ONE strict JSON object with this exact schema:\n"
+        "{\n"
+        '  "caption": "表 X-Y ...",\n'
+        '  "note": "",\n'
+        f'  "n_cols": {cv_n_cols or 16},\n'
+        '  "n_header_rows": 3,\n'
+        f'  "table_style": "{cv_style or "full_grid"}",\n'
+        '  "body_h_rules": true,\n'
+        '  "col_weights": [1.0, ...],\n'
+        '  "rows": [\n'
+        '    [{"text": "", "colspan": 2, "rowspan": 3, "vertical": false, "align": "c"}, ...],\n'
+        "    ...\n"
+        "  ]\n"
+        "}\n"
+        "Return ONLY valid JSON (no markdown commentary)."
+    )
+
+    raw = call_mllm_vision(prompt, [crop_bgr], vlm_config, max_tokens=4096, temperature=0.0)
+    spec = _parse_table_json(raw or "")
+    if spec is None:
+        return None
+
+    # Fill missing caption from hint; drop any accidentally truncated note ending in `,`/`，`/`、`
+    if not spec.caption.strip() and caption_hint.strip():
+        spec = spec.model_copy(update={"caption": caption_hint.strip()})
+    clean_note = spec.note.strip()
+    if clean_note and clean_note[-1] in ("，", ",", "、", "：", ":", "（", "("):
+        clean_note = ""
+    if not clean_note and note_hint.strip():
+        clean_note = note_hint.strip()
+    spec = spec.model_copy(update={"note": clean_note})
+    if cv_style in ("full_grid", "open_sides", "booktabs"):
+        spec = spec.model_copy(update={"table_style": cv_style})  # type: ignore[arg-type]
+
+    ok, errs = validate_table_grid(spec)
+    # Also trigger targeted repair if VLM miscounted physical gridline columns (`cv_n_cols`) or dropped rows!
+    if cv_n_cols is not None and cv_n_cols >= 3 and spec.n_cols != cv_n_cols:
+        ok = False
+        errs.insert(
+            0,
+            f"COLUMN COUNT MISMATCH: Physical vertical gridlines measure EXACTLY {cv_n_cols} columns (labeled 1..{cv_n_cols} in red at top of image), but your JSON set n_cols={spec.n_cols}! Recount columns 1..{cv_n_cols} carefully (check rightmost columns & leftmost row-label columns)!",
+        )
+    if cv_n_rows is not None and cv_n_rows >= 3 and len(spec.rows) < cv_n_rows:
+        ok = False
+        errs.append(
+            f"ROW COUNT MISMATCH: Physical horizontal gridlines measure {cv_n_rows} row bands (R1..R{cv_n_rows}), but your JSON only has {len(spec.rows)} rows! Check if a header cell's rowspan spilled into the first data row!"
+        )
+
+    if not ok:
+        repair_prompt = (
+            "Your extracted table JSON failed deterministic 2D grid & physical gridline verification!\n"
+            "Exact mismatches:\n"
+            + "\n".join(f"  - {e}" for e in errs[:14])
+            + "\n\nRe-inspect the cropped table image carefully using the red numbered column ruler `1..N` along the top and row ruler `R1..M` on the left.\n"
+            f"Fix `n_cols`, `n_header_rows`, `colspan`, `rowspan`, and every row so ALL {cv_n_cols or spec.n_cols} columns and EVERY data row are 100% present and aligned!\n"
+            f"Previous JSON:\n```json\n{spec.model_dump_json()}\n```\n\n"
+            "Return ONLY the corrected complete JSON object."
+        )
+        raw_fix = call_mllm_vision(repair_prompt, [crop_bgr], vlm_config, max_tokens=4096, temperature=0.0)
+        fixed = _parse_table_json(raw_fix or "")
+        if fixed is not None:
+            if not fixed.caption.strip() and spec.caption.strip():
+                fixed = fixed.model_copy(update={"caption": spec.caption})
+            fn_clean = fixed.note.strip()
+            if fn_clean and fn_clean[-1] in ("，", ",", "、", "：", ":", "（", "("):
+                fn_clean = ""
+            fixed = fixed.model_copy(update={"note": fn_clean})
+            if cv_style in ("full_grid", "open_sides", "booktabs"):
+                fixed = fixed.model_copy(update={"table_style": cv_style})  # type: ignore[arg-type]
+            ok2, errs2 = validate_table_grid(fixed)
+            col_ok2 = cv_n_cols is None or fixed.n_cols == cv_n_cols
+            col_ok1 = cv_n_cols is None or spec.n_cols == cv_n_cols
+            if (col_ok2 and not col_ok1) or ok2 or len(errs2) < len(errs):
+                spec = fixed
+
+    return repair_table_grid_deterministic(spec)

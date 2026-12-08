@@ -787,6 +787,105 @@ def _build_diagram_text_items(
     return items
 
 
+_RE_STANDALONE_FIG_CAPTION = re.compile(
+    r"^\s*[\(（]?\s*(?:图\s*[\d一二三四五六七八九十]+(?:[\-—–.\s·]\d+)*"
+    r"|Fig(?:ure)?\.?\s*\d+(?:[.\-]\d+)*|Diagram\s*\d+|Chart\s*\d+)",
+    re.IGNORECASE,
+)
+
+
+def _strip_detached_bottom_caption(
+    roi: np.ndarray,
+    dens: np.ndarray,
+    *,
+    caption_hint: str = "",
+    caption_y0_rel_px: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, str, int]:
+    """Detach and trim a standalone bottom figure caption (`图 N-M` / `Fig. ...`) before vector contour tracing.
+
+    Prevents ghost raster-traced caption ink from remaining baked into pure-vector figure PDFs when
+    PP-DocLayout's figure bbox absorbs the caption line below the diagram.
+    """
+    rh, rw = roi.shape[:2]
+    if rh < 70 or rw < 70:
+        return roi, dens, "", 0
+
+    # Fast exact geometry trim if an external `caption_bbox_bp` already overlaps the bottom 32% of this crop
+    if caption_y0_rel_px is not None and (0.62 * rh) <= caption_y0_rel_px <= (rh - 8):
+        cut_y = max(int(0.55 * rh), int(caption_y0_rel_px) - 3)
+        return roi[:cut_y, :], dens[:cut_y, :], caption_hint.strip(), rh - cut_y
+
+    # Otherwise detect a whitespace-separated single-line ink band in the bottom 35% of `roi`
+    row_has_ink = (dens > 0.30).sum(axis=1) >= max(2, int(0.008 * rw))
+    active = np.where(row_has_ink)[0]
+    if len(active) < 8:
+        return roi, dens, "", 0
+
+    b1 = int(active[-1]) + 1
+    b0 = b1 - 1
+    blank_run = 0
+    for r_i in range(b1 - 1, -1, -1):
+        if row_has_ink[r_i]:
+            b0 = r_i
+            blank_run = 0
+        else:
+            blank_run += 1
+            if blank_run >= 2:
+                break
+
+    band_h = b1 - b0
+    if b0 < int(0.65 * rh) or band_h < 6 or band_h > max(36, int(0.22 * rh)):
+        return roi, dens, "", 0
+
+    # Find lowest active diagram row strictly above `b0`
+    above_active = active[active < b0]
+    if len(above_active) == 0:
+        return roi, dens, "", 0
+    gap_top = int(above_active[-1])
+    gap_h = b0 - gap_top
+    if gap_h < 2 or gap_top < int(0.35 * rh):
+        return roi, dens, "", 0
+
+    # Verify via RapidOCR that the detached bottom strip is genuinely a figure caption (never an axis label!)
+    # Surround with clean white border so PP-OCR detector never misses tight single-line text!
+    strip = roi[max(0, b0 - 3) : min(rh, b1 + 3), :]
+    sh_s, sw_s = strip.shape[:2]
+    if sh_s < 6 or sw_s < 16:
+        return roi, dens, "", 0
+    up_s = 2.0 if sh_s < 45 else 1.2
+    up_img = cv2.resize(strip, (round(sw_s * up_s), round(sh_s * up_s)), interpolation=cv2.INTER_CUBIC)
+    up_img = cv2.copyMakeBorder(up_img, 18, 18, 24, 24, cv2.BORDER_CONSTANT, value=255)
+    bgr = cv2.cvtColor(up_img, cv2.COLOR_GRAY2BGR)
+    txts: list[str] = []
+    try:
+        eng = _get_rapidocr_engine()
+        res = eng(bgr)
+        if res is not None and getattr(res, "txts", None):
+            txts = [str(t).strip() for t in res.txts if str(t).strip()]
+        elif isinstance(res, tuple) and res[0]:
+            txts = [str(item[1]).strip() for item in res[0] if len(item) >= 2 and str(item[1]).strip()]
+    except Exception:  # noqa: BLE001
+        return roi, dens, "", 0
+
+    joined = " ".join(txts).strip()
+    if not joined:
+        return roi, dens, "", 0
+
+    is_caption = bool(_RE_STANDALONE_FIG_CAPTION.match(joined))
+    if not is_caption and caption_hint.strip():
+        # Match numeric figure tag (e.g. `6-17` inside `图 6-17`) if OCR dropped `图` on tiny font
+        hint_nums = re.findall(r"\d+(?:[\-—–.]\d+)+", caption_hint)
+        if hint_nums and any(hn in joined.replace(" ", "") for hn in hint_nums):
+            is_caption = True
+
+    if not is_caption:
+        return roi, dens, "", 0
+
+    cut_y = min(b0 - 2, gap_top + max(4, gap_h // 3))
+    cut_y = max(int(0.40 * rh), min(rh - 4, cut_y))
+    return roi[:cut_y, :], dens[:cut_y, :], joined, rh - cut_y
+
+
 def reconstruct_vector_diagram(
     work_gray: np.ndarray,
     region: NonTextRegion,
@@ -805,12 +904,80 @@ def reconstruct_vector_diagram(
     When `separate_text=True` and embedded CJK labels are detected (e.g. flowchart boxes), performs
     connected-component-safe text erasure BEFORE contour tracing (preserving enclosing frames/axes)
     and overlays the labels back as crisp, selectable embedded OpenType vector glyphs!
+    Automatically detaches and strips standalone bottom caption ink (`图 N-M` / `Fig. ...`) so the
+    typeset caption never duplicates traced caption outlines inside the figure PDF.
     """
     h, w = work_gray.shape
     x0, y0, x1, y1 = region.bbox_px
     pad = 8
     cx0, cy0 = max(0, int(x0) - pad), max(0, int(y0) - pad)
     cx1, cy1 = min(w, int(x1) + pad), min(h, int(y1) + pad)
+
+    # Ink-boundary-safe auto-expansion: if PP-DocLayout clipped through an axis label (e.g. `O, a, b, x`)
+    # or arrowhead right on the crop border, expand up to ~8% (<=42px) until 3 clean whitespace rows/cols!
+    init_roi = work_gray[cy0:cy1, cx0:cx1]
+    if init_roi.size > 0:
+        paper_est = float(np.percentile(init_roi, 95))
+        ink_thresh = max(60.0, paper_est - 32.0)
+        max_exp = min(44, max(20, int(0.09 * max(cy1 - cy0, cx1 - cx0))))
+
+        # Expand bottom if bottom 2 rows still carry active ink (rescues clipped x-axis tick labels without crossing into captions!)
+        if cy1 < h and int((work_gray[max(cy0, cy1 - 2) : cy1, cx0:cx1] < ink_thresh).sum()) >= 3:
+            blank_run = 0
+            for _ in range(max_exp):
+                if cy1 >= h:
+                    break
+                if int((work_gray[cy1, cx0:cx1] < ink_thresh).sum()) >= 2:
+                    cy1 += 1
+                    blank_run = 0
+                else:
+                    blank_run += 1
+                    cy1 += 1
+                    if blank_run >= 2:
+                        break
+        # Expand right if right 2 cols carry active ink (rescues clipped x-axis arrow/label!)
+        if cx1 < w and int((work_gray[cy0:cy1, max(cx0, cx1 - 2) : cx1] < ink_thresh).sum()) >= 3:
+            blank_run = 0
+            for _ in range(max_exp):
+                if cx1 >= w:
+                    break
+                if int((work_gray[cy0:cy1, cx1] < ink_thresh).sum()) >= 2:
+                    cx1 += 1
+                    blank_run = 0
+                else:
+                    blank_run += 1
+                    cx1 += 1
+                    if blank_run >= 4:
+                        break
+        # Expand left/top gently if clipped
+        if cx0 > 0 and int((work_gray[cy0:cy1, cx0 : min(cx1, cx0 + 2)] < ink_thresh).sum()) >= 3:
+            blank_run = 0
+            for _ in range(max_exp // 2):
+                if cx0 <= 0:
+                    break
+                if int((work_gray[cy0:cy1, cx0 - 1] < ink_thresh).sum()) >= 2:
+                    cx0 -= 1
+                    blank_run = 0
+                else:
+                    blank_run += 1
+                    cx0 -= 1
+                    if blank_run >= 4:
+                        break
+        if cy0 > 0 and int((work_gray[cy0 : min(cy1, cy0 + 2), cx0:cx1] < ink_thresh).sum()) >= 3:
+            blank_run = 0
+            for _ in range(max_exp // 2):
+                if cy0 <= 0:
+                    break
+                if int((work_gray[cy0 - 1, cx0:cx1] < ink_thresh).sum()) >= 2:
+                    cy0 -= 1
+                    blank_run = 0
+                else:
+                    blank_run += 1
+                    cy0 -= 1
+                    if blank_run >= 4:
+                        break
+        x0, y0, x1, y1 = float(cx0), float(cy0), float(cx1), float(cy1)
+
     roi = work_gray[cy0:cy1, cx0:cx1]
     rh, rw = roi.shape
 
@@ -819,6 +986,22 @@ def reconstruct_vector_diagram(
     ink = float(np.percentile(roi, 2))
     span = max(paper - ink, 35.0)
     dens = np.clip((paper - roi.astype(np.float32)) / span, 0.0, 1.0)
+
+    # Strip any detached bottom figure caption (`图 6-17`, `Fig. 2.1`) BEFORE contour tracing!
+    cap_y0_rel_px: float | None = None
+    if caption_bbox_bp is not None and scale_pt_per_px > 0:
+        cap_y0_rel_px = (float(caption_bbox_bp[1]) / scale_pt_per_px) - float(cy0)
+    roi, dens, stripped_cap, trimmed_px = _strip_detached_bottom_caption(
+        roi,
+        dens,
+        caption_hint=caption,
+        caption_y0_rel_px=cap_y0_rel_px,
+    )
+    if trimmed_px > 0:
+        rh, rw = roi.shape
+        y1 = max(y0 + 10.0, y1 - float(trimmed_px))
+        if not caption.strip() and stripped_cap:
+            caption = stripped_cap
 
     # 2x smooth upscale -> subpixel clean binary mask -> remove tiny scan dust speckles
     up_scale = 2

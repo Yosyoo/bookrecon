@@ -1,0 +1,334 @@
+"""Comprehensive unit tests for BookRecon v15 Whole-Book Layout Inversion, Complex Tables, and Diagram Trimming."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pdfplumber
+
+from bookrecon.config import VLMConfig
+from bookrecon.harness import (
+    BookHierarchySpec,
+    StructuredTableSpec,
+    TableCellSpec,
+    compile_book_theme_typst,
+    emit_complex_table_typst,
+    repair_table_grid_deterministic,
+    validate_table_grid,
+)
+from bookrecon.harness.hierarchical_vlm import HeaderMasterSpec
+from bookrecon.nontext.detect import NonTextRegion
+from bookrecon.nontext.reconstruct import reconstruct_vector_diagram
+from bookrecon.program import BookProgram, BookSpecV2, GridSpec, LeadingRule, SizeCode, StyleV2
+from bookrecon.spec import (
+    BookTemplate,
+    build_whole_book_detail_crops,
+    build_whole_book_visual_boards,
+    render_whole_book_exemplars,
+    scan_whole_book_census,
+)
+from bookrecon.typst_engine.compiler import compile_book_typst
+from bookrecon.typst_engine.palette import build_typst_palette
+
+
+def _make_minimal_book_context() -> tuple[BookProgram, BookTemplate]:
+    sz = SizeCode(system="hao", name="五号", size_pt=10.5)
+    lr = LeadingRule(name="1.5x", leading_pt=15.75)
+    spec_v2 = BookSpecV2(
+        scale_pt_per_px=72.0 / 300.0,
+        estimated_dpi=300.0,
+        grid=GridSpec(n_chars=34, m_lines=30, leading_rule=lr),
+        styles={"body": StyleV2(role="body", size=sz, leading_rule=lr)},
+    )
+    prog = BookProgram(source_sha256="0" * 64, spec=spec_v2, content={"pages": []})
+    tmpl = BookTemplate(
+        trim_width_bp=455.0,
+        trim_height_bp=640.0,
+        margin_inner_bp=56.0,
+        margin_outer_bp=56.0,
+        margin_top_bp=62.0,
+        margin_bottom_bp=56.0,
+        body_font_path="",
+        latin_font_path="",
+        math_font_path="",
+        body_size_pt=10.5,
+        body_leading_pt=15.75,
+        heading_size_pt=14.0,
+    )
+    return prog, tmpl
+
+
+def test_whole_book_census_synthetic_pdf(tmp_path: Path) -> None:
+    """Verify scan_whole_book_census detects parity flip, flanking_short header, mirrored folios, footnotes & archetypes."""
+    prog, tmpl = _make_minimal_book_context()
+    pal = build_typst_palette(tmpl)
+    spec = BookHierarchySpec(
+        header=HeaderMasterSpec(
+            present=True,
+            has_folio=False,
+            odd_align="right",
+            even_align="left",
+            rule_style="flanking_short",
+        ),
+    )
+    spec.footer.present = True
+    spec.footer.odd_align = "right"
+    spec.footer.even_align = "left"
+    spec.footnote.marker_style = "circled"
+    theme = compile_book_theme_typst(spec, pal, tmpl, prog)
+
+    prose = "这是一段用于测试全书版式普查功能的中文正文段落，涵盖奇偶页眉镜像、底端页码偏移以及多种页面结构原型。"
+    pages_typ: list[str] = [theme]
+    # PDF page 1 = frontmatter / opener (no header, no folio); PDF pages 2..8 = printed folios 1..7 -> parity_flip = 1!
+    pages_typ.append(
+        "#set page(width: 455pt, height: 640pt, margin: (left: 56pt, right: 56pt, top: 62pt, bottom: 56pt), header: none, footer: none)\n"
+        "#v(80pt)\n#h1[第一章 绪论]\n" + ("\n\n".join([prose * 2] * 4))
+    )
+    for pdf_p in range(2, 9):
+        folio = pdf_p - 1  # Printed folio 1..7 -> (pdf_p - folio) % 2 == 1!
+        is_odd_s = "true" if (folio % 2 == 1) else "false"
+        hdr_title = "第一章 绪论" if (folio % 2 == 1) else "测试书名全书普查"
+        body_extra = ""
+        if pdf_p == 4:
+            # Table archetype
+            body_extra = (
+                "\n#table-block(caption: [表 1-1 测试统计表])[\n"
+                "  #table(columns: (1.5fr, 1fr, 1fr, 1fr, 1fr), stroke: 0.5pt + black,\n"
+                "    [项目], [甲], [乙], [丙], [合计],\n"
+                "    [第一组], [12], [18], [20], [50],\n"
+                "    [第二组], [15], [25], [30], [70],\n"
+                "    [第三组], [10], [22], [18], [50],\n"
+                "    [总计], [37], [65], [68], [170])\n]\n"
+            )
+        elif pdf_p == 5:
+            # Indented Kaiti quote archetype
+            body_extra = "\n#indent-quote[" + (prose * 3) + "\n\n" + (prose * 3) + "]\n"
+        elif pdf_p in (3, 6):
+            # Footnote archetype with circled markers
+            body_extra = (
+                "\n根据相关档案记载#fn[《华北解放区历史资料选编》第12页。]，"
+                "各地村庄的组织动员呈现明显差异#fn[《冀中区党委工作报告》（1948年），河北省档案馆。]。\n"
+            )
+        pages_typ.append(
+            "\n#pagebreak(weak: true)\n"
+            f"#let IS_ODD_PAGE = {is_odd_s}\n"
+            f"#set page(width: 455pt, height: 640pt, margin: (left: 56pt, right: 56pt, top: 62pt, bottom: 56pt), "
+            f"header-ascent: 14pt, footer-descent: 14pt, "
+            f"header: [#page-header([{hdr_title}], is_odd: IS_ODD_PAGE)], "
+            f"footer: [#page-footer([{folio}], is_odd: IS_ODD_PAGE)])\n"
+            + "\n\n".join([prose * 2] * 3)
+            + body_extra
+            + "\n\n"
+            + prose * 2
+        )
+
+    res = compile_book_typst("\n".join(pages_typ), pal, tmp_path / "synth_book", ppi=144.0)
+    assert res.page_count == 8
+
+    census = scan_whole_book_census(res.pdf_path, max_sample_pages=8, max_exemplars=6)
+    assert census.total_pages == 8
+    assert census.pages_scanned == 8
+    assert census.printed_parity_flip == 1
+    assert census.is_printed_odd(2) is True  # PDF p.2 == printed folio 1 (ODD)
+    assert census.is_printed_odd(3) is False  # PDF p.3 == printed folio 2 (EVEN)
+    assert census.header_rule_style == "flanking_short"
+    assert census.header_odd_align == "right"
+    assert census.header_even_align == "left"
+    assert census.footer_present is True
+    assert census.footer_odd_align == "right"
+    assert census.footer_even_align == "left"
+    assert census.footnote_marker_style == "circled"
+    assert len(census.exemplar_pages) >= 4
+    assert "odd_body" in census.exemplar_roles.values()
+    assert "even_body" in census.exemplar_roles.values()
+
+    ex_grays = render_whole_book_exemplars(res.pdf_path, census, dpi=180.0)
+    contact, hf = build_whole_book_visual_boards(ex_grays, census)
+    details = build_whole_book_detail_crops(ex_grays, census)
+    assert contact is not None and contact.shape[0] > 200
+    assert hf is not None and hf.shape[0] > 100
+    assert details is not None and details.shape[0] > 100
+
+
+def test_table_grid_validator_and_16col_vcell_compile(tmp_path: Path) -> None:
+    """Verify deterministic 2D colspan/rowspan validation, repair, and pure-vector 16-col `#vcell` compilation."""
+    # 16-column 3-level merged vertical-header table (mirrors complex statistical tables like 表 3-14!)
+    hdr0 = [
+        TableCellSpec(text="县别", rowspan=3),
+        TableCellSpec(text="兵员合计", colspan=3),
+        TableCellSpec(text="新兵来源", colspan=6),
+        TableCellSpec(text="复员归队", colspan=4),
+        TableCellSpec(text="比率", colspan=2),
+    ]
+    hdr1 = [
+        TableCellSpec(text="总数", rowspan=2, vertical=True),
+        TableCellSpec(text="参军人数", colspan=2),
+        TableCellSpec(text="贫雇农", colspan=3),
+        TableCellSpec(text="中农", colspan=3),
+        TableCellSpec(text="归队逃兵", colspan=2),
+        TableCellSpec(text="退回重补", colspan=2),
+        TableCellSpec(text="占人口%", rowspan=2, vertical=True),
+        TableCellSpec(text="占青壮%", rowspan=2, vertical=True),
+    ]
+    hdr2 = [
+        TableCellSpec(text=lbl, vertical=True)
+        for lbl in [
+            "青壮年", "干部", "男丁", "青妇", "民兵", "男丁", "民兵", "党员", "本区", "外区", "原村", "转区",
+        ]
+    ]
+    data_rows = [
+        [TableCellSpec(text=f"第{r}区")] + [TableCellSpec(text=str(10 * r + c)) for c in range(15)]
+        for r in range(1, 7)
+    ]
+    spec = StructuredTableSpec(
+        caption="表 3-14 复杂十六列三层合并竖排表头测试表",
+        note="资料来源：合成测试统计表。",
+        n_cols=16,
+        n_header_rows=3,
+        table_style="open_sides",
+        rows=[hdr0, hdr1, hdr2, *data_rows],
+    )
+    ok, errs = validate_table_grid(spec)
+    assert ok, f"Expected valid 16-col grid, got errors: {errs}"
+
+    # Verify deliberately broken ragged grid is caught and deterministically repaired
+    broken = spec.model_copy(
+        update={
+            "rows": [
+                hdr0,
+                hdr1[:-1],  # missing last column (frees col 16 on row 2 & 3)!
+                hdr2 + [TableCellSpec(text="多余列1"), TableCellSpec(text="多余列2")],  # overflows by 1!
+                *data_rows,
+            ]
+        }
+    )
+    ok_bad, errs_bad = validate_table_grid(broken)
+    assert not ok_bad and len(errs_bad) >= 2
+    repaired = repair_table_grid_deterministic(broken)
+    ok_rep, errs_rep = validate_table_grid(repaired)
+    assert ok_rep, f"Repaired grid still invalid: {errs_rep}"
+
+    # Emit Typst snippet and compile cleanly to 1-page pure-vector PDF with 0 raster images!
+    snippet, plain_texts = emit_complex_table_typst(spec, n_tables_on_page=2)
+    assert '#vcell("总数")' in snippet
+    assert "compact: true" in snippet
+    assert "表 3-14" in plain_texts[0]
+
+    prog, tmpl = _make_minimal_book_context()
+    pal = build_typst_palette(tmpl)
+    theme = compile_book_theme_typst(BookHierarchySpec(), pal, tmpl, prog)
+    doc = (
+        theme
+        + "\n#set page(width: 455pt, height: 640pt, margin: (left: 42pt, right: 42pt, top: 48pt, bottom: 48pt))\n"
+        + snippet
+        + "\n"
+        + snippet
+    )
+    res = compile_book_typst(doc, pal, tmp_path / "tbl16", ppi=144.0)
+    assert res.page_count == 1
+    assert res.total_image_xobjects == 0
+    with pdfplumber.open(res.pdf_path) as pdf:
+        txt = pdf.pages[0].extract_text() or ""
+    assert "兵员合计" in txt
+    assert "第1区" in txt and "第6区" in txt
+
+
+def test_vector_diagram_boundary_rescue_and_caption_trim(tmp_path: Path) -> None:
+    """Verify reconstruct_vector_diagram rescues border-clipped ink AND trims detached bottom captions."""
+    # Draw clean synthetic diagram on 300-DPI white canvas: axes + curve + bottom caption "Fig. 2.1"
+    canvas = np.full((600, 600), 255, dtype=np.uint8)
+    # Axes and curve inside y=[80..320], x=[100..460]
+    cv2.line(canvas, (120, 100), (120, 310), 0, 3)
+    cv2.line(canvas, (120, 310), (450, 310), 0, 3)
+    cv2.line(canvas, (120, 310), (420, 140), 0, 3)
+    # Axis tick label "O" sitting right below y=310 (y=316..342)
+    cv2.putText(canvas, "O", (112, 340), cv2.FONT_HERSHEY_SIMPLEX, 0.85, 0, 2, cv2.LINE_AA)
+    # Detached bottom caption "Fig. 2.1" separated by whitespace gap (y=368..400)
+    cv2.putText(canvas, "Fig. 2.1", (215, 396), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 0, 2, cv2.LINE_AA)
+
+    scale_pt = 72.0 / 300.0
+    # Case A: Clipped bbox cutting through "O" at y=322 -> must expand to rescue "O" WITHOUT swallowing "Fig. 2.1"!
+    reg_clipped = NonTextRegion(region_index=0, kind="vector_diagram", bbox_px=(95, 85, 465, 322), score=0.95)
+    rec_a = reconstruct_vector_diagram(
+        canvas, reg_clipped, scale_pt, tmp_path / "diag_rescued.pdf", separate_text=False
+    )
+    assert rec_a.height_bp > (322 - 85) * scale_pt  # rescued clipped bottom ink!
+
+    # Case B: Over-inclusive bbox swallowing "Fig. 2.1" (y=415) -> must strip "Fig. 2.1" & populate caption!
+    reg_with_cap = NonTextRegion(region_index=1, kind="vector_diagram", bbox_px=(95, 85, 465, 415), score=0.95)
+    rec_b = reconstruct_vector_diagram(
+        canvas, reg_with_cap, scale_pt, tmp_path / "diag_trimmed.pdf", separate_text=False
+    )
+    assert rec_b.height_bp < (395 - 85) * scale_pt
+    assert "2.1" in rec_b.caption or "Fig" in rec_b.caption
+
+
+def test_book_spec_cache_roundtrip(tmp_path: Path) -> None:
+    """Verify BookHierarchySpec + font palette cache write/read produces zero-drift identical specs."""
+    from bookrecon.glyphs.font_catalog import InferredFontPalette
+    from bookrecon.harness import run_hierarchical_vlm_harness
+
+    prog, tmpl = _make_minimal_book_context()
+    # Provide 1 synthetic page with empty VLMConfig (offline path -> exercises cache save + cache hit!)
+    prog.content["pages"] = [
+        {
+            "page_number": 2,
+            "width_bp": 455.0,
+            "height_bp": 640.0,
+            "lines": [],
+            "nontext_blocks": [],
+        }
+    ]
+    blank_scan = np.full((640, 455), 250, dtype=np.uint8)
+    cache_dir = tmp_path / "book_cache"
+    cfg = VLMConfig(api_key_env="__BOOKRECON_TEST_UNSET_KEY__", base_url="", model="")
+
+    # Pre-seed cache with a distinctive locked spec and verify cache-hit loads it verbatim
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    locked = BookHierarchySpec(
+        book_genre="Locked Cached Monograph",
+        period_style="fullwidth_dot",
+        period_char="．",
+        header=HeaderMasterSpec(rule_style="flanking_short", odd_align="right", even_align="left"),
+    )
+    (cache_dir / "hierarchy_spec.json").write_text(locked.model_dump_json(indent=2), encoding="utf-8")
+    (cache_dir / "font_palette.json").write_text(InferredFontPalette().model_dump_json(indent=2), encoding="utf-8")
+
+    # Calling run_hierarchical_vlm_harness with offline VLMConfig hits cache on Stage 0/1
+    # (0 pages composed when VLM is unconfigured; compile may raise RuntimeError on empty book)
+    res = None
+    try:
+        res = run_hierarchical_vlm_harness(
+            prog,
+            tmpl,
+            {2: blank_scan},
+            tmp_path / "run_out",
+            vlm_config=cfg,
+            max_rounds=1,
+            book_spec_cache=cache_dir,
+        )
+    except RuntimeError as exc:
+        assert "compile" in str(exc).lower() or "typst" in str(exc).lower() or "empty" in str(exc).lower()
+    if res is not None:
+        assert res.spec_cache_hit is True
+    loaded = BookHierarchySpec.model_validate_json((tmp_path / "run_out" / "hierarchy_spec.json").read_text(encoding="utf-8"))
+    assert loaded.book_genre == "Locked Cached Monograph"
+    assert loaded.header.rule_style == "flanking_short"
+    assert loaded.period_char == "．"
+
+
+def test_auto_fix_unknown_math_var() -> None:
+    """Verify zero-token deterministic fixer splits LaTeX-style adjacent math identifiers (`px`, `ax`, `xOy`, `dx`)."""
+    from bookrecon.harness.hierarchical_vlm import _auto_fix_unknown_math_var
+
+    src = "抛物线 $y^2 = 2px$ 在 $xOy$ 平面上的积分 $integral varphi(t) dx$ 中 px 不在数学模式里。"
+    f1 = _auto_fix_unknown_math_var(src, "error: unknown variable: px")
+    assert f1 is not None and "$y^2 = 2p x$" in f1 and "中 px 不在" in f1
+    f2 = _auto_fix_unknown_math_var(f1, "error: unknown variable: xOy")
+    assert f2 is not None and "$x O y$" in f2
+    f3 = _auto_fix_unknown_math_var(f2, "error: unknown variable: dx")
+    assert f3 is not None and "$integral varphi(t) dif x$" in f3
+    f4 = _auto_fix_unknown_math_var(f3, "error: unknown variable: varphi")
+    assert f4 is not None and "$integral phi(t) dif x$" in f4
