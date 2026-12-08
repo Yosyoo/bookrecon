@@ -1,0 +1,18 @@
+{
+  "numbering": "1-based physical PDF page numbers; printed labels are separate",
+  "math": {
+    "input": "data/books/高等数学·上册 第七版 (同济大学数学系).pdf",
+    "probe": [20],
+    "development": [16, 20, 150, 250],
+    "calibration": [17, 18, 30, 50, 100, 200],
+    "test": [11, 19, 40, 70, 300, 350, 400, 440]
+  },
+  "social": {
+    "input": "data/books/当兵_华北根据地农民如何走向战场.pdf",
+    "probe": [12],
+    "development": [6, 12, 17, 40],
+    "calibration": [7, 8, 18, 19, 30, 70],
+    "test": [9, 10, 11, 50, 100, 150, 200, 450],
+    "native_extra_pages": [465]
+  }
+}

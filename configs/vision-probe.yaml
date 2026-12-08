@@ -1,0 +1,24 @@
+dpi: 300
+render_dpi: 150
+max_rounds: 3
+max_render_calls: 16
+vlm:
+  base_url: https://api.deepseek.com
+  model: deepseek-flash
+  api_key_env: BOOKRECON_VLM_API_KEY
+  structured_output: false
+  max_tokens: 8192
+  thinking_mode: disabled
+  contract_attempts: 1
+  # Conservative peak/uncached CNY rates checked 2026-11-16, not an actual bill.
+  # https://api-docs.deepseek.com/zh-cn/quick_start/pricing/
+  input_price_per_million: 2
+  output_price_per_million: 8
+ocr:
+  provider: paddle_local
+  local_vl_model: models/PaddleOCR-VL-1.6
+budget:
+  amount: null
+  currency: CNY
+  max_vlm_calls: 6
+  max_ocr_calls: 4

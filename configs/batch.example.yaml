@@ -1,0 +1,26 @@
+# Copy and set prices + the budget chosen AFTER the real two-page probe.
+dpi: 300
+render_dpi: 150
+renderer_backend: native
+shared_styles: true
+visual_feedback: true
+max_rounds: 3
+max_render_calls: 24
+candidate_limit: 4
+geometry_tolerance_bp: 1
+minimum_text_fraction: 0.95
+vlm:
+  base_url: ""
+  model: ""
+  max_tokens: 8192
+  input_price_per_million: null
+  output_price_per_million: null
+ocr:
+  provider: paddle_local
+  local_vl_model: models/PaddleOCR-VL-1.6
+budget:
+  amount: null
+  currency: CNY
+  max_vlm_calls: 100
+  max_ocr_calls: 40
+  allow_unknown_cost: false

@@ -1,0 +1,23 @@
+# All credentials come from environment variables; never put keys in this file.
+dpi: 300
+render_dpi: 150
+max_rounds: 3
+candidate_limit: 4
+max_render_calls: 16
+vlm:
+  base_url: ""
+  model: ""
+  api_key_env: BOOKRECON_VLM_API_KEY
+  structured_output: false
+  max_tokens: 8192
+ocr:
+  provider: paddle_local
+  local_vl_model: models/PaddleOCR-VL-1.6
+budget:
+  amount: null
+  currency: CNY
+  max_vlm_calls: 6
+  max_ocr_calls: 4
+  allow_unknown_cost: false
+# Main page composition is native; LaTeX is only a local formula adapter.
+renderer_backend: native
