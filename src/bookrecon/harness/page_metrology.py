@@ -77,26 +77,78 @@ def _split_page_slots(body_src: str) -> tuple[str | None, str | None, str]:
     return hdr, ftr, rem
 
 
-def _detect_printed_parity(prog_page: dict[str, Any], pdf_pnum: int, ph: float) -> bool:
-    """Detect true printed odd/even parity from folio/header digits (accounts for frontmatter offset!)."""
-    for ln in prog_page.get("lines", []) or []:
+_RE_PURE_FOLIO = re.compile(r"^\s*[·•‧∙.．\-—–\[\(【]*\s*(\d{1,4})\s*[·•‧∙.．\-—–\]\)】]*\s*$")
+
+
+def _extract_printed_folio_num(prog_page: dict[str, Any], ph: float) -> int | None:
+    """Extract the true printed page number from folio/header lines (never grabbing footnote years/codes!)."""
+    lines = prog_page.get("lines", []) or []
+    # 1. Bottom-most lines first (explicit folio role prioritized, must match pure folio syntax!)
+    bottom_cands: list[tuple[int, float, str]] = []
+    for ln in lines:
         sb = ln.get("source_bbox_bp")
         txt = str(ln.get("text", "")).strip()
         if not txt or not sb or len(sb) != 4:
             continue
-        y0, y1 = float(sb[1]), float(sb[3])
+        y0, _y1 = float(sb[1]), float(sb[3])
         role = str(ln.get("style_id", ""))
-        if role == "folio" or y0 > 0.89 * ph:
-            m = re.search(r"(?<!\d)(\d{1,4})(?!\d)", txt)
-            if m and len(txt) <= 18:
-                return (int(m.group(1)) % 2) == 1
-        elif role == "header" or y1 < 0.085 * ph:
+        if role == "folio" or y0 > 0.88 * ph:
+            bottom_cands.append((0 if role == "folio" else 1, -y0, txt))
+    bottom_cands.sort()
+    for _prio, _neg_y, txt in bottom_cands:
+        m = _RE_PURE_FOLIO.match(txt)
+        if m:
+            return int(m.group(1))
+
+    # 2. Running header edge folio (leading `18  第1章...` or trailing `... 213`)
+    for ln in lines:
+        sb = ln.get("source_bbox_bp")
+        txt = str(ln.get("text", "")).strip()
+        if not txt or not sb or len(sb) != 4:
+            continue
+        y1 = float(sb[3])
+        role = str(ln.get("style_id", ""))
+        if role == "header" or y1 < 0.095 * ph:
             m_lead = re.match(r"^(\d{1,4})\s+\S", txt)
             m_trail = re.search(r"\S\s+(\d{1,4})$", txt)
             m = m_lead or m_trail
             if m:
-                return (int(m.group(1)) % 2) == 1
+                return int(m.group(1))
+    return None
+
+
+def _detect_printed_parity(prog_page: dict[str, Any], pdf_pnum: int, ph: float) -> bool:
+    """Detect true printed odd/even parity from clean folio/header digits (accounts for frontmatter offset!)."""
+    folio = _extract_printed_folio_num(prog_page, ph)
+    if folio is not None:
+        return (folio % 2) == 1
     return (pdf_pnum % 2) == 1
+
+
+def _infer_book_printed_parities(
+    program: BookProgram,
+    default_ph: float,
+) -> dict[int, bool]:
+    """Infer book-wide true printed parity per page using consensus frontmatter offset `(pdf_pnum - folio)`."""
+    offsets: Counter[int] = Counter()
+    direct: dict[int, bool] = {}
+    pages = program.content.get("pages", []) or []
+    for pg in pages:
+        pnum = int(pg["page_number"])
+        ph = float(pg.get("height_bp", default_ph))
+        folio = _extract_printed_folio_num(pg, ph)
+        if folio is not None:
+            direct[pnum] = (folio % 2) == 1
+            offsets[(pnum - folio) % 2] += 1
+    consensus_parity_flip = offsets.most_common(1)[0][0] if offsets else 0
+    out: dict[int, bool] = {}
+    for pg in pages:
+        pnum = int(pg["page_number"])
+        if pnum in direct:
+            out[pnum] = direct[pnum]
+        else:
+            out[pnum] = ((pnum - consensus_parity_flip) % 2) == 1
+    return out
 
 
 def _measure_page_horizontal_margins(
@@ -209,7 +261,11 @@ def _measure_page_vertical_bands(
     )
 
 
-def _build_contact_sheet(scan_grays: dict[int, np.ndarray], max_pages: int = 4) -> np.ndarray | None:
+def _build_contact_sheet(
+    scan_grays: dict[int, np.ndarray],
+    max_pages: int = 4,
+    printed_parity: dict[int, bool] | None = None,
+) -> np.ndarray | None:
     if not scan_grays:
         return None
     pnums = sorted(scan_grays.keys())
@@ -224,9 +280,10 @@ def _build_contact_sheet(scan_grays: dict[int, np.ndarray], max_pages: int = 4) 
         g = scan_grays[pn]
         tw = max(160, round(g.shape[1] * th / max(g.shape[0], 1)))
         bgr = cv2.cvtColor(cv2.resize(g, (tw, th), interpolation=cv2.INTER_AREA), cv2.COLOR_GRAY2BGR)
-        tag = f"PDF p.{pn} ({'ODD' if pn % 2 == 1 else 'EVEN'})"
-        cv2.rectangle(bgr, (0, 0), (195, 26), (245, 245, 245), -1)
-        cv2.putText(bgr, tag, (8, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (20, 20, 190), 2, cv2.LINE_AA)
+        is_odd = printed_parity.get(pn, (pn % 2) == 1) if printed_parity else ((pn % 2) == 1)
+        tag = f"PDF p.{pn} (PRINTED {'ODD' if is_odd else 'EVEN'})"
+        cv2.rectangle(bgr, (0, 0), (265, 26), (245, 245, 245), -1)
+        cv2.putText(bgr, tag, (8, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (20, 20, 190), 2, cv2.LINE_AA)
         tiles.append(bgr)
     mw = max(t.shape[1] for t in tiles)
     padded = [
@@ -246,14 +303,20 @@ def _build_contact_sheet(scan_grays: dict[int, np.ndarray], max_pages: int = 4) 
 
 
 def _build_header_footer_zoom_sheet(
-    scan_grays: dict[int, np.ndarray], max_pages: int = 4
+    scan_grays: dict[int, np.ndarray],
+    max_pages: int = 4,
+    printed_parity: dict[int, bool] | None = None,
 ) -> np.ndarray | None:
-    """Build a crisp high-res zoomed strip sheet of the TOP 13% and BOTTOM 13% of sample pages."""
+    """Build a crisp high-res zoomed strip sheet of the TOP 13% and BOTTOM 13% using TRUE printed parity."""
     if not scan_grays:
         return None
     pnums = sorted(scan_grays.keys())
-    odds = [p for p in pnums if p % 2 == 1][:2]
-    evens = [p for p in pnums if p % 2 == 0][:2]
+
+    def _is_odd(pn: int) -> bool:
+        return printed_parity.get(pn, (pn % 2) == 1) if printed_parity else ((pn % 2) == 1)
+
+    odds = [p for p in pnums if _is_odd(p)][:2]
+    evens = [p for p in pnums if not _is_odd(p)][:2]
     picks = sorted(set(odds + evens))[:max_pages] or pnums[:max_pages]
     rows: list[np.ndarray] = []
     target_w = 1040
@@ -271,7 +334,7 @@ def _build_header_footer_zoom_sheet(
         bot_b = cv2.cvtColor(
             cv2.resize(bot_crop, (target_w, nh), interpolation=cv2.INTER_AREA), cv2.COLOR_GRAY2BGR
         )
-        parity = "ODD" if pn % 2 == 1 else "EVEN"
+        parity = "PRINTED ODD" if _is_odd(pn) else "PRINTED EVEN"
         hdr1 = np.full((22, target_w, 3), 235, dtype=np.uint8)
         cv2.putText(
             hdr1,
@@ -296,6 +359,306 @@ def _build_header_footer_zoom_sheet(
         )
         rows.extend([hdr1, top_b, hdr2, bot_b, np.full((6, target_w, 3), 180, dtype=np.uint8)])
     return np.vstack(rows) if rows else None
+
+
+def _analyze_book_rule_geometry(
+    program: BookProgram,
+    scan_grays: dict[int, np.ndarray],
+    printed_parity: dict[int, bool],
+) -> dict[str, Any]:
+    """Objective pixel-morphology detector for header rule style, footer parity/alignment, and body divider rules.
+
+    100% general across publishers (zero book-specific heuristics):
+      - Distinguishes `flanking_short` (horizontal rules on the SAME y-band as header text, broken across text)
+        vs `full_below` (single wide continuous rule strictly below header text) vs `double_below` vs `none`.
+      - Measures odd/even header & footer alignment from true printed parity.
+      - Detects open-ended full-width thin divider rules inside the body band (e.g. top/bottom example rules).
+    """
+    hdr_rule_votes: Counter[str] = Counter()
+    hdr_odd_align: Counter[str] = Counter()
+    hdr_even_align: Counter[str] = Counter()
+    ftr_present_votes = 0
+    ftr_total_pages = 0
+    ftr_odd_align: Counter[str] = Counter()
+    ftr_even_align: Counter[str] = Counter()
+    ftr_dec_votes: Counter[str] = Counter()
+    body_divider_pages = 0
+    page_has_header: dict[int, bool] = {}
+
+    prog_by_pnum = {
+        int(pg["page_number"]): pg for pg in program.content.get("pages", []) or []
+    }
+
+    for pnum, g in sorted(scan_grays.items()):
+        sh, sw = g.shape[:2]
+        if sh < 200 or sw < 150:
+            continue
+        paper = float(np.percentile(g, 92))
+        ink = (g.astype(np.float32) < max(60.0, paper - 26.0)).astype(np.uint8)
+        # Faint hairline mask (for 0.4pt thin printed rules at 300 DPI)
+        hair_ink = (g.astype(np.float32) < max(60.0, paper - 18.0)).astype(np.uint8)
+        is_odd = printed_parity.get(pnum, (pnum % 2) == 1)
+        ex = max(4, int(0.03 * sw))
+
+        # --- 1. Header band: isolate ONLY the top-most whitespace-separated row cluster ---
+        page_has_header[pnum] = False
+        hy0 = max(2, int(0.015 * sh))
+        hy_lim = max(hy0 + 24, int(0.115 * sh))
+        top_zone = hair_ink[hy0:hy_lim, :].copy()
+        top_zone[:, :ex] = 0
+        top_zone[:, sw - ex :] = 0
+        row_sums_top = top_zone.sum(axis=1)
+        active_top = np.where(row_sums_top >= max(3, int(0.004 * sw)))[0]
+        if len(active_top) >= 3:
+            # Find first vertical whitespace gap >= 1.6% of page height after header starts
+            h_start = int(active_top[0])
+            gap_thresh = max(10, int(0.016 * sh))
+            h_end = min(top_zone.shape[0], int(active_top[-1]) + 2)
+            run_zero = 0
+            for r_i in range(h_start, top_zone.shape[0]):
+                if row_sums_top[r_i] < max(2, int(0.002 * sw)):
+                    run_zero += 1
+                    if run_zero >= gap_thresh:
+                        h_end = r_i - run_zero + 2
+                        break
+                else:
+                    run_zero = 0
+            # Include a small 14px margin below header text in case a full underline sits just beneath it
+            h_band_end = min(top_zone.shape[0], h_end + max(8, int(0.008 * sh)))
+            # Only treat as a genuine running header if compact (height < 5.5% of page)
+            if (h_end - h_start) <= int(0.055 * sh):
+                h_ink = top_zone[max(0, h_start - 2) : h_band_end, :].copy()
+                # Bridge 1-3px scan-noise breaks in thin horizontal rules before opening
+                h_bridged = cv2.morphologyEx(
+                    h_ink, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 1))
+                )
+                min_rw = max(18, int(0.028 * sw))
+                h_open = cv2.morphologyEx(
+                    h_bridged,
+                    cv2.MORPH_OPEN,
+                    cv2.getStructuringElement(cv2.MORPH_RECT, (min_rw, 1)),
+                )
+                tall_blobs = cv2.morphologyEx(
+                    h_ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 9))
+                )
+                h_rules = cv2.bitwise_and(h_open, cv2.bitwise_not(tall_blobs))
+
+                n_lbl, _lbls, stats, _cents = cv2.connectedComponentsWithStats(h_rules)
+                segs: list[tuple[int, int, int, int]] = []
+                for idx in range(1, n_lbl):
+                    rx, ry, rw_s, rh_s, _area = stats[idx]
+                    if rw_s >= min_rw and rh_s <= 8:
+                        segs.append((int(rx), int(rx + rw_s), int(ry), int(ry + rh_s)))
+
+                rule_dil = cv2.dilate(h_rules, np.ones((3, 3), dtype=np.uint8))
+                h_text = cv2.bitwise_and(
+                    ink[hy0 + max(0, h_start - 2) : hy0 + h_band_end, :],
+                    cv2.bitwise_not(rule_dil),
+                )
+                h_text[:, :ex] = 0
+                h_text[:, sw - ex :] = 0
+                tys, txs = np.where(h_text > 0)
+                if len(txs) >= 20:
+                    page_has_header[pnum] = True
+                    tx0, tx1 = int(np.percentile(txs, 2)), int(np.percentile(txs, 98))
+                    ty0, ty1 = int(np.percentile(tys, 5)), int(np.percentile(tys, 95))
+                    t_cx = float(np.mean(txs)) / float(sw)
+                    if (tx1 - tx0) > 0.58 * sw:
+                        mid_x0 = int(tx0 + 0.35 * (tx1 - tx0))
+                        mid_x1 = int(tx0 + 0.65 * (tx1 - tx0))
+                        h_al = "split" if int(h_text[:, mid_x0:mid_x1].sum()) < 8 else "center"
+                    elif t_cx < 0.42:
+                        h_al = "left"
+                    elif t_cx > 0.58:
+                        h_al = "right"
+                    else:
+                        h_al = "center"
+                    (hdr_odd_align if is_odd else hdr_even_align)[h_al] += 1
+
+                    if not segs:
+                        hdr_rule_votes["none"] += 1
+                    else:
+                        segs_sorted = sorted(segs, key=lambda s: 0.5 * (s[2] + s[3]))
+                        y_groups: list[list[tuple[int, int, int, int]]] = []
+                        for sg in segs_sorted:
+                            yc = 0.5 * (sg[2] + sg[3])
+                            if not y_groups or abs(
+                                yc - 0.5 * (y_groups[-1][0][2] + y_groups[-1][0][3])
+                            ) > 6.0:
+                                y_groups.append([sg])
+                            else:
+                                y_groups[-1].append(sg)
+
+                        below_wide_groups = 0
+                        flanking_group = False
+                        for grp in y_groups:
+                            gy_mid = float(np.mean([0.5 * (s[2] + s[3]) for s in grp]))
+                            total_w = sum(s[1] - s[0] for s in grp)
+                            span_x0 = min(s[0] for s in grp)
+                            span_x1 = max(s[1] for s in grp)
+                            covers_text_mid = any(
+                                s[0] <= (tx0 + 0.25 * (tx1 - tx0))
+                                and s[1] >= (tx1 - 0.25 * (tx1 - tx0))
+                                for s in grp
+                            )
+                            in_text_band = (ty0 - 4) <= gy_mid <= (ty1 + 6)
+                            has_left_flank = any(s[1] <= tx0 + 18 for s in grp)
+                            has_right_flank = any(s[0] >= tx1 - 18 for s in grp)
+                            if in_text_band and not covers_text_mid and (has_left_flank or has_right_flank):
+                                flanking_group = True
+                            elif (
+                                gy_mid >= ty1 - 3
+                                and total_w >= 0.48 * sw
+                                and (span_x1 - span_x0) >= 0.55 * sw
+                            ):
+                                below_wide_groups += 1
+
+                        if flanking_group and below_wide_groups == 0:
+                            hdr_rule_votes["flanking_short"] += 1
+                        elif below_wide_groups >= 2:
+                            hdr_rule_votes["double_below"] += 1
+                        elif below_wide_groups == 1:
+                            hdr_rule_votes["full_below"] += 1
+                        else:
+                            hdr_rule_votes["none"] += 1
+
+        # --- 2. Footer band: isolate ONLY the bottom-most whitespace-separated folio cluster ---
+        ftr_total_pages += 1
+        fy0 = int(0.88 * sh)
+        fy1 = min(sh - 2, int(0.985 * sh))
+        bot_zone = ink[fy0:fy1, :].copy()
+        bot_zone[:, :ex] = 0
+        bot_zone[:, sw - ex :] = 0
+        row_sums_bot = bot_zone.sum(axis=1)
+        active_bot = np.where(row_sums_bot >= 2)[0]
+        if len(active_bot) >= 3:
+            b_end = int(active_bot[-1]) + 1
+            gap_thresh_f = max(8, int(0.012 * sh))
+            b_start = max(0, int(active_bot[0]))
+            run_zero = 0
+            for r_i in range(b_end - 1, -1, -1):
+                if row_sums_bot[r_i] < 2:
+                    run_zero += 1
+                    if run_zero >= gap_thresh_f:
+                        b_start = r_i + run_zero
+                        break
+                else:
+                    run_zero = 0
+            if (b_end - b_start) <= int(0.035 * sh):
+                f_cluster = bot_zone[b_start:b_end, :]
+                _fys, fxs = np.where(f_cluster > 0)
+                if len(fxs) >= 10:
+                    f_span = (int(np.percentile(fxs, 98)) - int(np.percentile(fxs, 2))) / float(sw)
+                    if f_span <= 0.25:
+                        ftr_present_votes += 1
+                        f_cx = float(np.mean(fxs)) / float(sw)
+                        f_al = "left" if f_cx < 0.35 else ("right" if f_cx > 0.65 else "center")
+                        (ftr_odd_align if is_odd else ftr_even_align)[f_al] += 1
+                        pg_d = prog_by_pnum.get(pnum)
+                        ocr_matched_dec = False
+                        if pg_d:
+                            ph_bp = float(pg_d.get("height_bp", 650.0))
+                            for ln in pg_d.get("lines", []) or []:
+                                sb = ln.get("source_bbox_bp")
+                                txt = str(ln.get("text", "")).strip()
+                                if sb and float(sb[1]) > 0.88 * ph_bp and txt and _RE_PURE_FOLIO.match(txt):
+                                    if re.search(r"[·•‧∙.．]\s*\d+\s*[·•‧∙.．]", txt):
+                                        ftr_dec_votes["dots"] += 1
+                                        ocr_matched_dec = True
+                                    elif re.search(r"[-—–]\s*\d+\s*[-—–]", txt):
+                                        ftr_dec_votes["dashes"] += 1
+                                        ocr_matched_dec = True
+                                    elif re.search(r"[\[\(【]\s*\d+\s*[\]\)】]", txt):
+                                        ftr_dec_votes["brackets"] += 1
+                                        ocr_matched_dec = True
+                        if not ocr_matched_dec:
+                            # Pixel-level flanking-dot check: tiny compact dots on BOTH left & right of digits!
+                            fn_lbl, _fl, fstats, _fc = cv2.connectedComponentsWithStats(f_cluster)
+                            big_xs: list[tuple[int, int, int, int]] = []
+                            dots_c: list[tuple[int, int]] = []
+                            for fi in range(1, fn_lbl):
+                                fx, fy, fw, fh, fa = fstats[fi]
+                                if fh >= max(8, int(0.004 * sh)) and fa >= 12:
+                                    big_xs.append((int(fx), int(fx + fw), int(fy), int(fy + fh)))
+                                elif 2 <= fw <= 14 and 2 <= fh <= 14 and 4 <= fa <= 120:
+                                    dots_c.append((int(fx + fw // 2), int(fy + fh // 2)))
+                            if big_xs and len(dots_c) >= 2:
+                                bx0 = min(b[0] for b in big_xs)
+                                bx1 = max(b[1] for b in big_xs)
+                                by_mid = 0.5 * (min(b[2] for b in big_xs) + max(b[3] for b in big_xs))
+                                bh_dig = max(6.0, max(b[3] for b in big_xs) - min(b[2] for b in big_xs))
+                                l_dot = any(
+                                    bx0 - 2.8 * bh_dig <= dx < bx0 - 2 and abs(dy - by_mid) <= 0.45 * bh_dig
+                                    for dx, dy in dots_c
+                                )
+                                r_dot = any(
+                                    bx1 + 2 < dx <= bx1 + 2.8 * bh_dig and abs(dy - by_mid) <= 0.45 * bh_dig
+                                    for dx, dy in dots_c
+                                )
+                                if l_dot and r_dot:
+                                    ftr_dec_votes["dots"] += 1
+                                else:
+                                    ftr_dec_votes["plain"] += 1
+                            else:
+                                ftr_dec_votes["plain"] += 1
+
+        # --- 3. Body open-ended full-width horizontal divider rules (e.g. top/bottom example rules) ---
+        by0, by1 = int(0.13 * sh), int(0.87 * sh)
+        b_ink = cv2.morphologyEx(
+            hair_ink[by0:by1, :],
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (7, 1)),
+        )
+        wide_k = max(60, int(0.55 * sw))
+        b_hopen = cv2.morphologyEx(
+            b_ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (wide_k, 1))
+        )
+        b_vopen = cv2.morphologyEx(
+            ink[by0:by1, :],
+            cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(24, int(0.025 * sh)))),
+        )
+        n_bl, _bl, bstats, _bc = cv2.connectedComponentsWithStats(b_hopen)
+        open_dividers = 0
+        for idx in range(1, n_bl):
+            bx, by, bw_s, bh_s, _ba = bstats[idx]
+            if bw_s >= wide_k and bh_s <= 7:
+                pad_y0 = max(0, by - 12)
+                pad_y1 = min(b_vopen.shape[0], by + bh_s + 12)
+                left_v = int(b_vopen[pad_y0:pad_y1, max(0, bx - 8) : min(sw, bx + 10)].sum()) > 10
+                right_v = (
+                    int(b_vopen[pad_y0:pad_y1, max(0, bx + bw_s - 10) : min(sw, bx + bw_s + 8)].sum())
+                    > 10
+                )
+                if not (left_v and right_v):
+                    open_dividers += 1
+        if open_dividers >= 1:
+            body_divider_pages += 1
+
+    def _top(c: Counter[str], default: str | None = None) -> str | None:
+        return c.most_common(1)[0][0] if c else default
+
+    hdr_rule = _top(hdr_rule_votes, "none")
+    hdr_rule_conf = (
+        round(hdr_rule_votes[hdr_rule] / max(sum(hdr_rule_votes.values()), 1), 2)
+        if hdr_rule and hdr_rule_votes
+        else 0.0
+    )
+    return {
+        "header_rule_style": hdr_rule,
+        "header_rule_confidence": hdr_rule_conf,
+        "header_rule_votes": dict(hdr_rule_votes),
+        "header_odd_align": _top(hdr_odd_align),
+        "header_even_align": _top(hdr_even_align),
+        "footer_present": ftr_present_votes >= max(1, (ftr_total_pages + 1) // 2) if ftr_total_pages else False,
+        "footer_odd_align": _top(ftr_odd_align),
+        "footer_even_align": _top(ftr_even_align),
+        "footer_decoration": _top(ftr_dec_votes, "plain"),
+        "footer_decoration_votes": dict(ftr_dec_votes),
+        "body_divider_rule_pages": body_divider_pages,
+        "page_has_header": page_has_header,
+        "pages_analyzed": ftr_total_pages,
+    }
 
 
 def _build_page_reference_manifest(
@@ -340,13 +703,16 @@ def _build_page_reference_manifest(
                     ),
                 )
                 tbl_typ = _emit_table_typst(t_fr, palette)
-                m_inner = re.search(r"(#set text.*\n\s*#table\(.*?\)\n)", tbl_typ, flags=re.DOTALL)
+                m_inner = re.search(r"(#table\(.*?\)\n)", tbl_typ, flags=re.DOTALL)
                 clean_tbl = m_inner.group(1).strip() if m_inner else tbl_typ
+                cap_arg = f"caption: [{cap}], " if cap else ""
+                note_arg = f"note: [{note}], " if note else ""
+                wrapped_tbl = f"#table-block({cap_arg}{note_arg}[\n{clean_tbl}\n])"
                 parts.append(
                     f"[TABLE #{idx + 1}] pos=({bx0:.0f}..{bx1:.0f}, y={by0:.0f}..{by1:.0f})pt, w={bw}pt, h={bh}pt"
                     + (f", caption={cap!r}" if cap else "")
                     + (f", note={note!r}" if note else "")
-                    + f"\nPrebuilt exact Typst `#table` snippet (reuse directly!):\n```typst\n{clean_tbl}\n```"
+                    + f"\nPrebuilt exact Typst `#table-block` snippet (reuse directly!):\n```typst\n{wrapped_tbl}\n```"
                 )
                 if cap:
                     ref_texts.append(cap)
@@ -359,14 +725,30 @@ def _build_page_reference_manifest(
                         ct = str(cell.get("text", "")).strip()
                         if ct:
                             ref_texts.append(ct)
+            elif nt.get("kind") == "table":
+                cap = str(nt.get("caption", "")).strip()
+                note = str(nt.get("note", "")).strip()
+                parts.append(
+                    f"[TABLE #{idx + 1}] pos=({bx0:.0f}..{bx1:.0f}, y={by0:.0f}..{by1:.0f})pt, w={bw}pt, h={bh}pt"
+                    + (f", caption={cap!r}" if cap else "")
+                    + (f", note={note!r}" if note else "")
+                    + "\nRead every row, column, header, and merged cell directly from the scan image and emit a clean "
+                    "`#table-block(caption: [...], note: [...])[#table(columns: (...), ...)]`!"
+                )
+                if cap:
+                    ref_texts.append(cap)
+                    ref_lines.append(cap)
+                if note:
+                    ref_texts.append(note)
+                    ref_lines.append(note)
             else:
-                ap = str(nt.get("asset_path", "")).strip()
-                staged_rel = ap
-                if ap and Path(ap).is_file():
-                    dst = asset_staging_dir / Path(ap).name
-                    if dst.resolve() != Path(ap).resolve():
-                        shutil.copy2(ap, dst)
-                    staged_rel = f"assets/{Path(ap).name}"
+                ap = str(nt.get("asset_path") or "").strip()
+                if not ap or ap.lower() == "none" or not Path(ap).is_file():
+                    continue
+                dst = asset_staging_dir / Path(ap).name
+                if dst.resolve() != Path(ap).resolve():
+                    shutil.copy2(ap, dst)
+                staged_rel = f"assets/{Path(ap).name}"
                 cap = str(nt.get("caption", "")).strip()
                 parts.append(
                     f'[VECTOR FIGURE #{idx + 1}] pos=({bx0:.0f}..{bx1:.0f}, y={by0:.0f}..{by1:.0f})pt, '

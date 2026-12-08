@@ -58,12 +58,13 @@ from ..vlm_client import call_mllm_vision, vlm_is_configured
 from .page_metrology import (
     _RE_CJK,
     _RE_NUM_TAG,
+    _analyze_book_rule_geometry,
     _append_trace,
     _build_contact_sheet,
     _build_header_footer_zoom_sheet,
     _build_page_reference_manifest,
     _cjk_bigrams,
-    _detect_printed_parity,
+    _infer_book_printed_parities,
     _measure_page_horizontal_margins,
     _measure_page_vertical_bands,
     _merge_inferred_fonts_into_palette,
@@ -80,7 +81,7 @@ class HeaderMasterSpec(BaseModel):
     has_folio: bool = False
     odd_align: Literal["left", "center", "right", "split"] = "right"
     even_align: Literal["left", "center", "right", "split"] = "left"
-    rule_style: Literal["none", "full_below", "flanking_short", "double_below"] = "none"
+    rule_style: Literal["none", "full_below", "flanking_short", "double_below", "box_frame"] = "none"
     font_role: FontRole = "body"
     size_pt: float = 9.0
 
@@ -89,7 +90,7 @@ class FooterMasterSpec(BaseModel):
     present: bool = False
     odd_align: AlignRole = "right"
     even_align: AlignRole = "left"
-    decoration: Literal["plain", "dots"] = "plain"
+    decoration: Literal["plain", "dots", "dashes", "brackets"] = "plain"
     size_pt: float = 9.0
 
 
@@ -153,6 +154,41 @@ class QuoteBoxSpec(BaseModel):
     inset_pt: float = 9.0
 
 
+class IndentQuoteSpec(BaseModel):
+    """Unbordered indented secondary-font blockquote (standard in humanities/history/social monographs)."""
+
+    font_role: FontRole = "secondary"
+    size_pt: float = 9.8
+    left_indent_em: float = 2.0
+    right_indent_em: float = 0.0
+    first_line_indent_em: float = 2.0
+    space_v_em: float = 0.45
+
+
+class CalloutBoxSpec(BaseModel):
+    """Shaded / accent-bar callout or algorithm/code box (modern textbooks & journals)."""
+
+    fill_luma: int = 246
+    stroke_pt: float = 0.5
+    accent_left_pt: float = 0.0
+    radius_pt: float = 0.0
+    font_role: FontRole = "body"
+    size_pt: float = 9.2
+    inset_x_pt: float = 9.0
+    inset_y_pt: float = 6.5
+
+
+class TableBlockSpec(BaseModel):
+    """Locked book-wide table, caption, and source-note styling."""
+
+    font_role: FontRole = "body"
+    size_pt: float = 8.4
+    caption_font_role: FontRole = "heading"
+    caption_size_pt: float = 9.0
+    note_size_pt: float = 8.0
+    space_v_em: float = 0.50
+
+
 class ExerciseBlockSpec(BaseModel):
     font_role: FontRole = "body"
     size_pt: float = 9.2
@@ -187,12 +223,18 @@ class BookHierarchySpec(BaseModel):
     h2: HeadingLevelSpec = Field(
         default_factory=lambda: HeadingLevelSpec(size_pt=11.5, align="left", space_above_em=0.85, space_below_em=0.4)
     )
+    h3: HeadingLevelSpec = Field(
+        default_factory=lambda: HeadingLevelSpec(size_pt=10.5, align="left", space_above_em=0.6, space_below_em=0.3)
+    )
     theorem_box: TheoremBoxSpec = Field(default_factory=TheoremBoxSpec)
     theorem_inline: TheoremInlineSpec = Field(default_factory=TheoremInlineSpec)
     example_block: ExampleBlockSpec = Field(default_factory=ExampleBlockSpec)
     proof_block: ProofBlockSpec = Field(default_factory=ProofBlockSpec)
     sidebar_wrap: SidebarWrapSpec = Field(default_factory=SidebarWrapSpec)
     quote_box: QuoteBoxSpec = Field(default_factory=QuoteBoxSpec)
+    indent_quote: IndentQuoteSpec = Field(default_factory=IndentQuoteSpec)
+    callout_box: CalloutBoxSpec = Field(default_factory=CalloutBoxSpec)
+    table_block: TableBlockSpec = Field(default_factory=TableBlockSpec)
     exercise_block: ExerciseBlockSpec = Field(default_factory=ExerciseBlockSpec)
     footnote: FootnoteSpec = Field(default_factory=FootnoteSpec)
     notes: str = ""
@@ -238,49 +280,55 @@ class HierarchicalVLMResult(BaseModel):
 
 _THEME_API_DOC = """\
 LOCKED BOOK THEME API (`book_theme.typ`) — USE ONLY THESE SEMANTIC MACROS!
-(Single pages are FORBIDDEN from writing `#set page/par/text`, negative `#v(-...)`, or raw ad-hoc box styles!)
+(Single pages are FORBIDDEN from writing top-level `#set page/par/text`, negative `#v(-...)`, or ad-hoc box styles!)
 
 1. Page Master Slots (place at the very top of your page output, NEVER inside body flow):
-   - `#header-slot[#page-header([Header Title], folio: [213], is_odd: IS_ODD_PAGE)]` (omit `folio:` if folio is in footer!)
-   - `#footer-slot[#page-footer([25], is_odd: IS_ODD_PAGE)]` (omit `#footer-slot` if folio is in header!)
+   - `#header-slot[#page-header([Header Title], folio: [213], is_odd: IS_ODD_PAGE)]` (omit `folio:` if folio is in footer; omit `#header-slot` on headerless chapter openers!)
+   - `#footer-slot[#page-footer([25], is_odd: IS_ODD_PAGE)]` (pass ONLY the bare page number — NEVER include `·` or `-` decorations!)
 
 2. Book-Wide Locked Hierarchy Levels (identical typography across ALL pages):
-   - `#h1[Chapter / Major Title]` — Level-1 opener heading (e.g. `结语`, `习题答案与提示`)
-   - `#h2[Section / Subheading]` — Level-2 subheading (e.g. `直和`, `向量空间的商`, `习 题 1–7`)
+   - `#h1[Chapter / Major Opener Title]` — Level-1 opener heading (e.g. `结语`, `习题答案与提示`)
+   - `#h2[Section / Subheading]` — Level-2 subheading (e.g. `直和`, `第 一 章`, `习 题 1–7`)
+   - `#h3[Subsection / Exercise Group]` — Level-3 sub-subheading (e.g. `习题 1-1（第 16 页）`)
    - `#theorem-box(title: [1.39 子空间的和...])[Body of theorem/definition...]` — Bordered theorem/definition box
-   - `#theorem-inline[定理 3（收敛数列的保号性） 如果 ...]` — Unboxed theorem/corollary paragraph (styled per book spec)
-   - `#example-block[...]` — Example block (automatically applies book-wide top/bottom rules & spacing; pass `top-rule: false` or `bottom-rule: false` ONLY when a single example has no separator rule on the scan!)
+   - `#theorem-inline[\\*定理 4（...） 如果 ...]` — Unboxed theorem/corollary paragraph (escape leading `*` as `\\*`!)
+   - `#example-block[...]` — Example block (automatically applies book-wide top/bottom rules; pass `top-rule: false` or `bottom-rule: false` ONLY when a specific example lacks that rule on the scan!)
    - `#lead[证明]` / `#lead[证]` / `#lead[解]` / `#lead[注意]` / `#lead[1.41 例]` / `#lead[例 3]` — Locked bold/Heiti lead-in
    - `#qed` — Flush-right QED marker (auto-styled solid/hollow per book spec!)
-   - `#quote-box[...]` — Bordered secondary-font callout / courtroom quote / remark box
-   - `#exercise-block[...]` — Numbered exercise list container (locked book-wide exercise font size & leading!)
+   - `#indent-quote[...]` — Unbordered left-indented secondary-font (Kaiti/Fangsong) blockquote (use for archival/literary block quotations WITHOUT a border box!)
+   - `#quote-box[...]` — Bordered secondary-font callout/quotation box (use ONLY when a visible border box surrounds the quote!)
+   - `#callout-box(title: [算法 1])[...]` — Shaded / accent-bar callout, tip, abstract, or algorithm/code box
+   - `#table-block(caption: [表 1-1 ...], note: [资料来源：...])[#table(...)]` — Locked book-wide table container (reuse prebuilt `#table(...)` verbatim inside!)
+   - `#exercise-block[...]` — Numbered exercise / answer-key list container (locked book-wide exercise font size & leading!)
    - `#uwave[子数列]` — Pure-vector baseline wavy underline
-   - `#fn[Footnote text...]` — Inline footnote (auto-styled `①②③` or `123` per book spec!). Place `#fn[...]` INLINE at the exact sentence where the marker appears, REPLACING the literal `①`–`⑧` (NEVER keep both `①` and `#fn[...]`, NEVER dump all `#fn[...]` at the end of the page, and NEVER repeat `①` inside `#fn[...]`)!
+   - `#fn[Footnote text...]` — Inline footnote (auto-styled `①②③` or `123` per book spec!). Place `#fn[...]` INLINE right where the marker belongs, REPLACING literal `①`–`⑧` (NEVER keep both `①` and `#fn[...]`, NEVER dump `#fn[...]` at the bottom, NEVER repeat `①` inside `#fn[...]`)!
 
-3. Mixed Text-Figure & Wrap-Around Primitives (1:1 Expressive Power with InDesign / LaTeX):
-   - Rectangular Sidebar / Callout Wrap-Around (when text flows BESIDE a box and then wraps FULL-WIDTH BELOW it):
-     `#wrap-box(side: left, width: 38%, note: [Sidebar box text...], beside: [ONLY the 5-6 lines that sit beside the sidebar box...], below: [Remaining lines of the same proof/paragraph that return to FULL PAGE WIDTH directly beneath the sidebar box!])`
-     * CRITICAL: Inspect the scan carefully to split `beside:` vs `below:` at the EXACT word where the scan returns to full page width! Do NOT leave `below:` empty if text wraps beneath the sidebar on the scan!
-   - Side-by-Side Text + Prebuilt Pure-Vector Figure (e.g. Example 3.80 equations on left, diagram on right):
-     `#side-figure(side: right, width: 32%, fig: "assets/fig-p0085-02.pdf")[Put ALL equations and prose lines that sit beside the figure in the scan inside this block!]`
+3. Mixed Text-Figure, Equation-Tag & Multi-Column Primitives (1:1 Expressive Power with InDesign / LaTeX):
+   - Centered Display Equation with Flush-Right Number Tag:
+     `#eq-tag(tag: [(6-11)])[$ y_1 v'_1 + y_2 v'_2 = 0, $]`
+   - Rectangular Sidebar / Callout Wrap-Around (text flows BESIDE a box, then wraps FULL-WIDTH BELOW):
+     `#wrap-box(side: left, width: 38%, note: [Sidebar text...], beside: [ONLY lines beside box...], below: [Remaining lines returning to FULL PAGE WIDTH beneath box!])`
+   - Side-by-Side Text + Prebuilt Pure-Vector Figure (put ALL lines vertically BESIDE the figure inside `[...]`; use optional `below:` ONLY for lines strictly BELOW the bottom edge of the figure!):
+     `#side-figure(side: right, width: 34%, fig: "assets/fig-p0300-01.pdf", caption: [图 6-17], below: [Optional lines strictly BELOW figure...])[ALL equations & prose lines sitting BESIDE the figure!]`
+   - Two or Three Figures Side-by-Side (with aligned individual captions):
+     `#figure-row(items: ((fig: "assets/fig-p0019-01.pdf", caption: [图 1-1]), (fig: "assets/fig-p0019-02.pdf", caption: [图 1-2])))`
    - Centered Standalone Figure:
      `#block-figure(fig: "assets/fig-p0300-01.pdf", width: 55%, caption: [图 6-17])`
-   - Page Footer Argument Rule: pass ONLY the bare page number to `#page-footer([25], is_odd: IS_ODD_PAGE)` — NEVER include `·` dots (the theme adds `· 25 ·` automatically when `decoration == "dots"`!).
-   - 2-Column Sub-Items (e.g. `(1) arctan x ~ x;` and `(2) sec x - 1 ~ x^2/2.`):
-     `#two-col[(1) ...][(2) ...]`
-   - Unindented continuation paragraph (immediately after a display equation or wrap-box):
+   - 2-Column / 3-Column Sub-Items & True Multi-Column Flow:
+     `#two-col[(1) ...][(2) ...]`  |  `#three-col[(1) ...][(2) ...][(3) ...]`  |  `#multi-col(cols: 2)[...]`
+   - Unindented continuation paragraph (after a display equation, `wrap-box`, or `indent-quote`):
      `#noindent[的形式，其中每个 $u_j$ 属于 $U_j$．...]`
 
 4. Typst 0.15 Math Essentials (ZERO syntax errors!):
-   - Inline math `$...$`, display math `$ ... $` (spaces inside `$`). ALWAYS wrap EVERY formula (including `frac(...)`, `sec x - 1 ~ frac(x^2, 2)`, `arctan x ~ x`) inside `$...$`!
-   - Fractions `frac(a, b)`, roots `sqrt(x)`, dots `dots.c` / `dots`, circled plus `plus.o`, angle brackets `chevron.l u, v chevron.r`, norms `|| u ||`, calligraphy `cal(L)`.
+   - Inline math `$...$`, display math `$ ... $` (spaces inside `$`). ALWAYS wrap EVERY formula inside `$...$`!
+   - Fractions `frac(a, b)`, roots `sqrt(x)`, centered dots `dots.c` (between `+`/`-`/`times`/`plus.o`), baseline dots `dots`, circled plus `plus.o`, angle brackets `chevron.l u, v chevron.r`, norms `|| u ||`, calligraphy `cal(L)`.
    - Conjugate overbar: ALWAYS `overline(lambda)` (NEVER `bar(lambda)` — `bar(...)` prints `|λ|`!).
-   - Set membership: ALWAYS put spaces around `in`: `$0 in U_1$` (NEVER `$0inU_1$`).
-   - Limits & inequalities: `limits(lim)_(n -> infinity)`, `⩽`, `⩾`, `dif x` (NEVER `diff`).
-   - Matrices: `mat(delim: "(", gap: #0.6em, 2, 0, 0; 0, 1, -1; 0, 1, 1)` (semicolon separates rows, comma separates columns).
+   - Set membership: ALWAYS spaces around `in`: `$0 in U_1$` (NEVER `$0inU_1$`).
+   - Limits, integrals & inequalities: `limits(lim)_(n -> infinity)`, `integral_a^b f(x) dif x` (NEVER `diff`!), `⩽`, `⩾`, `!=`.
+   - Matrices & Determinants: `mat(delim: "(", gap: #0.6em, 2, 0, 0; 0, 1, -1; 0, 1, 1)` | determinant: `mat(delim: "|", y_1, y_2; y'_1, y'_2)`.
    - Piecewise: `cases(x^2 "," & x >= 0, -x "," & x < 0)`.
-   - Escape leading list markers when NOT making a Typst list: `1\\. `, `\\*`, `\\<`.
-   - NEVER put Chinese fullwidth commas `，` inside macro parentheses `(...)` — use ASCII `,` for macro arguments!
+   - Escape leading list/emphasis markers in prose: `1\\. `, `\\*定理 4`, `\\<`.
+   - NEVER put Chinese fullwidth commas `，` inside macro parentheses `(...)` — use ASCII `,`!
 """
 
 
@@ -342,14 +390,25 @@ def compile_book_theme_typst(
             "  stack(dir: ttb, spacing: 2.5pt, content_line, line(length: 100%, stroke: 0.8pt + black), "
             "line(length: 100%, stroke: 0.4pt + black))"
         )
-    elif hdr.rule_style == "flanking_short":
+    elif hdr.rule_style == "box_frame":
         hdr_body = (
-            "  if is_odd {\n"
-            "    grid(columns: (1fr, auto, 34pt), column-gutter: 5pt, align: horizon,\n"
-            "      line(length: 100%, stroke: 0.45pt + luma(90)), title, line(length: 100%, stroke: 0.45pt + luma(90)))\n"
+            "  align(if is_odd { right } else { left })["
+            "box(stroke: 0.5pt + black, inset: (x: 7pt, y: 2.5pt))[#content_line]]"
+        )
+    elif hdr.rule_style == "flanking_short":
+        def _flank_cols(al: str) -> str:
+            if al == "center":
+                return "(1fr, auto, 1fr)"
+            if al == "left":
+                return "(26pt, auto, 1fr)"
+            return "(1fr, auto, 26pt)"
+
+        hdr_body = (
+            "  let fl_rule = box(width: 100%, move(dy: -2.2pt, line(length: 100%, stroke: 0.45pt + luma(80))))\n"
+            f"  if is_odd {{\n"
+            f"    grid(columns: {_flank_cols(hdr.odd_align)}, column-gutter: 5pt, align: bottom, fl_rule, title, fl_rule)\n"
             "  } else {\n"
-            "    grid(columns: (34pt, auto, 1fr), column-gutter: 5pt, align: horizon,\n"
-            "      line(length: 100%, stroke: 0.45pt + luma(90)), title, line(length: 100%, stroke: 0.45pt + luma(90)))\n"
+            f"    grid(columns: {_flank_cols(hdr.even_align)}, column-gutter: 5pt, align: bottom, fl_rule, title, fl_rule)\n"
             "  }"
         )
     else:
@@ -370,7 +429,11 @@ def compile_book_theme_typst(
     even_hdr_expr = _align_expr(hdr.even_align)
 
     ftr = spec.footer
-    ftr_txt = '[· #num ·]' if ftr.decoration == "dots" else '[#num]'
+    ftr_txt = {
+        "dots": "[· #num ·]",
+        "dashes": "[- #num -]",
+        "brackets": "[\\[#num\\]]",
+    }.get(ftr.decoration, "[#num]")
 
     tb = spec.theorem_box
     tb_fill = f"luma({tb.fill_luma})" if tb.fill_luma < 252 else "none"
@@ -400,20 +463,53 @@ def compile_book_theme_typst(
     qb = spec.quote_box
     qb_fill = f"luma({qb.fill_luma})" if qb.fill_luma < 252 else "none"
 
+    iq = spec.indent_quote
+    cb = spec.callout_box
+    cb_fill = f"luma({cb.fill_luma})" if cb.fill_luma < 252 else "none"
+    cb_stroke = (
+        f"(left: {cb.accent_left_pt:.2f}pt + black, top: {cb.stroke_pt:.2f}pt + luma(140), "
+        f"right: {cb.stroke_pt:.2f}pt + luma(140), bottom: {cb.stroke_pt:.2f}pt + luma(140))"
+        if cb.accent_left_pt > 0.5
+        else f"{cb.stroke_pt:.2f}pt + luma(130)"
+    )
+    tbl = spec.table_block
+
     fn = spec.footnote
     fn_num = '"①"' if fn.marker_style == "circled" else '"1"'
+    fn_fvar = _font_role_var(fn.font_role)
+    if fn.marker_style == "circled":
+        fn_rules = [
+            f"#set footnote(numbering: {fn_num})",
+            "#show footnote: set super(size: 0.80em, baseline: -0.32em)",
+            f"#set footnote.entry(gap: 0.42em, separator: line(length: {fn.separator_pct:.0f}%, stroke: 0.5pt))",
+            "#show footnote.entry: it => {",
+            "  let loc = it.note.location()",
+            "  let num = numbering(it.note.numbering, ..counter(footnote).at(loc))",
+            f"  set text(font: {fn_fvar}, size: {fn.size_pt:.2f}pt)",
+            "  set par(first-line-indent: 0pt, hanging-indent: 0pt)",
+            f"  [#h({fn.indent_em:.2f}em)#num#h(0.65em)#it.note.body]",
+            "}",
+        ]
+    else:
+        fn_rules = [
+            f"#set footnote(numbering: {fn_num})",
+            f"#set footnote.entry(indent: {fn.indent_em:.2f}em, gap: 0.42em, separator: line(length: {fn.separator_pct:.0f}%, stroke: 0.5pt))",
+            f"#show footnote.entry: set text(font: {fn_fvar}, size: {fn.size_pt:.2f}pt)",
+        ]
 
     h1 = spec.h1
     h2 = spec.h2
+    h3 = spec.h3
     h1_wt = '"bold"' if h1.bold else '"regular"'
     h2_wt = '"bold"' if h2.bold else '"regular"'
+    h3_wt = '"bold"' if h3.bold else '"regular"'
 
     exl = spec.exercise_block
     exl_lead = max(2.0, round(base_lead * exl.leading_scale, 2))
 
     lines = [
         "// =============================================================================",
-        "// BookRecon v14 LOCKED Global Book Hierarchy Theme (`book_theme.typ`)",
+        "// BookRecon v14.5 LOCKED Global Book Hierarchy Theme (`book_theme.typ`)",
         "// Compiled deterministically from `BookHierarchySpec` — identical across ALL pages!",
         "// =============================================================================",
         f'#let FONT_BODY = ("{lat_primary}", "{body_cjk}", "FZShuSong-Z01", "Songti SC")',
@@ -434,9 +530,7 @@ def compile_book_theme_typst(
         "#show math.equation: set text(font: FONT_MATH)",
         "#show math.equation.where(block: true): set block(above: 0.65em, below: 0.65em)",
         "#set math.cases(gap: 0.16em)",
-        f"#set footnote(numbering: {fn_num})",
-        f"#set footnote.entry(indent: {fn.indent_em:.2f}em, gap: 0.42em, separator: line(length: {fn.separator_pct:.0f}%, stroke: 0.5pt))",
-        f"#show footnote.entry: set text(font: {_font_role_var(fn.font_role)}, size: {fn.size_pt:.2f}pt)",
+        *fn_rules,
         "",
         "// --- Page Master: Running Header & Footer (Odd/Even Mirrored) ---",
         "#let page-header(title, folio: none, is_odd: true) = {",
@@ -467,12 +561,19 @@ def compile_book_theme_typst(
         f"  v({h2.space_below_em:.2f}em)",
         "}",
         "",
+        "#let h3(body) = {",
+        f"  v({h3.space_above_em:.2f}em)",
+        "  set par(first-line-indent: 0pt)",
+        f"  align({h3.align})[#text(font: {_font_role_var(h3.font_role)}, weight: {h3_wt}, size: {h3.size_pt:.2f}pt, tracking: {h3.tracking_em:.2f}em)[#body]]",
+        f"  v({h3.space_below_em:.2f}em)",
+        "}",
+        "",
         "#let lead(body) = text(font: "
         + f"{_font_role_var(pr.lead_font_role)}, weight: {pr_wt}"
         + ")[#body]",
         qed_def,
         "",
-        "#let noindent(body) = { par(first-line-indent: 0pt)[#body] }",
+        "#let noindent(body) = { set par(first-line-indent: 0pt); body }",
         "",
         "#let theorem-box(title: none, body) = {",
         f"  v({tb.space_v_em:.2f}em)",
@@ -498,6 +599,16 @@ def compile_book_theme_typst(
         f"  v({ex.space_v_em:.2f}em)",
         "}",
         "",
+        "#let indent-quote(body) = {",
+        f"  v({iq.space_v_em:.2f}em)",
+        f"  pad(left: {iq.left_indent_em:.2f}em, right: {iq.right_indent_em:.2f}em)[",
+        f"    #set text(font: {_font_role_var(iq.font_role)}, size: {iq.size_pt:.2f}pt)",
+        f"    #set par(first-line-indent: (amount: {iq.first_line_indent_em:.2f}em, all: true), justify: true)",
+        "    #body",
+        "  ]",
+        f"  v({iq.space_v_em:.2f}em)",
+        "}",
+        "",
         "#let quote-box(body) = {",
         "  v(0.35em)",
         f"  block(width: 100%, stroke: {qb.stroke_pt:.2f}pt + black, fill: {qb_fill}, inset: {qb.inset_pt:.1f}pt, breakable: false)[",
@@ -508,6 +619,29 @@ def compile_book_theme_typst(
         "  v(0.35em)",
         "}",
         "",
+        "#let callout-box(title: none, body) = {",
+        "  v(0.40em)",
+        f"  block(width: 100%, stroke: {cb_stroke}, fill: {cb_fill}, radius: {cb.radius_pt:.2f}pt, inset: (x: {cb.inset_x_pt:.1f}pt, y: {cb.inset_y_pt:.1f}pt), breakable: false)[",
+        f"    #set text(font: {_font_role_var(cb.font_role)}, size: {cb.size_pt:.2f}pt)",
+        "    #set par(first-line-indent: 0pt)",
+        "    #if title != none { [#text(font: FONT_HEADING, weight: \"bold\")[#title]#v(0.25em)] }",
+        "    #body",
+        "  ]",
+        "  v(0.40em)",
+        "}",
+        "",
+        "#let table-block(caption: none, note: none, body) = {",
+        f"  v({tbl.space_v_em:.2f}em)",
+        "  block(width: 100%, breakable: true)[",
+        "    #set par(first-line-indent: 0pt)",
+        f"    #if caption != none {{ align(center)[#text(font: {_font_role_var(tbl.caption_font_role)}, weight: \"bold\", size: {tbl.caption_size_pt:.2f}pt)[#caption]]; v(0.28em) }}",
+        f"    #set text(font: {_font_role_var(tbl.font_role)}, size: {tbl.size_pt:.2f}pt)",
+        "    #align(center)[#body]",
+        f"    #if note != none {{ v(0.25em); text(font: {_font_role_var(tbl.font_role)}, size: {tbl.note_size_pt:.2f}pt)[#note] }}",
+        "  ]",
+        f"  v({tbl.space_v_em:.2f}em)",
+        "}",
+        "",
         "#let exercise-block(body) = {",
         f"  set text(font: {_font_role_var(exl.font_role)}, size: {exl.size_pt:.2f}pt)",
         f"  show math.equation: set text(font: FONT_MATH, size: {exl.size_pt:.2f}pt)",
@@ -515,7 +649,13 @@ def compile_book_theme_typst(
         "  body",
         "}",
         "",
-        "// --- 1:1 Mixed Text-Figure & Rectangular Wrap-Around Primitives ---",
+        "// --- 1:1 Mixed Text-Figure, Equation-Tag & Wrap-Around Primitives ---",
+        "#let eq-tag(tag: none, body) = {",
+        "  v(0.20em)",
+        "  grid(columns: (1fr, auto, 1fr), align: horizon, [], [#body], align(right)[#if tag != none { tag }])",
+        "  v(0.20em)",
+        "}",
+        "",
         f"#let wrap-box(side: left, width: {sb.default_width_pct:.0f}%, note: [], beside: [], below: none) = {{",
         "  let card = block(",
         "    width: 100%,",
@@ -535,11 +675,11 @@ def compile_book_theme_typst(
         "  }",
         "  if below != none {",
         "    v(0.15em)",
-        "    par(first-line-indent: 0pt)[#below]",
+        "    block(width: 100%, breakable: true)[#set par(first-line-indent: 0pt); #below]",
         "  }",
         "}",
         "",
-        "#let side-figure(side: right, width: 38%, fig: none, caption: none, body) = {",
+        "#let side-figure(side: right, width: 38%, fig: none, caption: none, below: none, body) = {",
         "  let img_blk = block(width: 100%)[",
         "    #set par(first-line-indent: 0pt)",
         "    #if fig != none { align(center)[#image(fig, width: 100%)] }",
@@ -551,6 +691,26 @@ def compile_book_theme_typst(
         "  } else {",
         "    grid(columns: (width, 1fr), column-gutter: 12pt, align: horizon, img_blk, txt_blk)",
         "  }",
+        "  if below != none {",
+        "    v(0.20em)",
+        "    block(width: 100%, breakable: true)[#set par(first-line-indent: 0pt); #below]",
+        "  }",
+        "}",
+        "",
+        "#let figure-row(items: ()) = {",
+        "  v(0.35em)",
+        "  let n = calc.max(1, items.len())",
+        "  grid(",
+        "    columns: (1fr,) * n,",
+        "    column-gutter: 14pt,",
+        "    align: bottom + center,",
+        "    ..items.map(it => block(width: 100%)[",
+        "      #set par(first-line-indent: 0pt)",
+        '      #if "fig" in it { align(center)[#image(it.fig, width: 88%)] }',
+        '      #if "caption" in it and it.caption != none { v(0.22em); align(center)[#text(size: 8.8pt)[#it.caption]] }',
+        "    ]),",
+        "  )",
+        "  v(0.35em)",
         "}",
         "",
         "#let block-figure(fig: none, width: 60%, caption: none) = {",
@@ -565,6 +725,14 @@ def compile_book_theme_typst(
         "",
         "#let two-col(left_item, right_item) = {",
         "  grid(columns: (1fr, 1fr), column-gutter: 12pt, [#set par(first-line-indent: 0pt); #left_item], [#set par(first-line-indent: 0pt); #right_item])",
+        "}",
+        "",
+        "#let three-col(a, b, c) = {",
+        "  grid(columns: (1fr, 1fr, 1fr), column-gutter: 10pt, [#set par(first-line-indent: 0pt); #a], [#set par(first-line-indent: 0pt); #b], [#set par(first-line-indent: 0pt); #c])",
+        "}",
+        "",
+        "#let multi-col(cols: 2, body) = {",
+        "  columns(cols, gutter: 14pt)[#body]",
         "}",
         "",
         "#let fn(body) = footnote(body)",
@@ -599,14 +767,30 @@ def compile_book_theme_typst(
 
 
 def _fix_math_and_bare_frac(src: str) -> str:
-    """Fix VLM Typst math slips strictly (LaTeX escapes inside `$...$`, `bar(lambda)`, `0inU_1`, bare `frac(...)`)."""
+    """Fix VLM Typst math slips strictly (LaTeX escapes inside `$...$`, `bar(lambda)`, `0inU_1`, `dots.c`, bare `frac(...)`)."""
     latex_to_typst_tokens = (
         (r"\\varepsilon\b", "epsilon"),
         (r"\\epsilon\b", "epsilon"),
+        (r"\\varphi\b", "phi"),
+        (r"\\phi\b", "phi.alt"),
+        (r"\\psi\b", "psi"),
+        (r"\\xi\b", "xi"),
+        (r"\\eta\b", "eta"),
+        (r"\\mu\b", "mu"),
+        (r"\\rho\b", "rho"),
+        (r"\\tau\b", "tau"),
+        (r"\\Delta\b", "Delta"),
+        (r"\\Gamma\b", "Gamma"),
+        (r"\\Sigma\b", "Sigma"),
+        (r"\\Omega\b", "Omega"),
         (r"\\leqslant\b", "⩽"),
         (r"\\geqslant\b", "⩾"),
         (r"\\leq\b", "<="),
         (r"\\geq\b", ">="),
+        (r"\\neq\b", "!="),
+        (r"\\ne\b", "!="),
+        (r"\\pm\b", "plus.minus"),
+        (r"\\mp\b", "minus.plus"),
         (r"\\cdots\b", "dots.c"),
         (r"\\ldots\b", "dots"),
         (r"\\dots\b", "dots"),
@@ -618,9 +802,19 @@ def _fix_math_and_bare_frac(src: str) -> str:
         (r"\\cdot\b", "dot.c"),
         (r"\\times\b", "times"),
         (r"\\oplus\b", "plus.o"),
+        (r"\\cup\b", "union"),
+        (r"\\cap\b", "sect"),
+        (r"\\subseteq\b", "subset.eq"),
+        (r"\\subset\b", "subset"),
         (r"\\sim\b", "tilde"),
         (r"\\in\b", " in "),
         (r"\\notin\b", " in.not "),
+        (r"\\int\b", "integral"),
+        (r"\\sum\b", "sum"),
+        (r"\\lim\b", "lim"),
+        (r"\\mathrm\{d\}", "dif"),
+        (r"\\text\{d\}", "dif"),
+        (r"\\diff\b", "dif"),
         (r"\\alpha\b", "alpha"),
         (r"\\beta\b", "beta"),
         (r"\\gamma\b", "gamma"),
@@ -630,6 +824,7 @@ def _fix_math_and_bare_frac(src: str) -> str:
         (r"\\sigma\b", "sigma"),
         (r"\\omega\b", "omega"),
         (r"\\pi\b", "pi"),
+        (r"\\(sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|ln|log|exp|max|min|sup|inf|det|dim)\b", r"\1"),
     )
 
     def _clean_math(m: re.Match[str]) -> str:
@@ -639,7 +834,14 @@ def _fix_math_and_bare_frac(src: str) -> str:
         # Recover common stripped-escape typos like `arepsilon` (from `\v` eaten) or `ots` (from `\d` eaten)
         inner = re.sub(r"\barepsilon\b", "epsilon", inner)
         inner = re.sub(r"\bots\b", "dots", inner)
+        inner = re.sub(r"\bdiff\b", "dif", inner)
         inner = re.sub(r"\bbar\s*\(\s*([A-Za-z\\]+)\s*\)", r"overline(\1)", inner)
+        # Upgrade baseline `dots` between binary operators (`+ dots +`, `- dots -`, `times dots times`, `plus.o dots plus.o`) to centered `dots.c`
+        inner = re.sub(
+            r"((?:\+|-|times|plus\.o|=)\s*)dots(?![.\w])(\s*(?:\+|-|times|plus\.o|=))",
+            r"\1dots.c\2",
+            inner,
+        )
         # Handle `0inU_1`, `0in U_1`, `0 inU_1`, `xinV`
         inner = re.sub(r"(?<![A-Za-z])([0-9A-Za-z])\s*in([A-Z])", r"\1 in \2", inner)
         inner = re.sub(r"(?<![A-Za-z])([0-9A-Za-z])in\s+([A-Z])", r"\1 in \2", inner)
@@ -676,11 +878,16 @@ def enforce_page_hierarchy_constraints(
 
     violations = 0
 
-    # 1. Strip any page-level overrides of `#set page/par/text` or `#pagebreak`
+    # 1. Strip any top-level overrides of `#set page/par/text` or `#pagebreak` (preserve cell-level `#set` inside `#table(...)`!)
     cleaned_lines: list[str] = []
+    in_table_depth = 0
     for ln in s.splitlines():
         st = ln.strip()
-        if st.startswith(("#set page(", "#set par(", "#set text(", "#pagebreak(")):
+        is_inside_table = in_table_depth > 0
+        if not is_inside_table and st.startswith(("#set page(", "#set par(", "#set text(", "#pagebreak(")):
+            violations += 1
+            continue
+        if st.startswith(("#set page(", "#pagebreak(")):
             violations += 1
             continue
         # Strip negative `#v(-...)` spacing reward-hacking!
@@ -688,6 +895,9 @@ def enforce_page_hierarchy_constraints(
             violations += 1
             continue
         cleaned_lines.append(ln)
+        if "#table(" in st or in_table_depth > 0:
+            in_table_depth += st.count("(") - st.count(")")
+            in_table_depth = max(0, in_table_depth)
     s = "\n".join(cleaned_lines)
 
     # Strip inline negative `#v(-...)`
@@ -707,17 +917,33 @@ def enforce_page_hierarchy_constraints(
         return f"{m.group(1)}({fixed})"
 
     s = re.sub(r"(#?[A-Za-z][A-Za-z0-9_-]*)\(([^()\[\]\"]{1,240})\)", _fix_code_args, s)
-    # Also fix fullwidth comma directly between a `[...]` content arg and a named keyword arg (e.g. `[Title]， is_odd:`)
     s = re.sub(r"(\])\s*，(?=\s*[A-Za-z_][A-Za-z0-9_-]*\s*:)", r"\1,", s)
+
+    # 2B. Auto-escape unmatched leading `*` before CJK optional headings/theorems (e.g. `#theorem-inline[*定理 4` -> `\*定理 4`)
+    def _escape_opt_star(m: re.Match[str]) -> str:
+        prefix, body = m.group(1), m.group(2)
+        # Only escape if `*` is unmatched inside that content block (NOT balanced `*bold*`)
+        if body.count("*") == 0:
+            return f"{prefix}\\*{body}"
+        return m.group(0)
+
+    s = re.sub(
+        r"(#(?:theorem-inline|h1|h2|h3|lead)\[\s*)\*([\u4e00-\u9fff§][^\]\n]*)",
+        _escape_opt_star,
+        s,
+    )
 
     # 3. Convert LaTeX math delimiters and fix Typst math slips
     s = re.sub(r"\\\((.+?)\\\)", r"$\1$", s)
     s = re.sub(r"\\\[(.+?)\\\]", r"$ \1 $", s, flags=re.DOTALL)
     s = _fix_math_and_bare_frac(s)
 
-    # 3B. Strip accidental decorative dots inside `#page-footer([· 55 ·], ...)` and duplicate markers inside `#fn[① ...]`
-    s = re.sub(r"(#page-footer\s*\(\s*\[)\s*[·•\-\s]*([0-9A-Za-z]+)[·•\-\s]*(\])", r"\1\2\3", s)
+    # 3B. Strip accidental decorative dots/dashes inside `#page-footer([· 55 ·], ...)`, duplicate markers inside `#fn[① ...]`,
+    # and convert LaTeX-style uncalled `#noindent <line>` (which prints literal `noindent` in Typst 0.15!) into `#noindent[<line>]`!
+    s = re.sub(r"(#page-footer\s*\(\s*\[)\s*[·•\-—–\[\(【\s]*([0-9A-Za-z]+)[·•\-—–\]\)】\s]*(\])", r"\1\2\3", s)
     s = re.sub(r"(#fn\s*\[\s*)[①②③④⑤⑥⑦⑧⑨⑩]\s*", r"\1", s)
+    s = re.sub(r"(?m)^([ \t]*)#noindent[ \t]+(?![\[\(])(.+)$", r"\1#noindent[\2]", s)
+    s = re.sub(r'(?m)^[^\n]*#(?:image|block-figure|side-figure)\([^)]*"None"[^)]*\)\s*$', "", s)
 
     # 4. Enforce locked book-wide period glyph (`．` vs `。`) on prose lines
     if period_char in ("。", "．"):
@@ -774,33 +1000,83 @@ def infer_book_hierarchy_spec(
     inferred_fonts: InferredFontPalette,
     vlm_config: VLMConfig,
     trace_file: Path,
+    *,
+    printed_parity: dict[int, bool] | None = None,
+    rule_geom: dict[str, Any] | None = None,
 ) -> BookHierarchySpec:
     """Stage 1: Cross-Page Global VLM Book Hierarchy Inversion -> Locked `BookHierarchySpec`."""
     period_style, period_char, period_votes = infer_book_period_style(program, scan_grays)
     has_circled_fn = _detect_circled_footnotes(program)
+    parities = (
+        printed_parity
+        if printed_parity is not None
+        else _infer_book_printed_parities(program, float(template.trim_height_bp))
+    )
+    geom = (
+        rule_geom
+        if rule_geom is not None
+        else _analyze_book_rule_geometry(program, scan_grays, parities)
+    )
+
+    # Seed defaults directly from objective pixel-measured header/footer/divider geometry!
+    hdr_rule_default = str(geom.get("header_rule_style") or "none")
+    hdr_odd_default = str(geom.get("header_odd_align") or "right")
+    hdr_even_default = str(geom.get("header_even_align") or "left")
+    ftr_present_default = bool(geom.get("footer_present", False))
+    ftr_odd_default = str(geom.get("footer_odd_align") or "right")
+    ftr_even_default = str(geom.get("footer_even_align") or "left")
+    ftr_dec_default = str(geom.get("footer_decoration") or "plain")
+    has_body_dividers = int(geom.get("body_divider_rule_pages", 0)) >= max(
+        2, (int(geom.get("pages_analyzed", 1)) + 1) // 2
+    )
 
     default_spec = BookHierarchySpec(
         period_style=period_style,
         period_char=period_char,  # type: ignore[arg-type]
         bold_vector_style=inferred_fonts.math_bold_vector_style,  # type: ignore[arg-type]
+        header=HeaderMasterSpec(
+            present=True,
+            has_folio=not ftr_present_default,
+            odd_align=hdr_odd_default,  # type: ignore[arg-type]
+            even_align=hdr_even_default,  # type: ignore[arg-type]
+            rule_style=hdr_rule_default,  # type: ignore[arg-type]
+        ),
+        footer=FooterMasterSpec(
+            present=ftr_present_default,
+            odd_align=ftr_odd_default,  # type: ignore[arg-type]
+            even_align=ftr_even_default,  # type: ignore[arg-type]
+            decoration=ftr_dec_default,  # type: ignore[arg-type]
+        ),
+        example_block=ExampleBlockSpec(
+            has_top_rule=has_body_dividers,
+            has_bottom_rule=has_body_dividers,
+        ),
         footnote=FootnoteSpec(marker_style="circled" if has_circled_fn else "arabic"),
     )
 
-    sheet = _build_contact_sheet(scan_grays, max_pages=4)
-    hf_sheet = _build_header_footer_zoom_sheet(scan_grays, max_pages=4)
+    sheet = _build_contact_sheet(scan_grays, max_pages=4, printed_parity=parities)
+    hf_sheet = _build_header_footer_zoom_sheet(scan_grays, max_pages=4, printed_parity=parities)
     if sheet is None or not vlm_is_configured(vlm_config):
         return default_spec
 
     imgs = [sheet] + ([hf_sheet] if hf_sheet is not None else [])
     prompt = (
         "You are a Master Book Designer & Typographic Architect.\n"
-        "Inspect Image 1 (sampled pages across the WHOLE BOOK) and Image 2 (high-res TOP/BOTTOM header & footer zoom strips).\n"
+        "Inspect Image 1 (sampled pages across the WHOLE BOOK, labeled with TRUE PRINTED ODD/EVEN parity) "
+        "and Image 2 (high-res TOP/BOTTOM header & footer zoom strips).\n"
         "Your ONLY job is to infer the BOOK-WIDE LOCKED HIERARCHY & STYLE CONTRACT so EVERY page in the book obeys the EXACT SAME rules!\n\n"
-        f"Measured Objective Facts (DO NOT contradict):\n"
+        f"Measured Objective Facts (pixel-verified across sampled pages — DO NOT contradict!):\n"
         f"- Body size: {template.body_size_pt:.1f}pt, pitch: {template.body_leading_pt:.1f}pt\n"
         f"- Period topology (2D verified {period_votes}): `{period_style}` (`{period_char}`)\n"
         f"- Footnote markers detected: `{'circled (①②③)' if has_circled_fn else 'arabic (123)'}`\n"
-        f"- Math bold vectors: `{inferred_fonts.math_bold_vector_style}`\n\n"
+        f"- Math bold vectors: `{inferred_fonts.math_bold_vector_style}`\n"
+        f"- Header rule geometry (pixel-measured {geom.get('header_rule_votes')}, conf={geom.get('header_rule_confidence')}): `{hdr_rule_default}` "
+        f"(odd_align={geom.get('header_odd_align')}, even_align={geom.get('header_even_align')})\n"
+        f"- Bottom footer folio (pixel-measured): present=`{ftr_present_default}`, "
+        f"odd_align={geom.get('footer_odd_align')}, even_align={geom.get('footer_even_align')}, "
+        f"decoration_hint=`{ftr_dec_default}` (votes={geom.get('footer_decoration_votes')}; verify flanking dots `· 25 ·` / dashes `- 25 -` directly on Image 2!)\n"
+        f"- Body full-width open horizontal divider rules detected on {geom.get('body_divider_rule_pages')}/{geom.get('pages_analyzed')} pages "
+        f"({'LIKELY top/bottom rules around examples!' if has_body_dividers else 'no recurring full-width body divider rules'})\n\n"
         "Carefully observe ALL pages jointly and return ONLY ONE strict JSON object with these exact fields:\n"
         "{\n"
         '  "book_genre": "<concise genre>",\n'
@@ -813,7 +1089,7 @@ def infer_book_hierarchy_spec(
         '    "has_folio": false,\n'
         '    "odd_align": "left|center|right|split",\n'
         '    "even_align": "left|center|right|split",\n'
-        '    "rule_style": "none|full_below|flanking_short|double_below",\n'
+        '    "rule_style": "none|full_below|flanking_short|double_below|box_frame",\n'
         '    "font_role": "body|heading",\n'
         '    "size_pt": 9.0\n'
         "  },\n"
@@ -821,28 +1097,32 @@ def infer_book_hierarchy_spec(
         '    "present": false,\n'
         '    "odd_align": "left|center|right",\n'
         '    "even_align": "left|center|right",\n'
-        '    "decoration": "plain|dots",\n'
+        '    "decoration": "plain|dots|dashes|brackets",\n'
         '    "size_pt": 9.0\n'
         "  },\n"
         '  "h1": {"font_role": "heading", "bold": true, "size_pt": 14.0, "align": "center|left", "space_above_em": 1.2, "space_below_em": 0.8, "tracking_em": 0.2},\n'
         '  "h2": {"font_role": "heading", "bold": true, "size_pt": 11.5, "align": "left|center", "space_above_em": 0.85, "space_below_em": 0.4, "tracking_em": 0.0},\n'
+        '  "h3": {"font_role": "heading", "bold": true, "size_pt": 10.5, "align": "left|center", "space_above_em": 0.6, "space_below_em": 0.3, "tracking_em": 0.0},\n'
         '  "theorem_box": {"stroke_pt": 0.65, "fill_luma": 255, "radius_pt": 0.0, "inset_x_pt": 9.5, "inset_y_pt": 7.5, "title_font_role": "heading", "title_bold": true, "space_v_em": 0.45},\n'
         '  "theorem_inline": {"whole_bold": true, "font_role": "heading", "space_above_em": 0.45, "space_below_em": 0.35},\n'
         '  "example_block": {"has_top_rule": false, "has_bottom_rule": false, "rule_pt": 0.5, "lead_font_role": "heading", "lead_bold": true, "space_v_em": 0.45},\n'
         '  "proof_block": {"lead_font_role": "heading", "lead_bold": true, "qed_style": "solid_square|hollow_square|none"},\n'
         '  "sidebar_wrap": {"stroke_pt": 0.65, "shadow_pt": 4.2, "fill_luma": 255, "font_role": "body", "size_pt": 8.8, "default_width_pct": 38.0},\n'
         '  "quote_box": {"stroke_pt": 0.65, "fill_luma": 255, "font_role": "secondary", "size_pt": 9.5, "inset_pt": 9.0},\n'
+        '  "indent_quote": {"font_role": "secondary", "size_pt": 9.8, "left_indent_em": 2.0, "right_indent_em": 0.0, "first_line_indent_em": 2.0, "space_v_em": 0.45},\n'
+        '  "callout_box": {"fill_luma": 246, "stroke_pt": 0.5, "accent_left_pt": 0.0, "radius_pt": 0.0, "font_role": "body", "size_pt": 9.2, "inset_x_pt": 9.0, "inset_y_pt": 6.5},\n'
+        '  "table_block": {"font_role": "body", "size_pt": 8.4, "caption_font_role": "heading", "caption_size_pt": 9.0, "note_size_pt": 8.0, "space_v_em": 0.5},\n'
         '  "exercise_block": {"font_role": "body", "size_pt": 9.2, "leading_scale": 0.92, "spacing_em": 0.45},\n'
         '  "footnote": {"separator_pct": 30.0, "font_role": "body", "size_pt": 8.2, "indent_em": 2.0, "marker_style": "circled|arabic"},\n'
         '  "notes": "<1-2 concise sentences summarizing key cross-page layout patterns>"\n'
         "}\n"
-        "IMPORTANT: Inspect odd vs even page headers/footers VERY CAREFULLY on Image 2!\n"
-        "- Look at whether page numbers sit in the HEADER (`has_folio: true, footer.present: false`) or BOTTOM FOOTER (`footer.present: true`, e.g. `· 25 ·` -> `decoration: dots`, or `045` -> `decoration: plain`), and which side (left vs right) on ODD vs EVEN pages!\n"
-        "- Look at whether example blocks (`1.41 例`, `9.18 例`) have thin full-width horizontal rules above and below (`has_top_rule: true, has_bottom_rule: true`).\n"
-        "- Look at whether proof ends have a SOLID black square (`solid_square`), hollow square, or none.\n"
-        "- Look at whether sidebar boxes have thick right/bottom drop-shadows (`shadow_pt: 4.2`)."
+        "IMPORTANT:\n"
+        "- Honor the pixel-verified header `rule_style` (`flanking_short` means thin lines on the LEFT and RIGHT of the header text on the SAME baseline; `full_below` means a single continuous rule UNDERNEATH the text; `none` means no rule!).\n"
+        "- Honor true PRINTED ODD vs PRINTED EVEN alignment! If only PRINTED ODD pages are sampled and they are right-aligned (outer margin), mirror EVEN to `left`!\n"
+        "- Look at whether example blocks (`1.41 例`, `3.80 例`) have thin full-width horizontal rules above and below (`has_top_rule: true, has_bottom_rule: true`).\n"
+        "- Look at whether proof ends have a SOLID black square (`solid_square`), hollow square, or none."
     )
-    raw = call_mllm_vision(prompt, imgs, vlm_config, max_tokens=1600, temperature=0.0)
+    raw = call_mllm_vision(prompt, imgs, vlm_config, max_tokens=1800, temperature=0.0)
     if not raw:
         return default_spec
     m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
@@ -850,18 +1130,45 @@ def infer_book_hierarchy_spec(
         return default_spec
     try:
         data = json.loads(m.group(0))
-        # Always enforce objectively measured period topology, circled footnotes, and bold vector style!
+        # Always enforce objectively pixel-measured physical facts!
         data["period_style"] = period_style
         data["period_char"] = period_char
         data["bold_vector_style"] = inferred_fonts.math_bold_vector_style
         if isinstance(data.get("footnote"), dict):
-            data["footnote"]["marker_style"] = "circled" if has_circled_fn else data["footnote"].get("marker_style", "arabic")
+            data["footnote"]["marker_style"] = (
+                "circled" if has_circled_fn else data["footnote"].get("marker_style", "arabic")
+            )
+        if isinstance(data.get("header"), dict):
+            if float(geom.get("header_rule_confidence", 0.0)) >= 0.80:
+                data["header"]["rule_style"] = hdr_rule_default
+            if geom.get("header_odd_align") and geom.get("header_even_align"):
+                data["header"]["odd_align"] = geom["header_odd_align"]
+                data["header"]["even_align"] = geom["header_even_align"]
+            elif geom.get("header_odd_align") == "right" and not geom.get("header_even_align"):
+                data["header"]["odd_align"] = "right"
+                if data["header"].get("even_align") == "right":
+                    data["header"]["even_align"] = "left"
+        if isinstance(data.get("footer"), dict):
+            if geom.get("footer_odd_align") and geom.get("footer_even_align"):
+                data["footer"]["odd_align"] = geom["footer_odd_align"]
+                data["footer"]["even_align"] = geom["footer_even_align"]
+            elif geom.get("footer_odd_align") == "right" and not geom.get("footer_even_align"):
+                data["footer"]["odd_align"] = "right"
+                if data["footer"].get("even_align") == "right":
+                    data["footer"]["even_align"] = "left"
+            if ftr_dec_default in ("dots", "dashes", "brackets"):
+                data["footer"]["decoration"] = ftr_dec_default
+        if isinstance(data.get("example_block"), dict) and has_body_dividers:
+            # Objectively detected recurring full-width open horizontal rules in body -> enable top/bottom example rules!
+            data["example_block"]["has_top_rule"] = True
+            data["example_block"]["has_bottom_rule"] = True
         spec = BookHierarchySpec.model_validate(data)
         _append_trace(
             trace_file,
             {
                 "stage": "hierarchy_spec_inferred",
                 "genre": spec.book_genre,
+                "rule_geom": geom,
                 "header": spec.header.model_dump(),
                 "footer": spec.footer.model_dump(),
                 "qed": spec.proof_block.qed_style,
@@ -914,7 +1221,7 @@ def _verify_page_structural(
     ext_cjk_stream = "".join(_RE_CJK.findall(ext_all))
     ext_compact = re.sub(r"\s+", "", ext_all)
     literal_dollars = ext_all.count("$")
-    bare_math_leaks = len(re.findall(r"\b(?:quad|qquad|frac\(|overline\(|limits\(|plus\.o)\b", ext_all))
+    bare_math_leaks = len(re.findall(r"\b(?:quad|qquad|frac\(|overline\(|limits\(|plus\.o|noindent)\b", ext_all))
 
     # CJK & bigram recall
     if ref_cjk:
@@ -995,10 +1302,9 @@ def _structural_score(tel: RelationalPageTelemetry) -> float:
     sc -= 80.0 * len(tel.missing_figures)
     sc -= 25.0 * tel.bare_math_leaks
     sc -= 25.0 * tel.literal_dollar_leaks
-    sc -= 8.0 * tel.char_overlap_collisions
+    sc -= 1.5 * tel.char_overlap_collisions
     sc -= 12.0 * len(tel.missing_lines)
     sc -= 15.0 * len(tel.missing_formulas)
-    sc -= 3.0 * tel.qa_defects_found
     sc += 60.0 * tel.cjk_recall
     sc += 40.0 * tel.bigram_recall
     sc += 25.0 * tel.formula_recall
@@ -1011,6 +1317,8 @@ def _calibrate_global_hierarchy_across_pages(
     page_panels: list[tuple[int, np.ndarray]],
     vlm_config: VLMConfig,
     trace_file: Path,
+    *,
+    rule_geom: dict[str, Any] | None = None,
 ) -> BookHierarchySpec:
     """Tier A Global Calibration: inspect clean `[Scan | Render]` across pages -> tune ONLY book-wide `BookHierarchySpec`!"""
     if not page_panels or not vlm_is_configured(vlm_config):
@@ -1068,8 +1376,23 @@ def _calibrate_global_hierarchy_across_pages(
                 cur[k] = fv
                 changed[k] = fv
             elif isinstance(v, dict) and isinstance(cur.get(k), dict):
-                cur[k].update({sk: sv for sk, sv in v.items() if sv is not None})
-                changed[k] = v
+                v_clean = {sk: sv for sk, sv in v.items() if sv is not None}
+                # Never overwrite high-confidence pixel-verified header/footer geometry on downscaled sheets!
+                if k == "header" and rule_geom is not None:
+                    if float(rule_geom.get("header_rule_confidence", 0.0)) >= 0.80:
+                        v_clean.pop("rule_style", None)
+                    if rule_geom.get("header_odd_align") and rule_geom.get("header_even_align"):
+                        v_clean.pop("odd_align", None)
+                        v_clean.pop("even_align", None)
+                if k == "footer" and rule_geom is not None:
+                    if rule_geom.get("footer_odd_align") and rule_geom.get("footer_even_align"):
+                        v_clean.pop("odd_align", None)
+                        v_clean.pop("even_align", None)
+                    if rule_geom.get("footer_decoration") in ("dots", "dashes", "brackets"):
+                        v_clean.pop("decoration", None)
+                if v_clean:
+                    cur[k].update(v_clean)
+                    changed[k] = v_clean
         if not changed:
             return spec
         new_spec = BookHierarchySpec.model_validate(cur)
@@ -1115,16 +1438,29 @@ def run_hierarchical_vlm_harness(
     palette = _merge_inferred_fonts_into_palette(base_palette, inferred_fonts, catalog)
     (out / "font_palette.json").write_text(inferred_fonts.model_dump_json(indent=2), encoding="utf-8")
 
+    pw_def = float(template.trim_width_bp)
+    ph_def = float(template.trim_height_bp)
+
+    # Objective book-wide printed parity & header/footer/divider geometry metrology!
+    printed_parities = _infer_book_printed_parities(program, ph_def)
+    rule_geom = _analyze_book_rule_geometry(program, scan_grays, printed_parities)
+
     # Stage 1: Cross-Page Global Book Hierarchy Inversion -> Locked `BookHierarchySpec` + `book_theme.typ`
-    spec = infer_book_hierarchy_spec(program, scan_grays, template, inferred_fonts, vlm_config, trace_file)
+    spec = infer_book_hierarchy_spec(
+        program,
+        scan_grays,
+        template,
+        inferred_fonts,
+        vlm_config,
+        trace_file,
+        printed_parity=printed_parities,
+        rule_geom=rule_geom,
+    )
     spec_path = out / "hierarchy_spec.json"
     spec_path.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
     theme_typ = compile_book_theme_typst(spec, palette, template, program, inferred_fonts=inferred_fonts)
     theme_path = out / "book_theme.typ"
     theme_path.write_text(theme_typ, encoding="utf-8")
-
-    pw_def = float(template.trim_width_bp)
-    ph_def = float(template.trim_height_bp)
 
     bold_vec_hint = (
         "Use solid bold upright math letters (`bold(upright(R))`, `bold(upright(F))`, `bold(upright(C))`) — NOT blackboard `RR`/`CC`."
@@ -1147,7 +1483,7 @@ def run_hierarchical_vlm_harness(
         ph = float(prog_page.get("height_bp", ph_def))
         m_l, m_r = _measure_page_horizontal_margins(prog_page, program, template, pw, pnum)
         m_top, m_bot, hdr_asc, ftr_desc = _measure_page_vertical_bands(prog_page, template, ph)
-        is_odd = _detect_printed_parity(prog_page, pnum, ph)
+        is_odd = printed_parities.get(pnum, (pnum % 2) == 1)
         body_h = max(120.0, ph - m_top - m_bot)
 
         manifest_txt, ref_cjk, ref_lines = _build_page_reference_manifest(prog_page, palette, asset_dir, body_h)
@@ -1160,8 +1496,8 @@ def run_hierarchical_vlm_harness(
                 or len(re.findall(r"(?:\\frac|\\lim|\\int|\\sum|=|->|~|β|α|λ|≤|≥|⩽|⩾|\$)", str(ln.get("text", "")))) >= 2
             )
         ]
-        # Collect staged pure-vector figure relative paths expected on this page
         expected_figs = re.findall(r'"(assets/[^"]+\.(?:pdf|png))"', manifest_txt)
+        expected_tables = len(re.findall(r"\[TABLE #\d+\]", manifest_txt))
 
         p_work = out / f"_work_p{pnum:04d}"
         p_work.mkdir(exist_ok=True)
@@ -1196,6 +1532,7 @@ def run_hierarchical_vlm_harness(
                 "ref_lines": ref_lines,
                 "ref_formulas": ref_formulas,
                 "expected_figs": expected_figs,
+                "expected_tables": expected_tables,
                 "p_work": p_work,
                 "best_body": None,
                 "best_setup": None,
@@ -1205,6 +1542,7 @@ def run_hierarchical_vlm_harness(
                 "cur_body": None,
                 "cur_tel": None,
                 "cur_panel": None,
+                "done": False,
             }
         )
 
@@ -1333,8 +1671,21 @@ def run_hierarchical_vlm_harness(
                 "score": round(sc, 2),
             },
         )
-        if sc > st["best_score"]:
-            st["best_score"] = sc
+        prev_best: RelationalPageTelemetry | None = st["best_tel"]
+        qa_improved_no_regress = (
+            rnd >= 2
+            and prev_best is not None
+            and qa_defects > 0
+            and sc >= st["best_score"] - 4.0
+            and tel.page_count <= prev_best.page_count
+            and len(tel.missing_figures) <= len(prev_best.missing_figures)
+            and tel.bare_math_leaks <= prev_best.bare_math_leaks
+            and tel.literal_dollar_leaks <= prev_best.literal_dollar_leaks
+            and tel.cjk_recall >= prev_best.cjk_recall - 0.008
+            and tel.formula_recall >= prev_best.formula_recall - 0.02
+        )
+        if sc > st["best_score"] or qa_improved_no_regress:
+            st["best_score"] = max(sc, st["best_score"]) if qa_improved_no_regress else sc
             st["best_body"] = cand_body
             st["best_setup"] = setup
             st["best_tel"] = tel
@@ -1343,25 +1694,35 @@ def run_hierarchical_vlm_harness(
     # === ROUND 1: Constrained Semantic & Spatial Composition across ALL pages ===
     for st in page_states:
         fig_note = (
-            f"REQUIRED VECTOR FIGURE ASSETS ON THIS PAGE (MUST place with `#side-figure` or `#block-figure` matching exact relative position on scan!): {st['expected_figs']}\n"
+            f"REQUIRED VECTOR FIGURE ASSETS ON THIS PAGE (MUST place with `#side-figure`, `#figure-row`, or `#block-figure` matching exact relative position on scan!): {st['expected_figs']}\n"
             if st["expected_figs"]
+            else ""
+        )
+        tbl_note = (
+            f"REQUIRED TABLES ON THIS PAGE: {st['expected_tables']} prebuilt `#table-block` snippet(s) provided below — REUSE VERBATIM!\n"
+            if st["expected_tables"] > 0
+            else ""
+        )
+        hdr_presence_note = (
+            "IMPORTANT: Pixel inspection confirmed THIS PAGE HAS NO RUNNING HEADER (chapter/section opener) -> DO NOT emit `#header-slot[...]`!\n"
+            if rule_geom.get("page_has_header", {}).get(st["pnum"]) is False
             else ""
         )
         prompt_r1 = (
             f"You are a Master Book Typesetter reconstructing PDF page {st['pnum']} "
-            f"(printed parity: {'ODD' if st['is_odd'] else 'EVEN'}) under a LOCKED BOOK HIERARCHY CONTRACT.\n"
+            f"(TRUE printed parity: {'ODD' if st['is_odd'] else 'EVEN'}) under a LOCKED BOOK HIERARCHY CONTRACT.\n"
             "Inspect the clean ORIGINAL SCAN image carefully.\n"
             "Your job is NOT to invent fonts/margins/spacing — all typography is ALREADY LOCKED in `book_theme.typ`!\n"
             "Your job is strictly THREE things:\n"
-            "  A. Classify EVERY block into its exact book-wide hierarchy macro (`#h1`, `#h2`, `#theorem-box`, `#theorem-inline`, `#example-block`, `#lead`, `#quote-box`, `#exercise-block`, `#qed`, `#fn`, `#uwave`).\n"
-            "  B. Determine EXACT RELATIVE SPATIAL TOPOLOGY: where every figure, table, or sidebar box sits relative to text (use `#wrap-box(side: ..., width: ..., note: [...], beside: [...], below: [...])` with the EXACT wrap-back word in `below:`, and `#side-figure(side: ..., width: ..., fig: \"assets/...\")[...]` aligned beside its exact equations/prose!).\n"
-            "  C. Transcribe 100% of text, formulas, matrices, subscripts, and footnotes accurately (fix OCR typos you see in the scan!).\n\n"
+            "  A. Classify EVERY block into its exact book-wide hierarchy macro (`#h1`, `#h2`, `#h3`, `#theorem-box`, `#theorem-inline`, `#example-block`, `#lead`, `#indent-quote`, `#quote-box`, `#callout-box`, `#table-block`, `#exercise-block`, `#qed`, `#fn`, `#uwave`).\n"
+            "  B. Determine EXACT RELATIVE SPATIAL TOPOLOGY: where every figure, table, or sidebar box sits relative to text (use `#wrap-box` with exact `below:` wrap-back, `#side-figure` with optional `below:`, `#figure-row` for side-by-side figures, `#eq-tag` for right-numbered equations, `#two-col`/`#three-col`/`#multi-col` for multi-column layouts!).\n"
+            "  C. Transcribe 100% of text, formulas, matrices, determinants, subscripts, optional `*` prefixes (`\\*定理 4`), and footnotes accurately (fix OCR typos you see in the scan!).\n\n"
             f"Book Spec Summary: header={spec.header.model_dump()}, footer={spec.footer.model_dump()}, "
             f"qed={spec.proof_block.qed_style}, example_rules=({spec.example_block.has_top_rule}, {spec.example_block.has_bottom_rule}).\n"
-            f"{bold_vec_hint}\n{period_hint}\n{fig_note}\n"
+            f"{bold_vec_hint}\n{period_hint}\n{hdr_presence_note}{fig_note}{tbl_note}\n"
             f"{_THEME_API_DOC}\n\n"
             f"{st['manifest_txt']}\n\n"
-            "Return ONLY the clean constrained Typst body (starting with `#header-slot[...]` / `#footer-slot[...]`) inside a ```typst ... ``` block."
+            "Return ONLY the clean constrained Typst body (starting with `#header-slot[...]` / `#footer-slot[...]`, omitting `#header-slot` if the scan page has no running header) inside a ```typst ... ``` block."
         )
         raw = call_mllm_vision(prompt_r1, [st["scan_clean_bgr"]], vlm_config, max_tokens=4096, temperature=0.0)
         if not raw:
@@ -1373,28 +1734,30 @@ def run_hierarchical_vlm_harness(
     # === TIER A: Cross-Page Global Book Theme Calibration (ONCE for entire book — NO Red/Blue Diff!) ===
     r1_panels = [(st["pnum"], st["cur_panel"]) for st in page_states if st["cur_panel"] is not None]
     if max_rounds >= 2 and r1_panels:
-        new_spec = _calibrate_global_hierarchy_across_pages(spec, r1_panels, vlm_config, trace_file)
+        new_spec = _calibrate_global_hierarchy_across_pages(
+            spec, r1_panels, vlm_config, trace_file, rule_geom=rule_geom
+        )
         if new_spec.model_dump() != spec.model_dump():
             spec = new_spec
             spec_path.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
             theme_typ = compile_book_theme_typst(spec, palette, template, program, inferred_fonts=inferred_fonts)
             theme_path.write_text(theme_typ, encoding="utf-8")
-            # Re-compile all Round 1 pages under the updated global theme so EVERY page stays 100% uniform!
             for st in page_states:
                 if st["cur_body"]:
                     cb, setup, cres, viol = _compile_page_candidate(st, st["cur_body"], theme_typ, rnd=1, allow_micro_fit=False)
                     if cb and setup and cres and cres.page_images:
+                        # Force refresh best_score under updated global theme
+                        st["best_score"] = -1e9
                         _evaluate_and_update_state(st, cb, setup, cres, viol, rnd=1)
 
     # === TIER B (Rounds 2..N): Per-Page Relational & Spatial Visual QA (ZERO Red/Blue Diff!) ===
     for rnd in range(2, max(1, max_rounds) + 1):
         is_final = rnd == max(1, max_rounds)
         for st in page_states:
-            if st["cur_body"] is None or st["cur_panel"] is None or st["cur_tel"] is None:
+            if st["done"] or st["cur_body"] is None or st["cur_panel"] is None or st["cur_tel"] is None:
                 continue
             tel: RelationalPageTelemetry = st["cur_tel"]
 
-            # Build objective non-pixel structural checklist (ZERO pixel-drift pt instructions!)
             hard_issues: list[str] = []
             if tel.page_count > 1:
                 hard_issues.append(
@@ -1402,11 +1765,15 @@ def run_hierarchical_vlm_harness(
                 )
             if tel.missing_figures:
                 hard_issues.append(
-                    f"MISSING VECTOR FIGURE(S): {tel.missing_figures} MUST be embedded using `#side-figure(...)` or `#block-figure(...)` matching its exact relative side & width on the scan!"
+                    f"MISSING VECTOR FIGURE(S): {tel.missing_figures} MUST be embedded using `#side-figure(...)`, `#figure-row(...)`, or `#block-figure(...)` matching its exact relative side & width on the scan!"
                 )
-            if tel.char_overlap_collisions > 0:
+            if st["expected_tables"] > 0 and "#table(" not in st["cur_body"]:
                 hard_issues.append(
-                    f"PHYSICAL OVERLAP: {tel.char_overlap_collisions} glyph overlap collision(s) detected — separate crowded/colliding blocks cleanly."
+                    f"MISSING TABLE: this page has {st['expected_tables']} prebuilt `#table-block` table(s) — embed them verbatim!"
+                )
+            if tel.char_overlap_collisions >= 15:
+                hard_issues.append(
+                    f"PHYSICAL OVERLAP: {tel.char_overlap_collisions} glyph overlap collisions detected — separate crowded/colliding blocks cleanly."
                 )
             if tel.bare_math_leaks > 0 or tel.literal_dollar_leaks > 0:
                 hard_issues.append(
@@ -1423,26 +1790,32 @@ def run_hierarchical_vlm_harness(
                 f"RELATIONAL & SPATIAL VISUAL QA — Round {rnd} for PDF page {st['pnum']}.\n"
                 "Inspect the attached CLEAN side-by-side comparison: LEFT = Original Scan, RIGHT = Your Current Render.\n"
                 "DO NOT try to micro-hack spacing! Check strictly these 4 RELATIONAL & STRUCTURAL QUESTIONS:\n"
-                "  1. WHERE EVERY WORD SITS (Wrap & Column Boundaries): If there is a sidebar box (`#wrap-box`), check if continuation text wraps back to FULL WIDTH beneath the box in the scan — if so, split the exact full-width lines into `below: [...]`! For footnotes (`#fn[...]`), check that each `#fn[...]` is placed INLINE right where the marker belongs (replacing literal `①`–`⑧`, NEVER dumped at the bottom!).\n"
-                "  2. RELATIVE POSITION OF EVERY FIGURE/BOX/TABLE: Is every diagram (`#side-figure` / `#block-figure`) on the exact same side, right relative width % (e.g. `30%`–`36%` if it currently looks too tall/large!), with ALL adjacent prose/equation lines from the scan placed INSIDE `#side-figure[...]`? Are theorem boxes, example separator rules, and header/folio aligned identically to the scan?\n"
-                "  3. HIERARCHY CONSISTENCY: Does every theorem, subheading, bold lead-in (`证明`/`证`/`解`/`例 N`/`注意`), quote box, wavy underline (`#uwave`), and exercise use the right locked `book_theme.typ` macro?\n"
-                "  4. CONTENT & MATH ACCURACY: Any typo, broken subscript/exponent, missing proof equation, missing `$` around `frac(...)`, or `0inU_1` missing space?\n\n"
+                "  1. WHERE EVERY WORD SITS (Wrap & Column Boundaries): If there is a sidebar box (`#wrap-box`) or side figure (`#side-figure`), check if continuation text wraps back to FULL WIDTH beneath it in the scan — if so, split the exact full-width lines into `below: [...]`! For footnotes (`#fn[...]`), check each `#fn[...]` is INLINE right where the marker belongs (replacing literal `①`–`⑧`, NEVER dumped at the bottom!).\n"
+                "  2. RELATIVE POSITION OF EVERY FIGURE/BOX/TABLE/EQUATION TAG: Is every diagram (`#side-figure` / `#figure-row` / `#block-figure`) on the exact same side and right relative width %? Are right-aligned equation numbers using `#eq-tag(tag: [(...)])[$ ... $]`? Are multi-column sub-items using `#two-col` / `#three-col`? Are header & folio present/absent and aligned identically to the scan?\n"
+                "  3. HIERARCHY CONSISTENCY: Are unbordered indented Kaiti/secondary-font block quotations using `#indent-quote[...]` (NOT normal body or bordered box)? Does every theorem (including leading `\\*定理`), subheading, bold lead-in, wavy underline (`#uwave`), and exercise use the right locked `book_theme.typ` macro?\n"
+                "  4. CONTENT & MATH ACCURACY: Any typo, missing leading `\\*`, broken subscript/determinant/exponent, missing proof equation, baseline `dots` instead of centered `dots.c`, or missing `$` around `frac(...)`?\n\n"
                 + (
                     "MANDATORY MECHANICAL FIXES:\n" + "\n".join(f"  - {x}" for x in hard_issues) + "\n\n"
                     if hard_issues
-                    else "Mechanical checks: 0 overflow, 0 missing figures, high recall. Focus purely on visual relational & hierarchy polish!\n\n"
+                    else "Mechanical checks: 0 overflow, 0 missing figures/tables, high recall. Focus purely on visual relational & hierarchy polish!\n\n"
                 )
                 + f"Your Current Constrained Typst Body:\n```typst\n{st['cur_body']}\n```\n\n"
                 f"{_THEME_API_DOC}\n\n"
-                "First write 2-4 concise bullet lines listing the EXACT spatial/hierarchy/content defects you spot (or `NO DEFECTS`), "
-                "then output the COMPLETE improved Typst body inside a ```typst ... ``` block."
+                "First write 2-4 concise bullet lines listing the EXACT spatial/hierarchy/content defects you spot (or `NO DEFECTS` if the render already matches cleanly), "
+                "then output the COMPLETE improved Typst body inside a ```typst ... ``` block (if `NO DEFECTS`, you may stop after writing `NO DEFECTS`)."
             )
             raw_qa = call_mllm_vision(qa_prompt, [st["cur_panel"]], vlm_config, max_tokens=4096, temperature=0.0)
             if not raw_qa:
                 continue
-            # Count defect bullets before code fence for telemetry
             pre_fence = raw_qa.split("```")[0]
-            qa_def_cnt = 0 if "NO DEFECTS" in pre_fence.upper() else len(re.findall(r"(?m)^\s*[-*•\d]+[.)]?\s+", pre_fence))
+            no_defects = "NO DEFECTS" in pre_fence.upper()
+            if no_defects and not hard_issues:
+                st["done"] = True
+                _append_trace(trace_file, {"stage": "qa_early_stop", "page": st["pnum"], "round": rnd})
+                continue
+            qa_def_cnt = 0 if no_defects else max(1, len(re.findall(r"(?m)^\s*[-*•\d]+[.)]?\s+", pre_fence)))
+            if "```" not in raw_qa:
+                continue
             cb, setup, cres, viol = _compile_page_candidate(
                 st,
                 raw_qa,
@@ -1453,7 +1826,6 @@ def run_hierarchical_vlm_harness(
             if cb and setup and cres and cres.page_images:
                 _evaluate_and_update_state(st, cb, setup, cres, viol, rnd=rnd, qa_defects=qa_def_cnt)
             elif is_final and st["cur_tel"].page_count > 1:
-                # Last-resort gentle book-leading micro-fit on existing body to prevent page spill
                 cb_f, setup_f, cres_f, viol_f = _compile_page_candidate(
                     st, st["cur_body"], theme_typ, rnd=rnd, allow_micro_fit=True
                 )
