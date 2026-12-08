@@ -1,4 +1,4 @@
-"""S3 / M1: Discrete publisher specification inversion from subpixel measurements."""
+"""S3 / M1: Discrete publisher specification inversion, hierarchy swatches, and book template."""
 
 from .hierarchy import BookHierarchy, HierarchyLevel, invert_book_hierarchy
 from .invert import invert_book_spec
@@ -9,6 +9,17 @@ from .tables import (
     TRIM_SIZES_MM,
     leading_rules_for_size,
 )
+from .template import (
+    BookTemplate,
+    FolioTemplate,
+    FootnoteTemplate,
+    HeaderTemplate,
+    HeadingLevelTemplate,
+    QuoteTemplate,
+    SmallBodyTemplate,
+    infer_book_template_from_program,
+    query_mllm_book_template,
+)
 
 __all__ = [
     "ALL_SIZE_CODES",
@@ -16,8 +27,17 @@ __all__ = [
     "TRACKING_GRID_EM",
     "TRIM_SIZES_MM",
     "BookHierarchy",
+    "BookTemplate",
+    "FolioTemplate",
+    "FootnoteTemplate",
+    "HeaderTemplate",
+    "HeadingLevelTemplate",
     "HierarchyLevel",
+    "QuoteTemplate",
+    "SmallBodyTemplate",
+    "infer_book_template_from_program",
     "invert_book_hierarchy",
     "invert_book_spec",
     "leading_rules_for_size",
+    "query_mllm_book_template",
 ]

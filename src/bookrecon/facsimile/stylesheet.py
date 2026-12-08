@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 
 from ..glyphs.font_catalog import InferredFontPalette
 from ..program import BookProgram
-from ..tex.template import BookTemplate
+from ..spec.template import BookTemplate
 
 PeriodStyle = Literal["hollow_circle", "fullwidth_dot", "halfwidth_dot"]
 

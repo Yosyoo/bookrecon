@@ -1,39 +1,26 @@
-"""BookRecon v5 Frame-Anchored Typst Precision Engine & Per-Block Visual Surgery."""
+"""Typst 0.15 runtime: compiler, multi-script font palette, and LaTeX-to-Typst math converter."""
 
-from .emitter import TypstCompileResult, compile_book_typst, emit_book_typst
-from .ir import (
-    BookTypstPalette,
-    InlineStyleSpan,
-    RichBookIR,
-    RichFrame,
-    RichPageIR,
-    build_rich_book_ir,
-)
+from .compiler import TypstCompileResult, compile_book_typst
 from .math_conv import latex_math_to_typst
-from .prose_norm import normalize_prose_typography
-from .rules import BookFolioSpec, BookGlobalRules, invert_book_global_rules
-from .surgery import (
-    BlockVisualAudit,
-    TypstSurgeryResult,
-    run_typst_visual_surgery_loop,
+from .palette import (
+    BookTypstPalette,
+    GridColumnCell,
+    InlineStyleSpan,
+    RichFrame,
+    TableGridData,
+    TypefaceClass,
+    build_typst_palette,
 )
 
 __all__ = [
-    "BlockVisualAudit",
-    "BookFolioSpec",
-    "BookGlobalRules",
     "BookTypstPalette",
+    "GridColumnCell",
     "InlineStyleSpan",
-    "RichBookIR",
     "RichFrame",
-    "RichPageIR",
+    "TableGridData",
+    "TypefaceClass",
     "TypstCompileResult",
-    "TypstSurgeryResult",
-    "build_rich_book_ir",
+    "build_typst_palette",
     "compile_book_typst",
-    "emit_book_typst",
-    "invert_book_global_rules",
     "latex_math_to_typst",
-    "normalize_prose_typography",
-    "run_typst_visual_surgery_loop",
 ]

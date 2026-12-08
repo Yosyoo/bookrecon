@@ -32,8 +32,8 @@ from ..program import (
     DegradationParams,
     FontRef,
 )
-from ..typeset.clreq import measure_line_layout, select_punctuation_profile
 from ..util import file_hash, write_json
+from .clreq import measure_line_layout, select_punctuation_profile
 from .inline_visual import (
     detect_line_underlines,
     format_text_with_explicit_gaps,

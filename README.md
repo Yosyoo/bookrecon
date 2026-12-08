@@ -1,48 +1,67 @@
 # BookRecon
 
-基于多模态视觉反馈的扫描书籍版式反演与保真重建系统（**v5 帧锚定 Typst 精密排版 + 单块视觉手术闭环版**）：从原始扫描 PDF 反演全书统一出版规格、44 款书刊字体与逐行/行内字族物理（书宋/黑体/楷体/仿宋），自动重建文字、数学公式、精确行列宽比例表与图文分离纯矢量插图，默认通过 **Typst 0.15 帧锚定精密引擎（~120ms/页，支持可选 `--engine tex` 导出 XeLaTeX）+ 单块级 Render-and-Compare 视觉手术闭环** 输出零栅格、可搜索、1:1 高保真版式还原的 `book.typ` / `book.pdf`。
+基于多模态视觉反馈的扫描书籍版式反演与保真重建系统（**v14 全局层级约束 VLM + Typst 0.15 纯矢量引擎**）。
 
-## 文档入口
-
-| 文档 | 内容 |
-| :--- | :--- |
-| **[技术架构与交接迭代文档](docs/ARCHITECTURE_AND_HANDOFF.md)** | **主入口**：v5 帧锚定富视觉样式 IR + Typst 精密引擎 + 单块视觉手术架构、模块地图、44 字库检索、v5 vs v4 实书评测表与迭代路线 |
-| [专利/核心方法说明 (v2)](docs/PATENT_DISCLOSURE_V2.md) | S2–S9 亚像素测绘、离散出版规格与退化域字形反演方法 |
-| [合成基准与消融报告 (v2)](docs/V2_BENCHMARK_AND_ABLATION.md) | BRB-v0 第三方真值合成基准与 A1–A6 消融实验 |
+核心分工原则：
+1. **Stage 0（客观物理测绘 + 高召回内容提取）**：由确定性算法与本地 PaddleOCR / PaddleOCR-VL-1.6 完成裁切开本、奇偶页边距、亚像素字号/行距、多脚本字库候选、二维句号拓扑（`．` vs `。`）、非文本纯矢量 PDF 重建与文字/公式转录。
+2. **Stage 1（跨页全书层级反演 → 锁定 `book_theme.typ`）**：VLM 跨多页统一识别全书出版样式层级（页眉奇偶镜像、页脚、标题、定理框、例题块、证明 QED、绕排侧栏、脚注等），确定性编译为全书锁定的 Typst 0.15 版式主题，并提供 1:1 图文混排原语（`#wrap-box` / `#side-figure` / `#two-col` / `#uwave` / `#fn`）。
+3. **Stage 2–3（硬约束单页排版 + 零红蓝图空间关系质检）**：代码围栏禁止单页修改全局样式，VLM 专注字符落位、绕排折行点与插图相对位置；建后仅用干净 `[原扫描 | 当前渲染]` 双联图做关系质检（彻底废弃红蓝像素差异图），同时保留 `--engine facsimile`（v12 离线离散样式表描摹）作为离线基线，并以 300-DPI 零膨胀 `strict_eval` 统一评测。
 
 ## 快速开始
 
-需要 Python 3.12（`.venv`，已内置 `typst==0.15.2`）、本地 `models/PaddleOCR-VL-1.6/` 权重；如需 `--engine tex` 或跑 BRB 基准则需 TeX Live 2026（`xelatex` / `pdftoppm`）。
+需要 Python 3.12（`.venv`，已内置 `typst==0.15.2`）、本地 `models/PaddleOCR-VL-1.6/` 权重。
 
 ```bash
-# 1. 环境、Typst 版本与本地字库/模型体检
+# 1. 本地工具链与字库/VLM 体检
 .venv/bin/bookrecon doctor
 
-# 2. 纯本地离线重建指定书页（默认 Typst v5 引擎，输出 book.typ / book.pdf / compare-p*.png）
-.venv/bin/bookrecon v2-run "data/books/当兵_华北根据地农民如何走向战场.pdf" \
-  --output results/runs/demo-social \
-  --pages 155,188,310
-
-# 3. 接入外部 MLLM API（单块级视觉手术闭环，原子验收）
+# 2. v14 全局层级约束 VLM 重建（默认 --engine hierarchy，零红蓝差异图）
 export BOOKRECON_VLM_API_KEY="<your-key>"
-.venv/bin/bookrecon v2-run "data/books/高等数学·上册 第七版 (同济大学数学系).pdf" \
+.venv/bin/bookrecon run "data/books/线性代数应该这样学（第3版）.pdf" \
   --config configs/vision-probe.yaml \
-  --output results/runs/demo-math \
-  --pages 41,145,172,198,224
+  --output results/runs/demo-linalg \
+  --pages 30,85,225
 
-# 4. 如需同时导出可编辑 XeLaTeX 源码，加 --also-tex 或 --engine tex
-.venv/bin/bookrecon v2-run "data/books/当兵_华北根据地农民如何走向战场.pdf" \
-  --engine tex --output results/runs/demo-tex --pages 155
+# 3. v12 纯离线基线重建（--engine facsimile）
+.venv/bin/bookrecon run "data/books/当兵_华北根据地农民如何走向战场.pdf" \
+  --engine facsimile \
+  --output results/runs/demo-social-offline \
+  --pages 50,450
 
-# 5. 代码检查与单元测试
+# 4. 300-DPI 零膨胀严格评测
+.venv/bin/bookrecon eval \
+  "data/books/线性代数应该这样学（第3版）.pdf" \
+  results/runs/demo-linalg/book.pdf \
+  --pages 30,85,225
+
+# 5. 代码规范与单元测试
 .venv/bin/ruff check src/ tests/
 .venv/bin/pytest tests/ -q
 ```
 
-## 核心目录
+## 精简后的核心架构
 
-- `src/bookrecon/`：主代码库（`typst_engine/`、`v2_pipeline.py`、`measure/`、`spec/`、`glyphs/`、`content/`、`nontext/`、`tex/`、`forward/`、`loop/`、`typeset/`、`bench/`）
-- `fonts/`：项目扩展书刊字库目录（优先扫描，放入 `.ttf/.otf/.ttc` 自动生效）
-- `configs/`：运行与外接 MLLM 配置（[vision-probe.yaml](configs/vision-probe.yaml)）
-- `tests/`：14 个全量自动化测试套件（含 `test_typst_engine.py`）
-- `results/runs/`：实书与未见盲抽页重建对比结果（`v5-typst/`、`v4-holdout/`、`v3-closedloop/` 等）
+```text
+src/bookrecon/
+├── cli.py                 # CLI: doctor / measure / spec / fonts / decode / run / eval
+├── v2_pipeline.py         # 统一双引擎主流水线 (hierarchy 默认 / facsimile 离线基线)
+├── vlm_client.py          # OpenAI 兼容多模态 VLM 统一客户端
+├── measure/               # S2 亚像素字距/行距/奇偶页版心测绘
+├── spec/                  # S3 离散出版规格、层级样条与全书模板 (invert / hierarchy / template)
+├── glyphs/                # S4 4x 超分字形图谱、字体检索与多脚本字体目录
+├── forward/               # S8 扫描光学/墨迹退化估计
+├── nontext/               # 版面区域检测与纯矢量图表/表格重建
+├── content/               # S5 OCR/VL 解码、像素级下划线与 CLReq 标点规范
+├── typst_engine/          # Typst 0.15 运行时 (compiler / palette / math_conv)
+├── harness/               # [主引擎 v14] page_metrology + hierarchical_vlm (全局层级约束)
+├── facsimile/             # [离线基线 v12] 离散样式表 + 纯矢量 PDF 描摹
+├── bench/                 # strict_eval (300-DPI 零膨胀评测) + visual_metrics
+└── native_pdf.py / native_text.py  # 底层纯矢量 PDF 与 HarfBuzz 字形写入器
+```
+
+## 文档与配置
+
+- [docs/ARCHITECTURE_AND_HANDOFF.md](docs/ARCHITECTURE_AND_HANDOFF.md)：历史演进与架构交接记录
+- [configs/vision-probe.yaml](configs/vision-probe.yaml)：外接多模态 VLM 端点配置
+- [configs/sample-splits.json](configs/sample-splits.json)：冻结评测页划分
+- `results/runs/`：保留 `v12` / `v13` / `v14` 对比基线与 `vl-probe-cache`

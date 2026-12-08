@@ -523,3 +523,92 @@ def retrieve_font_from_atlas(
     if output_path is not None:
         write_json(output_path, result.model_dump())
     return result
+
+
+def _find_default_latin_font() -> tuple[str, int]:
+    """Locate a reliable static (non-variable) serif Latin/math font on host."""
+    from fontTools.ttLib import TTFont
+
+    candidates = [
+        ("/System/Library/Fonts/Supplemental/STIXGeneral.otf", 0),
+        (
+            "/Library/TeX/Root/texmf-dist/fonts/opentype/public/stix2-otf/STIXTwoMath-Regular.otf",
+            0,
+        ),
+        ("/System/Library/Fonts/Supplemental/Times New Roman.ttf", 0),
+        (
+            "/Library/TeX/Root/texmf-dist/fonts/opentype/public/tex-gyre/texgyretermes-regular.otf",
+            0,
+        ),
+        ("/System/Library/Fonts/Times.ttc", 0),
+    ]
+    for path, idx in candidates:
+        p = Path(path)
+        if not p.is_file():
+            continue
+        try:
+            tt = TTFont(str(p), fontNumber=idx if p.suffix == ".ttc" else -1, lazy=True)
+            is_var = "fvar" in tt
+            tt.close()
+            if not is_var:
+                return path, idx
+        except (OSError, ValueError):
+            continue
+    raise FileNotFoundError("No static Latin serif font found on host")
+
+
+def _find_default_heiti_font() -> tuple[str, int] | None:
+    """Locate a static Chinese Heiti/Sans font for headings and headers when available."""
+    from fontTools.ttLib import TTFont
+
+    candidates = [
+        (str(Path.home() / "Library/Fonts/FangZhengHeiTi-GBK-1.ttf"), 0),
+        (str(Path.home() / "Library/Fonts/SourceHanSansCN-Medium.otf"), 0),
+        (str(Path.home() / "Library/Fonts/SourceHanSansCN-Regular.otf"), 0),
+        ("/System/Library/Fonts/STHeiti Medium.ttc", 1),
+    ]
+    for path, idx in candidates:
+        p = Path(path)
+        if not p.is_file():
+            continue
+        try:
+            tt = TTFont(str(p), fontNumber=idx if p.suffix == ".ttc" else -1, lazy=True)
+            is_var = "fvar" in tt
+            tt.close()
+            if not is_var:
+                return path, idx
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _find_default_math_font() -> tuple[str, int]:
+    """Locate a static OpenType Math font (non-variable, with MATH table)."""
+    from fontTools.ttLib import TTFont
+
+    candidates = [
+        (
+            "/Library/TeX/Root/texmf-dist/fonts/opentype/public/stix2-otf/STIXTwoMath-Regular.otf",
+            0,
+        ),
+        ("/Library/TeX/Root/texmf-dist/fonts/opentype/public/lm-math/latinmodern-math.otf", 0),
+        (
+            "/Library/TeX/Root/texmf-dist/fonts/opentype/public/tex-gyre-math/texgyretermes-math.otf",
+            0,
+        ),
+        ("/Library/TeX/Root/texmf-dist/fonts/opentype/public/xits/XITSMath-Regular.otf", 0),
+    ]
+    for path, idx in candidates:
+        p = Path(path)
+        if not p.is_file():
+            continue
+        try:
+            tt = TTFont(str(p), fontNumber=idx if p.suffix == ".ttc" else -1, lazy=True)
+            ok = ("fvar" not in tt) and ("MATH" in tt)
+            tt.close()
+            if ok:
+                return path, idx
+        except (OSError, ValueError):
+            continue
+    return _find_default_latin_font()
+

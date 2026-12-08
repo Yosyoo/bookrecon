@@ -23,8 +23,9 @@ from pydantic import BaseModel, Field
 
 from ..glyphs.atlas import _get_rapidocr_engine
 from ..spec.hierarchy import _measure_stroke_physics
-from ..typst_engine.emitter import _emit_table_typst
-from ..typst_engine.ir import (
+from ..typst_engine.compiler import _emit_table_typst
+from ..typst_engine.math_conv import latex_math_to_typst
+from ..typst_engine.palette import (
     BookTypstPalette,
     RichFrame,
     TableGridData,
@@ -33,7 +34,6 @@ from ..typst_engine.ir import (
     _estimate_page_body_physics,
     _measure_line_typeface_physics,
 )
-from ..typst_engine.math_conv import latex_math_to_typst
 from .layers import PageVectorLayers, VectorRule, _binarize_ink, _estimate_paper_background
 
 FontRole = Literal["body", "heading", "secondary", "fangsong", "mono", "latin_sans"]

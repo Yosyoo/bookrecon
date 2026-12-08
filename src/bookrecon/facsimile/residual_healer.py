@@ -34,11 +34,11 @@ from PIL import Image
 
 from ..config import VLMConfig
 from ..local_vl import LocalVL
-
-logger = logging.getLogger(__name__)
-from ..tex.mllm_composer import call_mllm_vision, vlm_is_configured
+from ..vlm_client import call_mllm_vision, vlm_is_configured
 from .layers import PageVectorLayers, _binarize_ink, _estimate_paper_background
 from .line_fitter import FacsimileLine, _build_rule_free_ink, raw_text_to_typst_markup
+
+logger = logging.getLogger(__name__)
 
 _SHARED_VL: LocalVL | None = None
 _SHARED_VL_DIR: str = ""

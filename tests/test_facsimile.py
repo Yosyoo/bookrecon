@@ -20,9 +20,9 @@ from bookrecon.facsimile.line_fitter import (
     raw_text_to_typst_markup,
 )
 from bookrecon.program import BookProgram, BookSpecV2, GridSpec, LeadingRule, SizeCode, StyleV2
-from bookrecon.tex.template import BookTemplate
-from bookrecon.typst_engine.emitter import compile_book_typst
-from bookrecon.typst_engine.ir import build_typst_palette
+from bookrecon.spec.template import BookTemplate
+from bookrecon.typst_engine.compiler import compile_book_typst
+from bookrecon.typst_engine.palette import build_typst_palette
 
 
 def test_extract_shaded_rects_and_parametric_rules_and_markers() -> None:
@@ -182,8 +182,11 @@ def test_is_genuine_grid_table_distinguishes_formula_card() -> None:
 
 def test_run_facsimile_reconstruction_offline_end_to_end(tmp_path: Path) -> None:
     """Offline Tier-B reconstruction on a clean synthetic page yields 0-overflow, 0-raster, high row_corr PDF."""
-    from bookrecon.glyphs.retrieve import discover_cjk_fonts
-    from bookrecon.typeset.compiler import _find_default_latin_font, _find_default_math_font
+    from bookrecon.glyphs.retrieve import (
+        _find_default_latin_font,
+        _find_default_math_font,
+        discover_cjk_fonts,
+    )
 
     pw_bp, ph_bp = 420.0, 595.0
     cands = discover_cjk_fonts()
@@ -310,10 +313,10 @@ def test_v10_native_pdf_device_gray_tr2_and_unclipped_math_xobject(tmp_path: Pat
 
     from bookrecon.facsimile.native_renderer import MathXObjectCompiler
     from bookrecon.fonts import file_sha256
+    from bookrecon.glyphs.retrieve import _find_default_latin_font
     from bookrecon.models import FontSpec
     from bookrecon.native_pdf import emit_native_pdf
     from bookrecon.native_text import shape_text
-    from bookrecon.typeset.compiler import _find_default_latin_font
 
     # 1. MathXObjectCompiler MUST produce full unclipped height (>24pt) for 3-row matrices & fractions!
     mc = MathXObjectCompiler("TeX Gyre Termes Math", [], tmp_path / "math_xobjs")
@@ -378,11 +381,60 @@ def test_v10_native_pdf_device_gray_tr2_and_unclipped_math_xobject(tmp_path: Pat
     assert "/DeviceGray" in cs_names
 
 
+def _synthesize_scalar_figure_assets(asset_dir: Path) -> None:
+    """Generate 3 realistic non-vectorizable scalar figures (color heatmap, 3D shaded sphere, halftone)."""
+    from PIL import Image
+
+    asset_dir.mkdir(parents=True, exist_ok=True)
+    yy, xx = np.mgrid[-1.0:1.0:240j, -1.5:1.5:360j]
+    r1 = np.sqrt((xx + 0.45) ** 2 + yy**2)
+    r2 = np.sqrt((xx - 0.45) ** 2 + yy**2)
+    wave = 0.5 + 0.5 * np.cos(18.0 * r1) * np.cos(18.0 * r2) * np.exp(-0.55 * (xx**2 + yy**2))
+    heat_u8 = np.clip(wave * 255.0, 0, 255).astype(np.uint8)
+    heat_rgb = cv2.cvtColor(cv2.applyColorMap(heat_u8, cv2.COLORMAP_INFERNO), cv2.COLOR_BGR2RGB)
+    Image.fromarray(heat_rgb, mode="RGB").save(asset_dir / "fig_color_heatmap.png", dpi=(300, 300))
+
+    sy, sx = np.mgrid[-1.25:1.25:260j, -1.25:1.25:260j]
+    rad2 = sx**2 + sy**2
+    inside = rad2 <= 0.78**2
+    nz = np.sqrt(np.maximum(0.0, 0.78**2 - rad2)) / 0.78
+    nx, ny = sx / 0.78, sy / 0.78
+    diff_l = np.clip(nx * (-0.45) + ny * (-0.48) + nz * 0.75, 0.0, 1.0)
+    spec = np.clip(diff_l, 0.0, 1.0) ** 14
+    sphere_g = np.full((260, 260), 255.0, dtype=np.float32)
+    sh_d2 = ((sx - 0.14) / 0.76) ** 2 + ((sy - 0.76) / 0.18) ** 2
+    sphere_g *= 1.0 - 0.32 * np.exp(-2.2 * sh_d2)
+    sphere_val = np.clip(45.0 + 175.0 * diff_l + 60.0 * spec, 18.0, 252.0)
+    sphere_g[inside] = sphere_val[inside]
+    Image.fromarray(sphere_g.astype(np.uint8), mode="L").save(
+        asset_dir / "fig_shaded_sphere.png", dpi=(300, 300)
+    )
+
+    hy, hx = np.mgrid[0:220, 0:340]
+    scene = 215.0 - 0.35 * hy
+    scene[175:, :] = 95.0 + 0.3 * (hy[175:, :] - 175.0)
+    scene[95:175, 45:295] = 155.0
+    dome = ((hx - 170.0) / 72.0) ** 2 + ((hy - 95.0) / 56.0) ** 2 <= 1.0
+    scene[dome & (hy <= 95)] = 115.0 + 45.0 * np.clip(
+        (170.0 - hx[dome & (hy <= 95)]) / 72.0, -0.6, 0.8
+    )
+    for col_x in range(65, 285, 28):
+        scene[105:172, col_x : col_x + 9] = 75.0
+    bayer4 = (
+        np.array(
+            [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]], dtype=np.float32
+        )
+        + 0.5
+    ) / 16.0 * 255.0
+    tiled = np.tile(bayer4, (220 // 4 + 1, 340 // 4 + 1))[:220, :340]
+    halftone = np.where(scene > tiled, 255, 18).astype(np.uint8)
+    Image.fromarray(halftone, mode="L").save(asset_dir / "fig_halftone_print.png", dpi=(300, 300))
+
+
 def test_scalar_figure_vectorizability_gate_4_types(tmp_path: Path) -> None:
     """4-signal physics gate must cleanly separate RGB color, 3D continuous-tone, halftone, and vector line art."""
     from PIL import Image
 
-    from bookrecon.bench.unseen_layouts import _synthesize_scalar_figure_assets
     from bookrecon.nontext.detect import _classify_graphic_kind
 
     _synthesize_scalar_figure_assets(tmp_path)
@@ -442,7 +494,6 @@ def test_reconstruct_photo_publishing_spec_color_and_borderless(tmp_path: Path) 
     """Publishing-spec raster restoration must enforce >=300 DPI, preserve RGB, and purify borderless paper."""
     from PIL import Image
 
-    from bookrecon.bench.unseen_layouts import _synthesize_scalar_figure_assets
     from bookrecon.nontext.detect import NonTextRegion
     from bookrecon.nontext.reconstruct import reconstruct_photo
 

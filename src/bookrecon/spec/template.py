@@ -24,14 +24,14 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from ..config import VLMConfig
-from ..glyphs.retrieve import CandidateFont
-from ..program import BookProgram
-from ..spec.hierarchy import BookHierarchy
-from ..typeset.compiler import (
+from ..glyphs.retrieve import (
+    CandidateFont,
     _find_default_heiti_font,
     _find_default_latin_font,
     _find_default_math_font,
 )
+from ..program import BookProgram
+from .hierarchy import BookHierarchy
 
 _CIRCLED = frozenset("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳")
 

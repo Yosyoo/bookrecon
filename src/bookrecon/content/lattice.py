@@ -13,7 +13,7 @@ from ..forward.degrade import _subpixel_ink_spread
 from ..glyphs.atlas import GlyphAtlas
 from ..glyphs.retrieve import CandidateFont
 from ..program import DegradationParams
-from ..typeset.clreq import CharClass, classify_char
+from .clreq import CharClass, classify_char
 
 # Half-width <-> full-width punctuation pairs (NOTE: `.` is NOT hardcoded to `。` because Chinese STEM
 # books use fullwidth solid dot `．` (U+FF0E) or `.` rather than hollow circle `。` (U+3002)!)

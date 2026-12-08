@@ -484,8 +484,8 @@ def _render_candidate_specimen_sheet(
     work_dir: Path,
 ) -> Path | None:
     """Compile a crisp visual font specimen sheet with real Typst 0.15 & stack scan crops on top."""
-    from ..typst_engine.emitter import compile_book_typst
-    from ..typst_engine.ir import BookTypstPalette
+    from ..typst_engine.compiler import compile_book_typst
+    from ..typst_engine.palette import BookTypstPalette
 
     # Curate representative diverse candidates from the live catalog
     cjk_body_fams = [
@@ -821,7 +821,7 @@ def infer_book_font_palette_mllm(
     if vlm_config is None or specimen_png is None:
         return fallback, catalog
 
-    from ..tex.mllm_composer import call_mllm_vision, vlm_is_configured
+    from ..vlm_client import call_mllm_vision, vlm_is_configured
 
     if not vlm_is_configured(vlm_config):
         return fallback, catalog

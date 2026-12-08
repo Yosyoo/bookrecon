@@ -27,17 +27,16 @@ import cv2
 import numpy as np
 from pydantic import BaseModel, Field
 
+from ..bench.visual_metrics import build_red_blue_diff, evaluate_page_pair
 from ..config import VLMConfig
 from ..glyphs.font_catalog import InferredFontPalette, infer_book_font_palette_mllm
-from ..harness.open_composer import _merge_inferred_fonts_into_palette
-from ..harness.verifiers import build_red_blue_diff
+from ..harness.page_metrology import _merge_inferred_fonts_into_palette
 from ..native_pdf import emit_native_pdf
 from ..program import BookProgram
-from ..tex.feedback import evaluate_page_pair
-from ..tex.mllm_composer import call_mllm_vision, vlm_is_configured
-from ..tex.template import BookTemplate
-from ..typst_engine.emitter import TypstCompileResult, compile_book_typst
-from ..typst_engine.ir import BookTypstPalette, build_typst_palette
+from ..spec.template import BookTemplate
+from ..typst_engine.compiler import TypstCompileResult, compile_book_typst
+from ..typst_engine.palette import BookTypstPalette, build_typst_palette
+from ..vlm_client import call_mllm_vision, vlm_is_configured
 from .layers import extract_page_vector_layers
 from .line_fitter import (
     FacsimileLine,
