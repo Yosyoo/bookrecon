@@ -209,6 +209,7 @@ class TableBlockSpec(BaseModel):
     size_pt: float = 8.4
     caption_font_role: FontRole = "heading"
     caption_size_pt: float = 9.0
+    note_font_role: FontRole = "body"
     note_size_pt: float = 8.0
     note_align: AlignRole = "left"
     note_indent_em: float = 2.0
@@ -243,6 +244,7 @@ class BookHierarchySpec(BaseModel):
     period_char: Literal["．", "。"] = "。"
     ineq_style: Literal["slanted", "flat"] = "flat"
     bold_vector_style: Literal["bold_upright", "blackboard"] = "bold_upright"
+    figure_caption_font_role: FontRole = "heading"
     figure_caption_bold: bool = False
     page_geometry: PageGeometrySpec = Field(default_factory=PageGeometrySpec)
     header: HeaderMasterSpec = Field(default_factory=HeaderMasterSpec)
@@ -331,7 +333,7 @@ LOCKED BOOK THEME API (`book_theme.typ`) — USE ONLY THESE SEMANTIC MACROS!
    - `#example-block[...]` — Example block (automatically applies book-wide top/bottom rules; pass `top-rule: false` or `bottom-rule: false` ONLY when a specific example lacks that rule on the scan!)
    - `#lead[证明]` / `#lead[证]` / `#lead[解]` / `#lead[注意]` / `#lead[1.41 例]` / `#lead[例 3]` — Locked bold/Heiti lead-in
    - `#qed` — Flush-right QED marker (auto-styled solid/hollow per book spec!)
-   - `#indent-quote[...]` — Unbordered left-indented secondary-font (Kaiti/Fangsong) blockquote (use for archival/literary block quotations WITHOUT a border box!)
+   - `#indent-quote[...]` — Unbordered left-indented SECONDARY-FONT (Kaiti/Fangsong) blockquote ONLY for `[QUOTE-CONT]` / `[QUOTE-NEW-PAR]` archival/literary quotes! NEVER use `#indent-quote` for normal prose or math exercise sub-items `(1)(2)(3)` (write math sub-items as normal paragraphs inside `#exercise-block`!)
    - `#quote-box[...]` — Bordered secondary-font callout/quotation box (use ONLY when a visible border box surrounds the quote!)
    - `#callout-box(title: [算法 1])[...]` — Shaded / accent-bar callout, tip, abstract, or algorithm/code box
    - `#table-block(caption: [表 1-1 ...], note: [资料来源：...])[#table(...)]` — Locked book-wide table container (reuse prebuilt `#table-block(...)` verbatim! Supports optional `size: 6.4pt, compact: true` for dense multi-table pages and `#vcell("竖排表头")` for vertical CJK column headers!)
@@ -568,7 +570,7 @@ def compile_book_theme_typst(
             f"#let {name}(align: auto, indent: auto, body) = {{",
             f"  v({hs.space_above_em:.2f}em)",
             "  set par(first-line-indent: 0pt)",
-            f"  let al = if align == auto {{ {hs.align} }} else {{ align }}",
+            f"  let al = if align == auto {{ if indent != auto and indent != 0em and indent != 0pt {{ left }} else {{ {hs.align} }} }} else {{ align }}",
             f"  let ind = if indent == auto {{ if al == left {{ {hs.indent_em:.2f}em }} else {{ 0em }} }} else {{ indent }}",
             f"  let styled = text(font: {fvar}, weight: {wt_str}, size: {hs.size_pt:.2f}pt, tracking: {hs.tracking_em:.2f}em)[#body]",
             "  if al == left and ind != 0em and ind != 0pt { pad(left: ind)[#std.align(left)[#styled]] } else { std.align(al)[#styled] }",
@@ -576,21 +578,22 @@ def compile_book_theme_typst(
             "}",
         ]
 
+    tbl_note_fvar = _font_role_var(tbl.note_font_role)
     tbl_note_expr = (
-        f"align(center)[#text(font: {_font_role_var(tbl.font_role)}, size: nt_sz)[#note]]"
+        f"align(center)[#text(font: {tbl_note_fvar}, size: nt_sz)[#note]]"
         if tbl.note_align == "center"
-        else f"block(width: 100%)[#set par(first-line-indent: 0pt, justify: true); #text(font: {_font_role_var(tbl.font_role)}, size: nt_sz)[#h({tbl.note_indent_em:.2f}em)#note]]"
+        else f"block(width: 100%)[#set par(first-line-indent: 0pt, justify: true); #text(font: {tbl_note_fvar}, size: nt_sz)[#h({tbl.note_indent_em:.2f}em)#note]]"
     )
     slanted_ineq_rules = (
         ["#show sym.lt.eq: sym.lt.eq.slant", "#show sym.gt.eq: sym.gt.eq.slant"]
         if spec.ineq_style == "slanted"
         else []
     )
-    fig_cap_expr = (
-        'text(font: FONT_HEADING, weight: "bold", size: 9.0pt)[#caption]'
-        if spec.figure_caption_bold
-        else "text(size: 9.0pt)[#caption]"
-    )
+    fig_cap_fvar = _font_role_var(spec.figure_caption_font_role)
+    fig_cap_wt = '"bold"' if (spec.figure_caption_bold or spec.figure_caption_font_role == "heading") else '"regular"'
+    fig_cap_expr = f"text(font: {fig_cap_fvar}, weight: {fig_cap_wt}, size: 8.8pt)[#caption]"
+    fig_row_cap_expr = f"text(font: {fig_cap_fvar}, weight: {fig_cap_wt}, size: 8.8pt)[#it.caption]"
+    fig_note_expr = f"text(font: {tbl_note_fvar}, size: 8.0pt)[#note]"
 
     lines = [
         "// =============================================================================",
@@ -639,7 +642,7 @@ def compile_book_theme_typst(
         "// --- Page Master: Running Header & Footer (Odd/Even Mirrored) ---",
         "#let page-header(title, folio: none, is_odd: true) = {",
         "  set par(first-line-indent: 0pt)",
-        f"  set text(font: {hdr_fvar}, size: {hdr.size_pt:.2f}pt)",
+        f"  set text(font: {hdr_fvar}, size: {hdr.size_pt:.2f}pt, weight: \"regular\")",
         f"  let content_line = if is_odd {{ {odd_hdr_expr} }} else {{ {even_hdr_expr} }}",
         hdr_body,
         "}",
@@ -679,7 +682,7 @@ def compile_book_theme_typst(
         "",
         "#let theorem-inline(body) = {",
         f"  v({ti.space_above_em:.2f}em)",
-        f"  block(width: 100%, breakable: true)[#set par(first-line-indent: (amount: {ti.indent_em:.2f}em, all: true), justify: true); #text(font: {_font_role_var(ti.font_role)}, weight: {ti_wt})[#body]]",
+        f"  block(width: 100%, breakable: true)[#set par(first-line-indent: 0pt, justify: true); #text(font: {_font_role_var(ti.font_role)}, weight: {ti_wt})[#h({ti.indent_em:.2f}em)#body]]",
         f"  v({ti.space_below_em:.2f}em)",
         "}",
         "",
@@ -700,6 +703,8 @@ def compile_book_theme_typst(
         "  ]",
         f"  v({iq.space_v_em:.2f}em)",
         "}",
+        "",
+        "#let indent-body(body) = { body }",
         "",
         "#let quote-box(body) = {",
         "  v(0.35em)",
@@ -788,7 +793,7 @@ def compile_book_theme_typst(
         "  let img_blk = block(width: 100%)[",
         "    #set par(first-line-indent: 0pt)",
         "    #if fig != none { align(center)[#image(fig, width: 100%)] }",
-        "    #if caption != none { v(0.2em); align(center)[#text(size: 8.8pt)[#caption]] }",
+        f"    #if caption != none {{ v(0.2em); align(center)[#{fig_cap_expr}] }}",
         "  ]",
         "  let txt_blk = [#set par(justify: true); #body]",
         "  if side == right {",
@@ -816,7 +821,7 @@ def compile_book_theme_typst(
         '        let w_eff = (if "width" in it { it.width } else { fig-width }) * fs',
         '        if max-height != none { align(center)[#image(it.fig, width: w_eff, height: max-height * fs, fit: "contain")] } else { align(center)[#image(it.fig, width: w_eff)] }',
         "      }",
-        '      #if "caption" in it and it.caption != none { v(0.18em); align(center)[#text(size: 8.8pt)[#it.caption]] }',
+        f'      #if "caption" in it and it.caption != none {{ v(0.18em); align(center)[#{fig_row_cap_expr}] }}',
         "    ]),",
         "  )",
         "  v(0.18em)",
@@ -829,7 +834,7 @@ def compile_book_theme_typst(
         "    #set par(first-line-indent: 0pt)",
         "    #if fig != none { image(fig, width: width * fs) }",
         f"    #if caption != none {{ v(0.22em); {fig_cap_expr} }}",
-        "    #if note != none { v(0.14em); text(size: 8.0pt)[#note] }",
+        f"    #if note != none {{ v(0.14em); {fig_note_expr} }}",
         "  ]",
         "  v(0.30em)",
         "}",
@@ -1061,11 +1066,13 @@ def enforce_page_hierarchy_constraints(
     s = _fix_math_and_bare_frac(s, slanted_ineq=slanted_ineq)
 
     # 3B. Strip accidental decorative dots/dashes inside `#page-footer([· 55 ·], ...)`, duplicate markers inside `#fn[① ...]`,
-    # and convert LaTeX-style uncalled `#noindent <line>` (which prints literal `noindent` in Typst 0.15!) into `#noindent[<line>]`!
+    # convert LaTeX-style uncalled `#noindent <line>` into `#noindent[<line>]`, and escape numbered CJK exercise items
+    # (`1. 求...`, `6. 求...`) as `1\. ` so Typst does NOT parse them as `#enum` (which ignores `first-line-indent: 2em`!).
     s = re.sub(r"(#page-footer\s*\(\s*\[)\s*[·•\-—–\[\(【\s]*([0-9A-Za-z]+)[·•\-—–\]\)】\s]*(\])", r"\1\2\3", s)
     s = re.sub(r"(#fn\s*\[\s*)[①②③④⑤⑥⑦⑧⑨⑩]\s*", r"\1", s)
     s = re.sub(r"(?m)^([ \t]*)#noindent[ \t]+(?![\[\(])(.+)$", r"\1#noindent[\2]", s)
     s = re.sub(r'(?m)^[^\n]*#(?:image|block-figure|side-figure)\([^)]*"None"[^)]*\)\s*$', "", s)
+    s = re.sub(r"(?m)^([ \t]*)(\d{1,2})\.([ \t]+(?=[\u4e00-\u9fff（(\[$#]))", r"\1\2\\.\3", s)
 
     # 4. Enforce locked book-wide period glyph (`．` vs `。`) on prose lines
     if period_char in ("。", "．"):
@@ -1143,7 +1150,31 @@ _LATEX_BARE_MATH_ALIASES: dict[str, str] = {
 
 
 def _auto_fix_unknown_math_var(typst_src: str, err_msg: str) -> str | None:
-    """Deterministically repair Typst 0.15 `unknown variable: px/ax/xOy/dx/varphi` inside `$...$` math spans (0ms, 0 tokens)."""
+    """Deterministically repair Typst 0.15 `unknown variable` & `unclosed delimiter` slips (0ms, 0 tokens)."""
+    if "unclosed delimiter" in err_msg.lower():
+        in_str = False
+        in_math = False
+        esc = False
+        depth = 0
+        for ch in typst_src:
+            if esc:
+                esc = False
+                continue
+            if ch == "\\":
+                esc = True
+                continue
+            if ch == '"' and not in_math:
+                in_str = not in_str
+            elif ch == "$" and not in_str:
+                in_math = not in_math
+            elif not in_str and not in_math:
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+        if 1 <= depth <= 3:
+            return typst_src.rstrip() + ("\n" + "]" * depth)
+        return None
     m_var = re.search(r"unknown variable:\s*([A-Za-z]{2,10})\b", err_msg)
     if not m_var:
         return None
@@ -1306,6 +1337,8 @@ def infer_book_hierarchy_spec(
         period_char=period_char,  # type: ignore[arg-type]
         ineq_style="slanted" if has_slanted_ineq else "flat",
         bold_vector_style=inferred_fonts.math_bold_vector_style,  # type: ignore[arg-type]
+        figure_caption_font_role=inferred_fonts.caption_cjk_role,  # type: ignore[arg-type]
+        figure_caption_bold=(inferred_fonts.caption_cjk_role == "heading"),
         page_geometry=default_pg,
         header=HeaderMasterSpec(
             present=True,
@@ -1313,6 +1346,7 @@ def infer_book_hierarchy_spec(
             odd_align=hdr_odd_default,  # type: ignore[arg-type]
             even_align=hdr_even_default,  # type: ignore[arg-type]
             rule_style=hdr_rule_default,  # type: ignore[arg-type]
+            font_role=inferred_fonts.header_cjk_role,  # type: ignore[arg-type]
         ),
         footer=FooterMasterSpec(
             present=ftr_present_default,
@@ -1324,7 +1358,15 @@ def infer_book_hierarchy_spec(
             has_top_rule=has_body_dividers,
             has_bottom_rule=has_body_dividers,
         ),
-        footnote=FootnoteSpec(marker_style="circled" if has_circled_fn else "arabic"),
+        indent_quote=IndentQuoteSpec(font_role=inferred_fonts.quote_cjk_role),  # type: ignore[arg-type]
+        table_block=TableBlockSpec(
+            caption_font_role=inferred_fonts.caption_cjk_role,  # type: ignore[arg-type]
+            note_font_role=inferred_fonts.footnote_cjk_role,  # type: ignore[arg-type]
+        ),
+        footnote=FootnoteSpec(
+            font_role=inferred_fonts.footnote_cjk_role,  # type: ignore[arg-type]
+            marker_style="circled" if has_circled_fn else "arabic",
+        ),
     )
 
     detail_sheet: np.ndarray | None = None
@@ -1428,20 +1470,19 @@ def infer_book_hierarchy_spec(
         '  "quote_box": {"stroke_pt": 0.65, "fill_luma": 255, "font_role": "secondary", "size_pt": 9.5, "inset_pt": 9.0},\n'
         '  "indent_quote": {"font_role": "secondary", "size_pt": 9.8, "left_indent_em": 2.0, "right_indent_em": 0.0, "first_line_indent_em": 2.0, "space_v_em": 0.45},\n'
         '  "callout_box": {"fill_luma": 246, "stroke_pt": 0.5, "accent_left_pt": 0.0, "radius_pt": 0.0, "font_role": "body", "size_pt": 9.2, "inset_x_pt": 9.0, "inset_y_pt": 6.5},\n'
-        '  "table_block": {"font_role": "body", "size_pt": 8.4, "caption_font_role": "heading", "caption_size_pt": 9.0, "note_size_pt": 8.0, "note_align": "left|center", "note_indent_em": 2.0, "space_v_em": 0.5},\n'
+        '  "table_block": {"font_role": "body", "size_pt": 8.4, "caption_font_role": "heading|body", "caption_size_pt": 9.0, "note_font_role": "body|fangsong|secondary", "note_size_pt": 8.0, "note_align": "left|center", "note_indent_em": 2.0, "space_v_em": 0.5},\n'
         '  "exercise_block": {"font_role": "body", "size_pt": 9.2, "indent_em": 2.0, "leading_scale": 0.92, "spacing_em": 0.45},\n'
-        '  "footnote": {"separator_pct": 30.0, "font_role": "body", "size_pt": 8.2, "indent_em": 2.0, "marker_style": "circled|arabic"},\n'
+        '  "footnote": {"separator_pct": 30.0, "font_role": "body|fangsong|secondary", "size_pt": 8.2, "indent_em": 2.0, "marker_style": "circled|arabic"},\n'
         '  "notes": "<1-2 concise sentences summarizing key cross-page layout patterns>"\n'
         "}\n"
         "IMPORTANT:\n"
         "- Set ONE visually balanced book-wide `page_geometry` (applied identically to EVERY page with odd/even `margin_inner_pt` <-> `margin_outer_pt` mirroring; keep `header_ascent_pt` & `footer_descent_pt` close to the measured reference so headers sit high near the top edge and folios sit low near the bottom edge!).\n"
-        "- Inspect Image 2 (zoomed headers) carefully for `header.font_role` & `header.size_pt`: Chinese textbooks and monographs ALMOST ALWAYS use light Songti (`font_role: \"body\"`, `size_pt: 8.0`) — ONLY choose `\"heading\"` if the running header is genuinely heavy bold sans-serif Heiti!\n"
+        f"- 300-DPI Font Forensic Arbiter ALREADY measured per-role scripts on zoomed crops: header=`{inferred_fonts.header_cjk_role}`, footnote/source-note=`{inferred_fonts.footnote_cjk_role}`, fig/table caption=`{inferred_fonts.caption_cjk_role}`, blockquote=`{inferred_fonts.quote_cjk_role}`! Honor these exact per-role scripts (`header.font_role`, `footnote.font_role`, `table_block.note_font_role`, `table_block.caption_font_role`, `figure_caption_font_role`, `indent_quote.font_role`) unless Image 2/3 unmistakably contradicts them!\n"
         "- Pay close attention to ALIGNMENT & INDENTATION across Image 1 & Image 3: check whether `h1`/`h2`/`h3` headings are CENTERED (`align: \"center\"`), 2em-INDENTED (`align: \"left\", indent_em: 2.0`, common for Chinese `三、...` / `（一）...`), or FLUSH-LEFT (`align: \"left\", indent_em: 0.0`); also check `theorem_inline.indent_em` (`2.0` if theorems start indented like Chinese textbooks, `0.0` if flush-left) and `exercise_block.indent_em` (`2.0` if numbered exercises start indented, `0.0` if flush-left)!\n"
         "- Honor the pixel-verified header `rule_style` (`flanking_short` means thin lines on the LEFT and RIGHT of the header text on the SAME baseline; `full_below` means a single continuous rule UNDERNEATH the text; `none` means no rule!).\n"
         "- Honor true PRINTED ODD vs PRINTED EVEN alignment! If only PRINTED ODD pages are sampled and they are right-aligned (outer margin), mirror EVEN to `left`!\n"
         "- Look at whether example blocks (`1.41 例`, `3.80 例`) have thin full-width horizontal rules above and below (`has_top_rule: true, has_bottom_rule: true`).\n"
         "- Inspect math inequalities on Image 1 & Image 3 for `ineq_style`: Chinese GB math/science textbooks use slanted `⩽`/`⩾` (`\"slanted\"`), while Western/US/horizontal-bar textbooks use flat `≤`/`≥` (`\"flat\"`)!\n"
-        "- Inspect figure captions (`图 3-2`, `图 6-13`) for `figure_caption_bold`: set `true` if figure captions are printed in bold Heiti (common in monographs), `false` if printed in light Songti (common in math textbooks)!\n"
         "- Keep `body_leading_scale` at `1.0` (exact line pitch is ALREADY optically measured from the scan; do NOT inflate it!).\n"
         "- Look at whether proof ends have a SOLID black square (`solid_square`), hollow square, or none."
     )
@@ -1458,6 +1499,19 @@ def infer_book_hierarchy_spec(
         data["period_char"] = period_char
         data["ineq_style"] = "slanted" if (has_slanted_ineq or data.get("ineq_style") == "slanted") else "flat"
         data["bold_vector_style"] = inferred_fonts.math_bold_vector_style
+        # Honor 300-DPI Font Forensic Arbiter's zoomed role-font classifications!
+        if inferred_fonts.source == "mllm_arbitrated":
+            data["figure_caption_font_role"] = inferred_fonts.caption_cjk_role
+            data["figure_caption_bold"] = inferred_fonts.caption_cjk_role == "heading"
+            if isinstance(data.get("header"), dict):
+                data["header"]["font_role"] = inferred_fonts.header_cjk_role
+            if isinstance(data.get("footnote"), dict):
+                data["footnote"]["font_role"] = inferred_fonts.footnote_cjk_role
+            if isinstance(data.get("table_block"), dict):
+                data["table_block"]["note_font_role"] = inferred_fonts.footnote_cjk_role
+                data["table_block"]["caption_font_role"] = inferred_fonts.caption_cjk_role
+            if isinstance(data.get("indent_quote"), dict):
+                data["indent_quote"]["font_role"] = inferred_fonts.quote_cjk_role
         if isinstance(data.get("footnote"), dict):
             data["footnote"]["marker_style"] = (
                 "circled" if has_circled_fn else data["footnote"].get("marker_style", "arabic")
@@ -1719,6 +1773,7 @@ def _calibrate_global_hierarchy_across_pages(
                 v_clean = {sk: sv for sk, sv in v.items() if sv is not None}
                 # Never overwrite high-confidence pixel-verified header/footer geometry on downscaled sheets!
                 if k == "header" and rule_geom is not None:
+                    v_clean.pop("font_role", None)
                     if float(rule_geom.get("header_rule_confidence", 0.0)) >= 0.80:
                         v_clean.pop("rule_style", None)
                     if rule_geom.get("header_odd_align") and rule_geom.get("header_even_align"):
@@ -1992,6 +2047,7 @@ def run_hierarchical_vlm_harness(
             asset_dir,
             body_h,
             prebuilt_tables=prebuilt_tables or None,
+            expected_body_x0=m_l,
         )
         ref_formulas = [
             str(ln.get("text", "")).strip()
@@ -2265,13 +2321,15 @@ def run_hierarchical_vlm_harness(
             "Your job is NOT to invent fonts/margins/spacing — all typography is ALREADY LOCKED in `book_theme.typ`!\n"
             "Your job is strictly FOUR things:\n"
             "  A. Classify EVERY block into its exact book-wide hierarchy macro (`#h1`, `#h2`, `#h3`, `#theorem-box`, `#theorem-inline`, `#example-block`, `#lead`, `#indent-quote`, `#quote-box`, `#callout-box`, `#table-block`, `#exercise-block`, `#qed`, `#fn`, `#uwave`).\n"
-            "  B. STRICT HORIZONTAL ALIGNMENT & INDENTATION (honor BOTH the scan AND the `[CENTER]`/`[FLUSH-LEFT]`/`[INDENT+2em]`/`[RIGHT]` tags below!):\n"
-            "     - ANY `[CENTER]` heading/exercise title (e.g. `习 题 6-2`, `第一章`, `第一节`) -> MUST pass `align: center` (e.g. `#h2(align: center)[习 题 6-2]`)! Centered standalone lines/source notes -> `#center-line[...]` or `#block-figure(..., note: [资料来源：...])`!\n"
-            "     - ANY `[INDENT+2em]` subheading (e.g. `三、平面曲线的弧长`, `三、扩军任务的分配`, `（一）任务的逐级扩大`) -> MUST be left-aligned with 2em indent (`#h3(indent: 2em)[...]` or `#h2(align: left, indent: 2em)[...]`), NEVER flush-left or centered!\n"
-            "     - ANY page-top continuation line from the previous page (`[FLUSH-LEFT]`, including inside `#indent-quote[#noindent[...] ...]`) AND ANY post-equation continuation line (`于是所求弧长为`, `给出，其中...`, `从而所求的弧长为`, `因此，所求弧长为`) -> wrap the ENTIRE continuous paragraph in ONE `#noindent[...]` block so it sits FLUSH-LEFT (0pt)! CRITICAL: MERGE consecutive wrapped physical lines of the SAME paragraph into ONE flowing paragraph — NEVER put `#noindent[...]` separately on every wrapped physical line!\n"
-            "     - Normal new paragraphs, `例 N`, `解`, and indented theorems (`[INDENT+2em]`) -> keep natural 2em indentation (NEVER add `#noindent` to an indented paragraph; NEVER invent a leading `\\*` unless an actual `*` is visibly printed on the scan!).\n"
-            "  C. Determine EXACT 1:1 SPATIAL TOPOLOGY & FIGURE SIZES: ALWAYS pass the EXACT physical `width: <bw>pt` from `[VECTOR FIGURE #...]` into `#figure-row`, `#side-figure`, and `#block-figure` so every figure matches its original printed millimeter size 1:1 (NEVER shrink figures to tiny 50% thumbnails!). Use `#wrap-box`, `#eq-tag` (ONLY when an equation actually has a right-side tag like `(1)`!), `#two-col`/`#three-col` where present.\n"
-            "  D. Transcribe 100% of text, formulas, arc accents (`$arc(A B)$`, `$arc(M_(i-1) M_i)$`), upright differentials (`dif x`, `dif y`, `dif t`, `dif s`, `dif theta` — NEVER italic `d x` or `d s`!), matrices, determinants, subscripts, exact folio digits (preserve leading zeros like `094`, `097`, `098`!), and footnotes accurately (fix OCR typos you see in the scan! NEVER copy decorative header logo OCR garbles like `当代` into `#page-header[...]`; preserve wide spacing in centered titles like `习#h(0.6em)题#h(0.8em)6-2`!).\n\n"
+            "     - CRITICAL FONT DISCIPLINE: `#indent-quote[...]` switches font to SECONDARY (Kaiti/Fangsong) — use it STRICTLY for `[QUOTE-CONT]` / `[QUOTE-NEW-PAR]` archival/literary block quotations! NEVER wrap normal Songti prose or math exercise sub-items `(1)(2)(3)` in `#indent-quote` (write math sub-items as ordinary paragraphs inside `#exercise-block` — they automatically get 2em first-line indent in Songti!).\n"
+            "  B. STRICT PARAGRAPH-LEVEL INDENTATION & ALIGNMENT (honor the measured paragraph-start tags below — ZERO exceptions!):\n"
+            "     - `[PAR-INDENT-2em]` -> NORMAL 2em-indented paragraph/example/proof/exercise start (`#lead[例 9] ...`, `#lead[解] ...`, `我们知道…`, `设 A, B…`, `据图 3-2 可知…`, `第一，…`, `1. …`–`14. …`). NEVER wrap `[PAR-INDENT-2em]` paragraphs in `#noindent[...]`! Just write them as plain paragraphs (separated by blank lines) and Typst applies the locked 2em first-line indent automatically! For `[PAR-INDENT-2em]` headings (`三、平面曲线的弧长`, `三、扩军任务的分配`, `（一）…`), pass `align: left, indent: 2em` (e.g. `#h2(align: left, indent: 2em)[...]`, `#h3(indent: 2em)[...]`)!\n"
+            "     - `[PAR-FLUSH-0em]` -> TRUE flush-left 0em paragraph/continuation start (page-top continuation OR post-equation continuation like `给出，其中…`, `从而所求的弧长为`, `因此，所求弧长为`, `由此可知…`, `所以，…`). Wrap ONLY `[PAR-FLUSH-0em]` paragraphs (merging any untagged wrapped lines below them) in ONE `#noindent[...]`! Remember: in Typst a display equation `$ ... $` starts a NEW paragraph, so ANY `[PAR-FLUSH-0em]` prose line immediately after `$ ... $` MUST be wrapped in `#noindent[...]`!\n"
+            "     - `[QUOTE-CONT]` -> Page-top continuation of an indented secondary-font (Kaiti) blockquote -> MUST sit INSIDE `#indent-quote[#noindent[...] ...]` so it renders in Kaiti at the 2em left edge (NOT outside in Songti, and NOT 4em!). `[QUOTE-NEW-PAR]` -> normal new paragraph INSIDE `#indent-quote[...]` (NO `#noindent`, so it gets 2em block + 2em first-line = 4em!).\n"
+            "     - `[CENTER]` -> centered heading/exercise title (`#h2(align: center)[习#h(0.6em)题#h(0.8em)6-2]`) or `#center-line[...]`! `[RIGHT]` -> `#right-line[...]`!\n"
+            "     - Untagged lines -> wrapped continuation lines 2..N of the paragraph above; merge them smoothly into the SAME paragraph!\n"
+            "  C. Determine EXACT 1:1 SPATIAL TOPOLOGY & FIGURE SIZES: ALWAYS pass the EXACT physical `width: <bw>pt` from `[VECTOR FIGURE #...]` into `#figure-row`, `#side-figure`, and `#block-figure` so every figure matches its original printed millimeter size 1:1 (NEVER shrink figures to tiny 50% thumbnails!). Use `#wrap-box`, `#eq-tag` (ONLY when an equation actually has a right-side tag like `(1)`!), `#two-col`/`#three-col` where present. Wrap ALL numbered exercises (`1.`–`14.` and their `(1)(2)(3)` sub-items) inside `#exercise-block[...]`!\n"
+            "  D. Transcribe 100% of text, formulas, arc accents (`$arc(A B)$`, `$arc(M_(i-1) M_i)$`), upright differentials (`dif x`, `dif y`, `dif t`, `dif s`, `dif theta` — NEVER italic `d x` or `d s`!), matrices, determinants, subscripts, exact folio digits (preserve leading zeros like `094`, `097`, `098`!), and footnotes accurately (fix OCR typos you see in the scan! NEVER copy decorative header logo/stamp OCR garbles like `当代`/`晋察冀` into `#page-header[...]`; preserve wide spacing in centered titles like `习#h(0.6em)题#h(0.8em)6-2`!).\n\n"
             f"Book Spec Summary: header={spec.header.model_dump()}, footer={spec.footer.model_dump()}, "
             f"qed={spec.proof_block.qed_style}, example_rules=({spec.example_block.has_top_rule}, {spec.example_block.has_bottom_rule}).\n"
             f"{bold_vec_hint}\n{period_hint}\n{hdr_presence_note}{fig_note}{tbl_note}\n"

@@ -668,6 +668,7 @@ def _build_page_reference_manifest(
     body_h_bp: float,
     *,
     prebuilt_tables: dict[int, tuple[str, list[str]]] | None = None,
+    expected_body_x0: float | None = None,
 ) -> tuple[str, str, list[str]]:
     """Build concise, high-recall content + prebuilt vector figure & `#table` asset manifest."""
     asset_staging_dir.mkdir(parents=True, exist_ok=True)
@@ -784,63 +785,227 @@ def _build_page_reference_manifest(
         prog_page.get("lines", []) or [],
         key=lambda ln: (round(float(ln.get("baseline_y_bp", 0.0)), 1), float(ln.get("x_bp", 0.0))),
     )
-    # Compute objective page text-column bounds (`body_x0`, `body_x1`) to tag each line's TRUE alignment
-    # (`[CENTER]`, `[RIGHT]`, `[INDENT+2em]`, `[FLUSH-LEFT]`) — eliminates center vs left/indent mistakes!
+    # Compute objective page text-column bounds (`body_x0`, `body_x1`) from BODY lines only,
+    # anchored by `expected_body_x0` (book-wide locked margin) so full-page indented quotes
+    # (e.g. an entire page inside a 2em blockquote) never collapse `body_x0` onto the 2em edge!
     body_pt_est = max(8.0, float(prog_page.get("body_size_pt", 10.0) or 10.0))
     page_w_est = float(prog_page.get("width_bp", 450.0) or 450.0)
+    page_h_est = float(prog_page.get("height_bp", 630.0) or 630.0)
+    nt_boxes = [
+        tuple(float(v) for v in nt["bbox_bp"])
+        for nt in nt_blocks
+        if nt.get("bbox_bp") and len(nt["bbox_bp"]) == 4
+    ]
     line_spans: list[tuple[float, float]] = []
     for ln in raw_lines:
+        role_i = str(ln.get("style_id", "body"))
         sb = ln.get("source_bbox_bp")
         lx0 = float(sb[0]) if sb else float(ln.get("x_bp", 0.0))
+        ly0 = float(sb[1]) if sb else float(ln.get("baseline_y_bp", 0.0))
         lx1 = float(sb[2]) if sb else (lx0 + float(ln.get("width_bp", 0.0)))
+        if role_i in ("header", "folio") or ly0 < 0.075 * page_h_est or ly0 > 0.925 * page_h_est:
+            continue
         if (lx1 - lx0) >= 0.42 * page_w_est and not ln.get("is_formula"):
             line_spans.append((lx0, lx1))
     if line_spans:
-        body_x0 = float(np.percentile([s[0] for s in line_spans], 12))
+        page_x0 = float(np.percentile([s[0] for s in line_spans], 12))
         body_x1 = float(np.percentile([s[1] for s in line_spans], 88))
+        # If the entire page is shifted right by >=1.3em relative to the book's locked body margin
+        # (e.g. a full page of 2em-indented blockquote), keep the book's true body_x0!
+        if expected_body_x0 is not None and (page_x0 - expected_body_x0) >= 1.3 * body_pt_est:
+            body_x0 = float(expected_body_x0)
+        else:
+            body_x0 = page_x0
     else:
-        body_x0 = 0.12 * page_w_est
+        body_x0 = float(expected_body_x0) if expected_body_x0 is not None else 0.12 * page_w_est
         body_x1 = 0.88 * page_w_est
     body_w_est = max(120.0, body_x1 - body_x0)
     body_mid = 0.5 * (body_x0 + body_x1)
 
-    parts.append(
-        "\n=== HIGH-RECALL OCR / PADDLE-VL REFERENCE TRANSCRIPT "
-        "(alignment tags `[CENTER]`/`[FLUSH-LEFT]`/`[INDENT+2em]`/`[RIGHT]` are measured from scan bboxes — HONOR THEM!) ==="
-    )
+    # Pre-extract geometric records for paragraph-start vs wrapped-continuation classification.
+    # CRITICAL: NEVER tag wrapped lines 2..N of an indented paragraph as `[FLUSH-LEFT]`!
+    parsed_lines: list[dict[str, Any]] = []
     for ln in raw_lines:
         txt = str(ln.get("text", "")).strip()
         if not txt:
             continue
-        ref_texts.append(txt)
-        ref_lines.append(txt)
         sb = ln.get("source_bbox_bp")
         x0 = float(sb[0]) if sb else float(ln.get("x_bp", 0.0))
         y0 = float(sb[1]) if sb else float(ln.get("baseline_y_bp", 0.0))
         x1 = float(sb[2]) if sb else (x0 + float(ln.get("width_bp", 0.0)))
-        lw = max(0.0, x1 - x0)
+        y1 = float(sb[3]) if sb else (y0 + body_pt_est)
+        role = str(ln.get("style_id", "body"))
+        parsed_lines.append(
+            {
+                "txt": txt,
+                "x0": x0,
+                "y0": y0,
+                "x1": x1,
+                "y1": y1,
+                "lw": max(0.0, x1 - x0),
+                "role": role,
+                "is_formula": bool(ln.get("is_formula")),
+                "is_margin": role in ("header", "folio") or y0 < 0.075 * page_h_est or y0 > 0.925 * page_h_est,
+            }
+        )
+
+    dys = [
+        parsed_lines[i]["y0"] - parsed_lines[i - 1]["y0"]
+        for i in range(1, len(parsed_lines))
+        if not parsed_lines[i]["is_margin"]
+        and not parsed_lines[i - 1]["is_margin"]
+        and 0.8 * body_pt_est <= (parsed_lines[i]["y0"] - parsed_lines[i - 1]["y0"]) <= 2.4 * body_pt_est
+    ]
+    pitch_est = float(np.median(dys)) if dys else 1.55 * body_pt_est
+
+    # Identify sustained 2em-left-shifted blockquotes (e.g. Kaiti archival quotes):
+    # A run of lines at `x0 >= body_x0 + 1.25em` is a blockquote ONLY when at least one line in the run
+    # reaches the right edge (`x1 >= body_x1 - 3.2em`) AND the very next wrapped line STAYS shifted at `>= 1.25em`
+    # (normal paragraphs ALWAYS wrap line 2 back to `body_x0`, and 1-line headings/theorems never reach right edge!).
+    is_quote_line = [False] * len(parsed_lines)
+    _fn_starts = ("①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩")
+    i = 0
+    while i < len(parsed_lines):
+        cur = parsed_lines[i]
+        if (
+            cur["is_margin"]
+            or cur["is_formula"]
+            or cur["txt"].startswith(_fn_starts)
+            or (cur["x0"] - body_x0) < 1.25 * body_pt_est
+        ):
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(parsed_lines):
+            nxt = parsed_lines[j + 1]
+            if (
+                not nxt["is_margin"]
+                and not nxt["is_formula"]
+                and not nxt["txt"].startswith(_fn_starts)
+                and (nxt["x0"] - body_x0) >= 1.25 * body_pt_est
+                and 0.0 < (nxt["y0"] - parsed_lines[j]["y0"]) <= 2.0 * pitch_est
+            ):
+                j += 1
+            else:
+                break
+        # If the final line `j` reaches the right edge and the VERY NEXT line `j+1` wraps back to `body_x0`,
+        # then line `j` is actually the 2em-indented first line of the NEXT normal paragraph — trim it off!
+        if (
+            j >= i
+            and j + 1 < len(parsed_lines)
+            and not parsed_lines[j + 1]["is_margin"]
+            and not parsed_lines[j + 1]["is_formula"]
+            and abs(parsed_lines[j + 1]["x0"] - body_x0) <= 1.05 * body_pt_est
+            and parsed_lines[j]["x1"] >= (body_x1 - 3.2 * body_pt_est)
+            and 0.0 < (parsed_lines[j + 1]["y0"] - parsed_lines[j]["y0"]) <= 1.75 * pitch_est
+        ):
+            j -= 1
+        # Check if any line k in [i..j-1] wrapped from right edge into line k+1 STILL at >=1.25em
+        has_shifted_wrap = any(
+            parsed_lines[k]["x1"] >= (body_x1 - 3.2 * body_pt_est)
+            and 0.0 < (parsed_lines[k + 1]["y0"] - parsed_lines[k]["y0"]) <= 1.75 * pitch_est
+            for k in range(i, j)
+        )
+        if has_shifted_wrap:
+            for k in range(i, j + 1):
+                is_quote_line[k] = True
+        i = max(i + 1, j + 1)
+
+    def _is_quote_2em(idx: int) -> bool:
+        return is_quote_line[idx]
+
+    parts.append(
+        "\n=== HIGH-RECALL OCR / PADDLE-VL REFERENCE TRANSCRIPT "
+        "(PARAGRAPH-START tags: `[PAR-INDENT-2em]`=2em-indented new paragraph/heading, "
+        "`[PAR-FLUSH-0em]`=flush-left 0em paragraph/continuation start -> ONLY these get `#noindent[...]`, "
+        "`[QUOTE-CONT]`/`[QUOTE-NEW-PAR]`=indented blockquote lines, `[CENTER]`/`[RIGHT]`=aligned lines; "
+        "untagged lines are WRAPPED CONTINUATIONS of the line above — merge them seamlessly!) ==="
+    )
+    prev_body: dict[str, Any] | None = None
+    in_quote_block = False
+    for idx, pl in enumerate(parsed_lines):
+        txt = pl["txt"]
+        ref_texts.append(txt)
+        ref_lines.append(txt)
+        x0, y0, x1, lw = pl["x0"], pl["y0"], pl["x1"], pl["lw"]
         l_gap = x0 - body_x0
         r_gap = body_x1 - x1
         l_mid = 0.5 * (x0 + x1)
+        role = pl["role"]
+        tag = "[FORMULA]" if pl["is_formula"] else f"[{role}]"
+
+        if pl["is_margin"]:
+            if lw < 0.60 * body_w_est and l_gap >= 0.28 * body_w_est and r_gap <= 0.10 * body_w_est:
+                al_tag = "[RIGHT]"
+            elif lw < 0.72 * body_w_est and l_gap >= 1.6 * body_pt_est and r_gap >= 1.6 * body_pt_est and abs(l_mid - body_mid) <= 0.10 * body_w_est:
+                al_tag = "[CENTER]"
+            else:
+                al_tag = "[LEFT]"
+            parts.append(f"  (x={x0:.0f}..{x1:.0f}, y={y0:.0f}) {tag} {al_tag} {txt}")
+            continue
+
+        if pl["is_formula"]:
+            in_quote_block = False
+            parts.append(f"  (x={x0:.0f}..{x1:.0f}, y={y0:.0f}) {tag} {txt}")
+            prev_body = pl
+            continue
+
+        # Check centered / right-aligned standalone lines first
         if (
             lw < 0.72 * body_w_est
             and l_gap >= 1.6 * body_pt_est
             and r_gap >= 1.6 * body_pt_est
             and abs(l_mid - body_mid) <= 0.09 * body_w_est
+            and not _is_quote_2em(idx)
         ):
             al_tag = "[CENTER]"
+            in_quote_block = False
         elif lw < 0.60 * body_w_est and l_gap >= 0.28 * body_w_est and r_gap <= 0.08 * body_w_est:
             al_tag = "[RIGHT]"
+            in_quote_block = False
+        elif _is_quote_2em(idx):
+            # Inside a sustained 2em-left-shifted blockquote (e.g. Kaiti archival quote!)
+            if l_gap >= 3.1 * body_pt_est:
+                al_tag = "[QUOTE-NEW-PAR]"
+            elif not in_quote_block:
+                al_tag = "[QUOTE-CONT]"
+            else:
+                al_tag = ""  # Wrapped continuation inside quote block — silent!
+            in_quote_block = True
         elif 1.1 * body_pt_est <= l_gap <= 3.6 * body_pt_est:
-            al_tag = "[INDENT+2em]"
-        elif abs(l_gap) <= 1.0 * body_pt_est:
-            al_tag = "[FLUSH-LEFT]"
+            al_tag = "[PAR-INDENT-2em]"
+            in_quote_block = False
+        elif abs(l_gap) <= 1.05 * body_pt_est:
+            in_quote_block = False
+            # Distinguish wrapped continuation line (2..N) from a TRUE flush-left paragraph start!
+            is_wrapped = False
+            if prev_body is not None and not prev_body["is_formula"]:
+                dy = y0 - prev_body["y0"]
+                if 0.0 < dy <= 1.70 * pitch_est:
+                    # Did previous line reach near the right margin OR wrap beside a right-side figure/table?
+                    reached_right = prev_body["x1"] >= (body_x1 - 3.2 * body_pt_est)
+                    wrapped_by_fig = any(
+                        (fy0 - 1.5 * body_pt_est) <= prev_body["y0"] <= (fy1 + 1.5 * body_pt_est)
+                        and prev_body["x1"] >= (fx0 - 3.2 * body_pt_est)
+                        and fx0 > body_x0 + 0.35 * body_w_est
+                        for fx0, fy0, fx1, fy1 in nt_boxes
+                    )
+                    # Check there isn't a full-width table/figure sitting vertically BETWEEN prev_body and current line
+                    blocked_between = any(
+                        prev_body["y1"] - 2.0 <= fy0 and fy1 <= y0 + 2.0 and (fx1 - fx0) >= 0.45 * body_w_est
+                        for fx0, fy0, fx1, fy1 in nt_boxes
+                    )
+                    starts_new_item = bool(re.match(r"^(?:\d{1,2}\.\s|例\s*\d+|解\b|证明\b|定理\b|（[一二三四五六七八九十]）|[一二三四五六七八九十]+、)", txt))
+                    if (reached_right or wrapped_by_fig) and not blocked_between and not starts_new_item:
+                        is_wrapped = True
+            al_tag = "" if is_wrapped else "[PAR-FLUSH-0em]"
         else:
+            in_quote_block = False
             al_tag = ""
-        role = str(ln.get("style_id", "body"))
-        tag = "[FORMULA]" if ln.get("is_formula") else f"[{role}]"
+
         al_s = f" {al_tag}" if al_tag else ""
         parts.append(f"  (x={x0:.0f}..{x1:.0f}, y={y0:.0f}) {tag}{al_s} {txt}")
+        prev_body = pl
 
     ref_cjk = "".join(_RE_CJK.findall("".join(ref_texts)))
     return "\n".join(parts), ref_cjk, ref_lines

@@ -218,6 +218,10 @@ class InferredFontPalette(BaseModel):
     primary_latin_role: Literal["serif", "sans"] = "serif"
     math_family: str = "TeX Gyre Termes Math"
     math_bold_vector_style: Literal["bold_upright", "blackboard"] = "bold_upright"
+    header_cjk_role: Literal["body", "heading", "secondary", "fangsong"] = "body"
+    footnote_cjk_role: Literal["body", "heading", "secondary", "fangsong"] = "body"
+    caption_cjk_role: Literal["body", "heading", "secondary", "fangsong"] = "heading"
+    quote_cjk_role: Literal["secondary", "fangsong", "body"] = "secondary"
     specimen_sheet_path: str | None = None
     source: Literal["mllm_arbitrated", "s4_catalog_fallback"] = "s4_catalog_fallback"
     reasoning: str = ""
@@ -393,9 +397,18 @@ def _extract_role_crops_and_samples(
 
     body_cand: tuple[float, np.ndarray, str] | None = None
     heading_cand: tuple[float, np.ndarray, str] | None = None
+    header_cand: tuple[float, np.ndarray, str] | None = None
     secondary_cand: tuple[float, np.ndarray, str] | None = None
+    footnote_cand: tuple[float, np.ndarray, str] | None = None
+    caption_cand: tuple[float, np.ndarray, str] | None = None
     latin_cand: tuple[float, np.ndarray, str] | None = None
     math_cand: tuple[float, np.ndarray, str] | None = None
+
+    _re_heading_txt = re.compile(
+        r"^(?:第[一二三四五六七八九十\d]+[章节篇]|[一二三四五六七八九十]+、|（[一二三四五六七八九十]）|例\s*\d+|定理|习\s*题)"
+    )
+    _re_caption_txt = re.compile(r"^(?:图|表|Fig\.?|Table)\s*\d")
+    _re_footnote_txt = re.compile(r"^(?:[①②③④⑤⑥⑦⑧⑨⑩]|资料来源|注[:：])")
 
     for pg in program.content.get("pages", []):
         pnum = int(pg["page_number"])
@@ -404,53 +417,130 @@ def _extract_role_crops_and_samples(
             continue
         pw = float(pg.get("width_bp", 420.0))
         ph = float(pg.get("height_bp", 595.0))
+        # Estimate page body left edge so indented quote lines are detected accurately
+        body_x0s = [
+            float(ln["source_bbox_bp"][0])
+            for ln in (pg.get("lines", []) or [])
+            if ln.get("source_bbox_bp")
+            and len(ln["source_bbox_bp"]) == 4
+            and 0.10 * ph <= float(ln["source_bbox_bp"][1]) <= 0.86 * ph
+            and (float(ln["source_bbox_bp"][2]) - float(ln["source_bbox_bp"][0])) >= 0.45 * pw
+            and str(ln.get("style_id", "body")) == "body"
+        ]
+        pg_body_x0 = float(np.percentile(body_x0s, 15)) if body_x0s else 0.12 * pw
+
         for ln in pg.get("lines", []) or []:
             txt = str(ln.get("text", "")).strip()
             sb = ln.get("source_bbox_bp")
             if not txt or not sb or len(sb) != 4:
                 continue
-            bw = float(sb[2]) - float(sb[0])
-            bh = float(sb[3]) - float(sb[1])
-            if bw < 35.0 or bh < 6.0 or bh > 45.0:
+            bx0, by0, bx1, by1 = (float(v) for v in sb)
+            bw = bx1 - bx0
+            bh = by1 - by0
+            if bw < 28.0 or bh < 5.5 or bh > 45.0:
                 continue
             role = str(ln.get("style_id", "body"))
             cjk_cnt = len(_RE_CJK.findall(txt))
             lat_cnt = len(_RE_LATIN_DIGIT.findall(txt))
             is_math = bool(ln.get("is_formula")) or ("$" in txt)
+            in_header_band = role == "header" or by0 < 0.095 * ph
+            in_footer_band = role == "folio" or by0 > 0.91 * ph
+            in_body_band = (not in_header_band) and (not in_footer_band)
 
-            # Body prose line
-            if role == "body" and not is_math and cjk_cnt >= 10:
+            # 1. Dedicated Running Header crop (so Heiti vs Songti headers are seen directly!)
+            if in_header_band and cjk_cnt >= 4:
+                score = float(min(cjk_cnt, 18)) + (6.0 if role == "header" else 0.0)
+                if header_cand is None or score > header_cand[0]:
+                    crop = _crop_scan_band(scan_g, pw, ph, sb, pad_bp=3.0)
+                    if crop is not None:
+                        header_cand = (score, crop, txt[:18])
+
+            # 2. Body prose line (strictly inside body band, non-footnote, non-caption!)
+            if (
+                in_body_band
+                and role == "body"
+                and not is_math
+                and cjk_cnt >= 10
+                and not _re_footnote_txt.match(txt)
+                and not _re_caption_txt.match(txt)
+                and bw >= 0.50 * pw
+            ):
                 score = cjk_cnt - 0.5 * lat_cnt
                 if body_cand is None or score > body_cand[0]:
                     crop = _crop_scan_band(scan_g, pw, ph, sb, pad_bp=3.5)
                     if crop is not None:
                         body_cand = (score, crop, txt[:18])
 
-            # Heading / bold / larger line
-            if (role in ("heading", "chapter", "section", "subsection") or bh >= 13.5) and cjk_cnt >= 3:
-                score = bh * 3.0 + min(cjk_cnt, 12)
+            # 3. Body Heading / Title line (STRICTLY exclude running headers!)
+            if (
+                in_body_band
+                and not _re_footnote_txt.match(txt)
+                and (
+                    role in ("heading", "chapter", "section", "subsection")
+                    or (bh >= 13.5 and not is_math)
+                    or _re_heading_txt.match(txt)
+                )
+                and cjk_cnt >= 3
+            ):
+                score = bh * 2.5 + min(cjk_cnt, 12) + (12.0 if _re_heading_txt.match(txt) else 0.0)
                 if heading_cand is None or score > heading_cand[0]:
                     crop = _crop_scan_band(scan_g, pw, ph, sb, pad_bp=4.0)
                     if crop is not None:
                         heading_cand = (score, crop, txt[:16])
 
-            # Secondary / quote / footnote / small_body line
-            if role in ("quote", "footnote", "small_body", "header") and cjk_cnt >= 6:
-                score = (15.0 if role == "quote" else 8.0) + min(cjk_cnt, 16)
+            # 4. Figure / Table Caption crop (图 X-Y / 表 X-Y)
+            if in_body_band and _re_caption_txt.match(txt) and cjk_cnt >= 1:
+                score = float(min(len(txt), 24)) + (8.0 if txt.startswith(("图", "表")) else 0.0)
+                if caption_cand is None or score > caption_cand[0]:
+                    crop = _crop_scan_band(scan_g, pw, ph, sb, pad_bp=3.5)
+                    if crop is not None:
+                        caption_cand = (score, crop, txt[:18])
+
+            # 5. Footnote / Source Note crop (Fangsong vs Songti vs Kaiti!)
+            if (
+                not in_header_band
+                and not in_footer_band
+                and (
+                    role in ("footnote", "secondary_1")
+                    or _re_footnote_txt.match(txt)
+                    or (by0 >= 0.78 * ph and bh <= 10.5 and cjk_cnt >= 6)
+                )
+                and cjk_cnt >= 6
+            ):
+                score = (14.0 if _re_footnote_txt.match(txt) else 6.0) + min(cjk_cnt, 18)
+                if footnote_cand is None or score > footnote_cand[0]:
+                    crop = _crop_scan_band(scan_g, pw, ph, sb, pad_bp=3.0)
+                    if crop is not None:
+                        footnote_cand = (score, crop, txt[:18])
+
+            # 6. Secondary / Blockquote line (STRICTLY exclude headers & footnotes — catch true Kaiti/Fangsong quotes!)
+            if (
+                in_body_band
+                and not is_math
+                and not _re_footnote_txt.match(txt)
+                and not _re_heading_txt.match(txt)
+                and not _re_caption_txt.match(txt)
+                and cjk_cnt >= 10
+                and (
+                    role in ("quote", "secondary_2")
+                    or (bx0 >= pg_body_x0 + 14.0 and bw >= 0.45 * pw)
+                )
+            ):
+                score = (18.0 if role in ("quote", "secondary_2") else 10.0) + min(cjk_cnt, 20)
                 if secondary_cand is None or score > secondary_cand[0]:
                     crop = _crop_scan_band(scan_g, pw, ph, sb, pad_bp=3.5)
                     if crop is not None:
                         secondary_cand = (score, crop, txt[:18])
 
-            # Latin / numeral rich line
-            if lat_cnt >= 6 and not is_math:
-                score = float(lat_cnt)
+            # 7. Latin / numeral rich line (prefer body band over footnotes!)
+            if in_body_band and lat_cnt >= 6 and not is_math:
+                score = float(lat_cnt) + (0.0 if _re_footnote_txt.match(txt) else 8.0)
                 if latin_cand is None or score > latin_cand[0]:
                     crop = _crop_scan_band(scan_g, pw, ph, sb, pad_bp=3.5)
                     if crop is not None:
                         latin_cand = (score, crop, re.sub(r"[^A-Za-z0-9 .,()\-:;]", "", txt).strip()[:36])
 
-            # Math formula line
+            # 8. Math formula line
             if is_math and len(txt) >= 5:
                 score = float(min(len(txt), 40)) + (10.0 if any(k in txt for k in ("\\frac", "\\int", "\\sum", "dim", "=")) else 0.0)
                 if math_cand is None or score > math_cand[0]:
@@ -465,8 +555,14 @@ def _extract_role_crops_and_samples(
             samples["cjk"] = clean_cjk[:14]
     if heading_cand is not None:
         crops.append(("SCAN: HEADING / TITLE", heading_cand[1]))
+    if header_cand is not None:
+        crops.append(("SCAN: RUNNING HEADER", header_cand[1]))
+    if caption_cand is not None:
+        crops.append(("SCAN: FIG/TBL CAPTION", caption_cand[1]))
     if secondary_cand is not None:
-        crops.append(("SCAN: SECONDARY / QUOTE / NOTE", secondary_cand[1]))
+        crops.append(("SCAN: SECONDARY / QUOTE", secondary_cand[1]))
+    if footnote_cand is not None:
+        crops.append(("SCAN: FOOTNOTE / NOTE", footnote_cand[1]))
     if latin_cand is not None:
         crops.append(("SCAN: LATIN & NUMERALS", latin_cand[1]))
         if len(latin_cand[2]) >= 8:
@@ -866,28 +962,35 @@ def infer_book_font_palette_mllm(
         "against LIVE 20pt RENDERED CANDIDATE FONT SPECIMENS (bottom half of image).\n\n"
         f"{stroke_clue}"
         f"S4 pixel-domain glyph retrieval top body match hint: `{default_body}` (estimated tracking={s4_tracking:+.3f}em). "
-        "DO NOT blindly default to `FZShuSong-Z01`! Inspect the 300-DPI `SCAN: BODY PROSE` crop directly against EVERY candidate row below:\n"
-        "- If the body glyphs have ZERO serifs and uniform flat stroke terminals (like a modern sans-serif handbook), choose `body_script_class: \"sans_heiti\"` and `Source Han Sans CN` / `FZHei-B01`!\n"
-        "- If the body glyphs are slender tilted Fangsong, choose `body_script_class: \"fangsong\"` and `FZFangSong-Z02`!\n"
-        "- If the body glyphs are Songti serif, carefully compare thin classic `FZShuSong-Z01` vs fuller modern `Source Han Serif CN` vs `Songti SC`!\n"
-        "- Also carefully inspect `SCAN: MATH FORMULA` and `SCAN: LATIN & NUMERALS` to distinguish Times (`TeX Gyre Termes`), Computer Modern (`NewComputerModern`), Palatino (`TeX Gyre Pagella`), Sans (`TeX Gyre Heros` / `Fira Math`), and solid bold upright vectors (`bold_upright`) vs double-struck blackboard (`blackboard`, e.g. ℝ, ℂ).\n\n"
+        "DO NOT blindly default to `FZShuSong-Z01` or `FZHei-B01`! Inspect EVERY 300-DPI scan crop directly against the candidate specimens below:\n"
+        "- Compare `SCAN: BODY PROSE` stroke thickness & ink weight carefully: `FZShuSong-Z01` is very thin/light (ALWAYS use `body_cjk_weight: \"regular\"` for standard book prose, NEVER `\"light\"` unless genuinely hairline); if the scan body Songti has noticeably fuller/darker strokes (like macOS `Songti SC` or `Source Han Serif CN`), pick the candidate whose visual blackness & stroke weight actually matches `SCAN: BODY PROSE`!\n"
+        "- Compare `SCAN: HEADING / TITLE` stroke weight carefully: note `FZHei-B01` only ships ONE thin/medium weight so `weight: \"bold\"` does NOT bold it, whereas `FandolHei` and `Source Han Sans CN` render TRUE heavy bold Heiti! Whenever `SCAN: HEADING / TITLE` (e.g. `例 11`, `三、...`) has thick solid black Heiti strokes, choose `Source Han Sans CN` or `FandolHei` (NOT `FZHei-B01`)!\n"
+        "- Inspect `SCAN: RUNNING HEADER` directly -> set `header_cjk_role`: `\"heading\"` if Heiti sans-serif, `\"body\"` if Songti serif, `\"fangsong\"` if Fangsong, `\"secondary\"` if Kaiti!\n"
+        "- Inspect `SCAN: FOOTNOTE / NOTE` directly -> set `footnote_cjk_role`: `\"fangsong\"` if slender tilted Fangsong (very common in Chinese humanities/social monographs!), `\"body\"` if Songti, `\"secondary\"` if Kaiti!\n"
+        "- Inspect `SCAN: FIG/TBL CAPTION` directly -> set `caption_cjk_role`: `\"heading\"` if Heiti (common for `图 6-13`, `表 3-1`, `图 3-2`!), `\"body\"` if Songti!\n"
+        "- Inspect `SCAN: SECONDARY / QUOTE` directly -> set `quote_cjk_role`: `\"secondary\"` if Kaiti, `\"fangsong\"` if Fangsong, `\"body\"` if Songti!\n"
+        "- Also inspect `SCAN: MATH FORMULA` and `SCAN: LATIN & NUMERALS` to distinguish Times (`TeX Gyre Termes`), Computer Modern (`NewComputerModern`), Palatino (`TeX Gyre Pagella`), Sans (`TeX Gyre Heros` / `Fira Math`), and solid bold upright vectors (`bold_upright`) vs double-struck blackboard (`blackboard`).\n\n"
         f"Valid exact family names on disk:\n{json.dumps(avail_summary, ensure_ascii=False)}\n\n"
         "Return ONLY a strict JSON object with these exact keys:\n"
         "{\n"
         '  "body_script_class": "songti|fangsong|sans_heiti|kaiti",\n'
-        '  "body_cjk_family": "<exact family from cjk_body matching body_script_class>",\n'
+        '  "body_cjk_family": "<exact family from cjk_body matching body_script_class AND stroke weight>",\n'
         '  "body_cjk_weight": "light|regular|medium",\n'
-        '  "heading_cjk_family": "<exact family from cjk_heading>",\n'
+        '  "heading_cjk_family": "<exact family from cjk_heading matching heading stroke weight>",\n'
         '  "heading_cjk_weight": "regular|medium|semibold|bold|heavy",\n'
-        '  "secondary_cjk_family": "<exact family from cjk_secondary for callouts/quotes/analysis>",\n'
+        '  "secondary_cjk_family": "<exact family from cjk_secondary for Kaiti quotes>",\n'
         '  "fangsong_family": "<exact fangsong family>",\n'
+        '  "header_cjk_role": "body|heading|secondary|fangsong",\n'
+        '  "footnote_cjk_role": "body|heading|secondary|fangsong",\n'
+        '  "caption_cjk_role": "body|heading|secondary|fangsong",\n'
+        '  "quote_cjk_role": "secondary|fangsong|body",\n'
         '  "latin_serif_family": "<exact family from latin_serif>",\n'
         '  "latin_sans_family": "<exact family from latin_sans>",\n'
         '  "latin_mono_family": "<exact family from latin_mono>",\n'
         '  "primary_latin_role": "serif|sans",\n'
         '  "math_family": "<exact family from math>",\n'
         '  "math_bold_vector_style": "bold_upright|blackboard",\n'
-        '  "reasoning": "<1-2 concise sentences citing specific visual glyph features observed>"\n'
+        '  "reasoning": "<1-2 concise sentences citing specific visual glyph features observed across crops>"\n'
         "}"
     )
 
@@ -911,6 +1014,11 @@ def infer_book_font_palette_mllm(
                     return e.family
         return catalog.resolve_family(s, cat, dflt)
 
+    _valid_roles = ("body", "heading", "secondary", "fangsong")
+    _hdr_r = str(data.get("header_cjk_role", "body")).lower()
+    _fn_r = str(data.get("footnote_cjk_role", "body")).lower()
+    _cap_r = str(data.get("caption_cjk_role", "heading")).lower()
+    _qt_r = str(data.get("quote_cjk_role", "secondary")).lower()
     inferred = InferredFontPalette(
         body_cjk_family=_pick_any_cjk(data.get("body_cjk_family", ""), "cjk_songti", fallback.body_cjk_family),
         body_cjk_weight=str(data.get("body_cjk_weight", "regular")).lower()
@@ -925,6 +1033,10 @@ def infer_book_font_palette_mllm(
             data.get("secondary_cjk_family", ""), "cjk_kaiti", fallback.secondary_cjk_family
         ),
         fangsong_family=_pick_any_cjk(data.get("fangsong_family", ""), "cjk_fangsong", fallback.fangsong_family),
+        header_cjk_role=_hdr_r if _hdr_r in _valid_roles else "body",  # type: ignore[arg-type]
+        footnote_cjk_role=_fn_r if _fn_r in _valid_roles else "body",  # type: ignore[arg-type]
+        caption_cjk_role=_cap_r if _cap_r in _valid_roles else "heading",  # type: ignore[arg-type]
+        quote_cjk_role=_qt_r if _qt_r in ("secondary", "fangsong", "body") else "secondary",  # type: ignore[arg-type]
         latin_serif_family=catalog.resolve_family(
             str(data.get("latin_serif_family", "")), "latin_serif", fallback.latin_serif_family
         ),

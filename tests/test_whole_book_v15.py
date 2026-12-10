@@ -378,27 +378,70 @@ def test_page_geometry_and_alignment_macros_pdf_coords(tmp_path: Path) -> None:
     assert x_cen_start > x_ind + 60.0
     assert any("资料来源" in k for k in by_txt)
 
-    # Also verify manifest alignment tagger classifies CENTER / FLUSH-LEFT / INDENT+2em / RIGHT accurately
+    # Also verify manifest alignment tagger classifies PARAGRAPH-LEVEL indentation & alignment accurately
+    # (NEVER tagging wrapped lines 2..N of an indented paragraph as `[PAR-FLUSH-0em]`!)
     prog_page = {
         "page_number": 1,
         "width_bp": 455.0,
         "height_bp": 640.0,
         "body_size_pt": 10.5,
         "lines": [
-            {"text": "正文满行基准文本用于确立左右版心边界范围测试一", "source_bbox_bp": [56.0, 100.0, 400.0, 112.0], "baseline_y_bp": 110.0},
-            {"text": "正文满行基准文本用于确立左右版心边界范围测试二", "source_bbox_bp": [56.0, 120.0, 400.0, 132.0], "baseline_y_bp": 130.0},
-            {"text": "于是所求弧长为", "source_bbox_bp": [56.0, 140.0, 130.0, 152.0], "baseline_y_bp": 150.0},
-            {"text": "三、平面曲线的弧长", "source_bbox_bp": [78.0, 165.0, 180.0, 178.0], "baseline_y_bp": 176.0},
-            {"text": "习 题 6-2", "source_bbox_bp": [196.0, 200.0, 260.0, 214.0], "baseline_y_bp": 212.0},
+            {"text": "页首续行顶格满行基准文本用于确立左右版心边界范围一", "source_bbox_bp": [56.0, 100.0, 400.0, 112.0], "baseline_y_bp": 110.0},
+            {"text": "这是同一段的第二行折行不应被标成顶格新段测试二", "source_bbox_bp": [56.0, 118.0, 398.0, 130.0], "baseline_y_bp": 128.0},
+            {"text": "y = f(x)", "source_bbox_bp": [190.0, 136.0, 260.0, 148.0], "baseline_y_bp": 146.0, "is_formula": True},
+            {"text": "于是所求弧长为", "source_bbox_bp": [56.0, 156.0, 130.0, 168.0], "baseline_y_bp": 166.0},
+            {"text": "三、平面曲线的弧长", "source_bbox_bp": [78.0, 182.0, 180.0, 195.0], "baseline_y_bp": 193.0},
+            {"text": "习 题 6-2", "source_bbox_bp": [196.0, 210.0, 260.0, 224.0], "baseline_y_bp": 222.0},
             {"text": "1948年5月", "source_bbox_bp": [330.0, 240.0, 398.0, 252.0], "baseline_y_bp": 250.0},
         ],
         "nontext_blocks": [],
     }
-    manifest, _, _ = _build_page_reference_manifest(prog_page, pal, tmp_path / "assets", 500.0)
-    assert "[FLUSH-LEFT] 于是所求弧长为" in manifest
-    assert "[INDENT+2em] 三、平面曲线的弧长" in manifest
+    manifest, _, _ = _build_page_reference_manifest(prog_page, pal, tmp_path / "assets", 500.0, expected_body_x0=56.0)
+    assert "[PAR-FLUSH-0em] 页首续行顶格" in manifest
+    assert "[PAR-FLUSH-0em] 这是同一段的第二行" not in manifest  # wrapped line 2 must stay untagged!
+    assert "[PAR-FLUSH-0em] 于是所求弧长为" in manifest
+    assert "[PAR-INDENT-2em] 三、平面曲线的弧长" in manifest
     assert "[CENTER] 习 题 6-2" in manifest
     assert "[RIGHT] 1948年5月" in manifest
+
+    # Verify Typst indentation trap fixes: escaped numbered exercises (`6. 求...` -> `6\. 求...`),
+    # `#h2(indent: 2em)` overriding center default, and deterministic `unclosed delimiter` bracket repair
+    from bookrecon.harness.hierarchical_vlm import (
+        _auto_fix_unknown_math_var,
+        enforce_page_hierarchy_constraints,
+    )
+
+    cleaned, _, err = enforce_page_hierarchy_constraints(
+        "#exercise-block[\n6. 求摆线的一拱与横轴所围成的图形的面积。\n]",
+        period_char="。",
+    )
+    assert err is None and r"6\. 求摆线" in cleaned
+    fixed_delim = _auto_fix_unknown_math_var("#indent-quote[\n  #noindent[未闭合段落", "error: unclosed delimiter")
+    assert fixed_delim is not None and fixed_delim.endswith("]]")
+
+    spec_center_h2 = BookHierarchySpec(
+        h2=HeadingLevelSpec(size_pt=11.5, align="center", indent_em=0.0),
+    )
+    theme_c = compile_book_theme_typst(spec_center_h2, pal, tmpl, prog)
+    doc_ex = (
+        theme_c
+        + "\n#set page(width: 300pt, height: 220pt, margin: 36pt)\n"
+        + "#h2(indent: 2em)[三、左缩进覆盖居中]\n\n"
+        + "#theorem-inline[定理 光滑曲线弧是可求长的。]\n\n"
+        + "#exercise-block[\n6\\. 求由摆线的一拱与横轴所围成的图形的面积，验证第二行回退到顶格对齐。\n]\n"
+    )
+    res_ex = compile_book_typst(doc_ex, pal, tmp_path / "indent_traps", ppi=144.0)
+    assert res_ex.page_count == 1
+    with pdfplumber.open(res_ex.pdf_path) as pdf:
+        tlines = pdf.pages[0].extract_text_lines()
+    x_h2 = next(ln["x0"] for ln in tlines if "左缩进" in ln["text"])
+    x_thm = next(ln["x0"] for ln in tlines if "光滑曲线弧" in ln["text"])
+    x_ex1 = next(ln["x0"] for ln in tlines if ln["text"].startswith("6."))
+    x_ex2 = next(ln["x0"] for ln in tlines if "验证第二行" in ln["text"] or "顶格" in ln["text"])
+    # Margin is 36pt; 2em indent sits around 54-58pt; line 2 of exercise wraps back to ~36pt!
+    assert 50.0 <= x_h2 <= 65.0, f"Expected 2em left-indented h2, got x0={x_h2}"
+    assert 50.0 <= x_thm <= 65.0, f"Expected 2em indented theorem-inline, got x0={x_thm}"
+    assert x_ex1 - x_ex2 >= 15.0, f"Expected exercise line 1 indented 2em over line 2 wrap: {x_ex1} vs {x_ex2}"
 
 
 def test_v15_2_cjk_punctuation_slanted_ineq_arc_and_gray_vector_shading(tmp_path: Path) -> None:
