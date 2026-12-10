@@ -42,6 +42,8 @@ class PageArchetypeProfile(BaseModel):
     left_margin_frac: float | None = None
     right_margin_frac: float | None = None
     bottom_margin_frac: float | None = None
+    header_bottom_frac: float | None = None
+    footer_top_frac: float | None = None
     has_header: bool = False
     header_rule_style: str = "none"
     header_align: str | None = None
@@ -96,6 +98,8 @@ class WholeBookCensus(BaseModel):
     margin_outer_frac: float | None = None
     margin_top_frac: float | None = None
     margin_bottom_frac: float | None = None
+    header_bottom_frac: float | None = None
+    footer_top_frac: float | None = None
 
     # Book-wide archetype inventory
     archetype_counts: dict[str, int] = Field(default_factory=dict)
@@ -130,6 +134,8 @@ class WholeBookCensus(BaseModel):
             "margin_outer_frac": self.margin_outer_frac,
             "margin_top_frac": self.margin_top_frac,
             "margin_bottom_frac": self.margin_bottom_frac,
+            "header_bottom_frac": self.header_bottom_frac,
+            "footer_top_frac": self.footer_top_frac,
             "archetype_counts": dict(self.archetype_counts),
             "exemplar_roles": {str(k): v for k, v in self.exemplar_roles.items()},
             "page_has_header": {pr.page_number: pr.has_header for pr in self.profiles},
@@ -636,6 +642,8 @@ def _analyze_single_page_profile(
         left_margin_frac=left_m_frac,
         right_margin_frac=right_m_frac,
         bottom_margin_frac=bot_m_frac,
+        header_bottom_frac=round(header_bottom_y / float(sh), 4) if has_header else None,
+        footer_top_frac=round(footer_top_y / float(sh), 4) if has_footer else None,
         has_header=has_header,
         header_rule_style=hdr_rule_style,
         header_align=hdr_align,
@@ -750,9 +758,15 @@ def scan_whole_book_census(
     outer_fracs: list[float] = []
     top_fracs: list[float] = []
     bot_fracs: list[float] = []
+    hdr_bot_fracs: list[float] = []
+    ftr_top_fracs: list[float] = []
 
     for pr in non_blank:
         arch_counts[pr.primary_archetype] += 1
+        if pr.header_bottom_frac is not None:
+            hdr_bot_fracs.append(pr.header_bottom_frac)
+        if pr.footer_top_frac is not None:
+            ftr_top_fracs.append(pr.footer_top_frac)
         if pr.left_margin_frac is not None and pr.right_margin_frac is not None and pr.opener_score < 0.85:
             # Printed ODD (recto): inner = left (gutter), outer = right (fore-edge); EVEN (verso): mirrored!
             if pr.printed_is_odd:
@@ -761,9 +775,9 @@ def scan_whole_book_census(
             else:
                 inner_fracs.append(pr.right_margin_frac)
                 outer_fracs.append(pr.left_margin_frac)
-            if 0.07 <= pr.top_body_y_frac <= 0.22:
+            if 0.07 <= pr.top_body_y_frac <= 0.18:
                 top_fracs.append(pr.top_body_y_frac)
-            if pr.bottom_margin_frac is not None:
+            if pr.bottom_margin_frac is not None and pr.bottom_margin_frac <= 0.18:
                 bot_fracs.append(pr.bottom_margin_frac)
         if pr.has_header:
             hdr_count += 1
@@ -868,8 +882,10 @@ def scan_whole_book_census(
         footnote_marker_style=fn_marker_style,
         margin_inner_frac=round(float(np.median(inner_fracs)), 4) if inner_fracs else None,
         margin_outer_frac=round(float(np.median(outer_fracs)), 4) if outer_fracs else None,
-        margin_top_frac=round(float(np.median(top_fracs)), 4) if top_fracs else None,
-        margin_bottom_frac=round(float(np.median(bot_fracs)), 4) if bot_fracs else None,
+        margin_top_frac=round(float(np.percentile(top_fracs, 25)), 4) if top_fracs else None,
+        margin_bottom_frac=round(float(np.percentile(bot_fracs, 25)), 4) if bot_fracs else None,
+        header_bottom_frac=round(float(np.median(hdr_bot_fracs)), 4) if hdr_bot_fracs else None,
+        footer_top_frac=round(float(np.median(ftr_top_fracs)), 4) if ftr_top_fracs else None,
         archetype_counts=dict(arch_counts),
         exemplar_pages=exemplars,
         exemplar_roles=roles,

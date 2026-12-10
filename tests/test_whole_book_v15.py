@@ -399,3 +399,70 @@ def test_page_geometry_and_alignment_macros_pdf_coords(tmp_path: Path) -> None:
     assert "[INDENT+2em] 三、平面曲线的弧长" in manifest
     assert "[CENTER] 习 题 6-2" in manifest
     assert "[RIGHT] 1948年5月" in manifest
+
+
+def test_v15_2_cjk_punctuation_slanted_ineq_arc_and_gray_vector_shading(tmp_path: Path) -> None:
+    """Verify v15.2 typography invariants: CJK punctuation ownership, slanted GB <=/>=, vector #arc, and 2-layer gray shading."""
+    from bookrecon.harness.hierarchical_vlm import FootnoteSpec
+
+    prog, tmpl = _make_minimal_book_context()
+    pal = build_typst_palette(tmpl)
+    spec = BookHierarchySpec(
+        ineq_style="slanted",
+        body_leading_scale=1.25,  # must clamp to <=1.06 (no S2 double-counting!)
+        figure_caption_bold=True,
+        footnote=FootnoteSpec(marker_style="circled"),
+    )
+    theme = compile_book_theme_typst(spec, pal, tmpl, prog)
+    assert 'covers: "latin-in-cjk"' in theme
+    assert "#show sym.lt.eq: sym.lt.eq.slant" in theme
+    assert "#show sym.gt.eq: sym.gt.eq.slant" in theme
+    assert "math.attach(math.limits($#body$)" in theme
+    assert "size: 0.62em" in theme
+    # Leading must be clamped (<= 1.06x exact S2 leading, NOT 1.25x bloated)
+    raw_lead = tmpl.body_leading_pt - 0.863 * tmpl.body_size_pt
+    assert f"#let BODY_LEADING = {round(raw_lead * 1.06, 2):.2f}pt" in theme
+
+    doc = (
+        theme
+        + "\n#set page(width: 420pt, height: 260pt, margin: 36pt)\n"
+        + '他说：“1947年——测试……中间点·与脚注”#fn[注释内容]。\n\n'
+        + "在弧 $arc(A B)$ 与 $arc(M_(i-1) M_i)$ 上满足 $alpha <= t <= beta$ 且 $y >= 0$。\n"
+    )
+    res = compile_book_typst(doc, pal, tmp_path / "v152_typog", ppi=144.0)
+    assert res.page_count == 1
+    assert res.total_image_xobjects == 0
+    with pdfplumber.open(res.pdf_path) as pdf:
+        chars = pdf.pages[0].chars or []
+    # Verify CJK quotes/dashes/middle-dot are NOT hijacked by TeX Gyre Termes
+    cjk_punct_fonts = {c["fontname"] for c in chars if c["text"] in ("“", "”", "—", "…", "·")}
+    assert cjk_punct_fonts, "Expected Chinese punctuation chars in compiled PDF"
+    assert all("Termes" not in fn for fn in cjk_punct_fonts), f"Latin font hijacked CJK punct: {cjk_punct_fonts}"
+
+    # Verify two-layer pure-vector gray shading on a synthetic shaded geometry diagram (0 raster images!)
+    canvas = np.full((360, 360), 255, dtype=np.uint8)
+    # Smooth light-gray shaded triangle (intensity 180) + crisp black outline & axes (intensity 10)
+    pts = np.array([[100, 260], [260, 260], [200, 90]], dtype=np.int32)
+    cv2.fillPoly(canvas, [pts], 180)
+    cv2.polylines(canvas, [pts], True, 10, 3)
+    cv2.line(canvas, (60, 260), (310, 260), 10, 3)
+    cv2.line(canvas, (100, 300), (100, 50), 10, 3)
+
+    reg = NonTextRegion(region_index=0, kind="vector_diagram", bbox_px=(45, 35, 325, 315), score=0.95)
+    fig_pdf = tmp_path / "shaded_vec.pdf"
+    rec = reconstruct_vector_diagram(canvas, reg, 72.0 / 300.0, fig_pdf, separate_text=False)
+    assert rec.asset_path == str(fig_pdf)
+    assert fig_pdf.is_file() and fig_pdf.stat().st_size > 200
+    # Verify pure vector (0 embedded raster images in the reconstructed diagram PDF!)
+    with pdfplumber.open(fig_pdf) as fpdf:
+        assert len(fpdf.pages[0].images) == 0
+    # Verify the rendered diagram actually preserved smooth gray shading (mid-gray pixels present!)
+    import pypdfium2 as pdfium
+
+    r_doc = pdfium.PdfDocument(str(fig_pdf))
+    r_gray = np.asarray(r_doc[0].render(scale=2.0).to_pil().convert("L"))
+    gray_frac = float(((r_gray >= 150) & (r_gray <= 220)).mean())
+    black_frac = float((r_gray < 80).mean())
+    assert gray_frac > 0.05, f"Expected smooth vector gray fill, got gray_frac={gray_frac:.4f}"
+    assert black_frac > 0.01, f"Expected crisp black strokes over gray fill, got black_frac={black_frac:.4f}"
+

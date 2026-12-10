@@ -771,7 +771,9 @@ def _build_page_reference_manifest(
                 h_pct = round(100.0 * bh / max(body_h_bp, 1.0))
                 parts.append(
                     f'[VECTOR FIGURE #{idx + 1}] pos=({bx0:.0f}..{bx1:.0f}, y={by0:.0f}..{by1:.0f})pt, '
-                    f'size={bw}pt x {bh}pt (~{h_pct}% of body height) -> `#image("{staged_rel}", width: {bw}pt, height: {bh}pt)`'
+                    f'EXACT 1:1 PHYSICAL SIZE={bw:.1f}pt x {bh:.1f}pt (~{h_pct}% of body height) -> '
+                    f'PASS `width: {bw:.1f}pt` directly in `#figure-row` / `#block-figure` / `#side-figure` so it matches original scan 1:1! '
+                    f'(`#image("{staged_rel}", width: {bw}pt, height: {bh}pt)`)'
                     + (f", caption={cap!r}" if cap else "")
                 )
                 if cap:

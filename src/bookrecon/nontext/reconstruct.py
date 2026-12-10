@@ -1003,11 +1003,53 @@ def reconstruct_vector_diagram(
         if not caption.strip() and stripped_cap:
             caption = stripped_cap
 
-    # 2x smooth upscale -> subpixel clean binary mask -> remove tiny scan dust speckles
+    # 2x smooth upscale -> detect light-gray halftone shaded fills (e.g. shaded areas under math curves!)
     up_scale = 2
     dens_up = cv2.resize(dens, (rw * up_scale, rh * up_scale), interpolation=cv2.INTER_CUBIC)
     dens_up = cv2.GaussianBlur(dens_up, (0, 0), sigmaX=0.55)
-    bw_up = (dens_up >= 0.44).astype(np.uint8) * 255
+
+    # Check if this diagram contains smooth mid-gray shaded fills (halftone regions with density ~0.18..0.52)
+    dens_blur = cv2.GaussianBlur(dens, (5, 5), 0)
+    smooth_gray_frac = float(((dens_blur > 0.16) & (dens_blur < 0.52) & (dens < 0.65)).mean())
+    gray_commands: list[list[Any]] = []
+    if smooth_gray_frac >= 0.055:
+        # Build clean smooth gray polygon fill mask (layer 0) and raise black line-art threshold above halftone dots!
+        bl_up = cv2.GaussianBlur(dens_up, (9, 9), 0)
+        gray_mask = ((bl_up >= 0.17) & (dens_up < 0.62)).astype(np.uint8) * 255
+        gray_mask = cv2.morphologyEx(
+            gray_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        )
+        gray_mask = cv2.morphologyEx(
+            gray_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        )
+        g_cnts, _ = cv2.findContours(gray_mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+        pt_per_up_g = scale_pt_per_px / up_scale
+        for gcnt in g_cnts:
+            if len(gcnt) < 3 or cv2.contourArea(gcnt) < 120.0:
+                continue
+            gapprox = cv2.approxPolyDP(gcnt, epsilon=1.2, closed=True)
+            gpts = gapprox.reshape(-1, 2)
+            if len(gpts) < 3:
+                continue
+            gray_commands.append(
+                ["M", round(float(gpts[0, 0]) * pt_per_up_g, 3), round(float(gpts[0, 1]) * pt_per_up_g, 3)]
+            )
+            for gpt in gpts[1:]:
+                gray_commands.append(
+                    ["L", round(float(gpt[0]) * pt_per_up_g, 3), round(float(gpt[1]) * pt_per_up_g, 3)]
+                )
+            gray_commands.append(["Z"])
+        # Keep crisp black strokes/curves/labels strictly above halftone dot density
+        bw_up = (dens_up >= 0.62).astype(np.uint8) * 255
+        # Suppress tiny isolated halftone dots (< 42 px^2 at 2x) trapped inside the smooth gray fill!
+        n_g, gl_lbl, gl_st, _ = cv2.connectedComponentsWithStats(bw_up, connectivity=8)
+        for gi in range(1, n_g):
+            if gl_st[gi, cv2.CC_STAT_AREA] < 42:
+                gx, gy, gw_c, gh_c = gl_st[gi, :4]
+                if np.mean(gray_mask[gy : gy + gh_c, gx : gx + gw_c] > 0) > 0.5:
+                    bw_up[gl_lbl == gi] = 0
+    else:
+        bw_up = (dens_up >= 0.44).astype(np.uint8) * 255
 
     # Remove dust specks (< 12 px^2 at 2x = < 3 px^2 native)
     n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(bw_up, connectivity=8)
@@ -1092,6 +1134,18 @@ def reconstruct_vector_diagram(
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
 
     page_items: list[dict[str, Any]] = []
+    if gray_commands:
+        page_items.append(
+            {
+                "type": "path",
+                "commands": gray_commands,
+                "stroke": None,
+                "fill": "BFBFBF",
+                "fill_rule": "evenodd",
+                "layer": 0,
+                "owner_id": f"diagram-shade-{region.region_index}",
+            }
+        )
     if commands:
         page_items.append(
             {
@@ -1100,7 +1154,7 @@ def reconstruct_vector_diagram(
                 "stroke": None,
                 "fill": "000000",
                 "fill_rule": "evenodd",
-                "layer": 0,
+                "layer": 1,
                 "owner_id": f"diagram-{region.region_index}",
             }
         )

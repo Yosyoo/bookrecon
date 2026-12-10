@@ -105,7 +105,7 @@ class HeaderMasterSpec(BaseModel):
     even_align: Literal["left", "center", "right", "split"] = "left"
     rule_style: Literal["none", "full_below", "flanking_short", "double_below", "box_frame"] = "none"
     font_role: FontRole = "body"
-    size_pt: float = 9.0
+    size_pt: float = 8.0
 
 
 class FooterMasterSpec(BaseModel):
@@ -241,7 +241,9 @@ class BookHierarchySpec(BaseModel):
     paragraph_gap_em: float = 0.0
     period_style: Literal["fullwidth_dot", "hollow_circle"] = "hollow_circle"
     period_char: Literal["．", "。"] = "。"
+    ineq_style: Literal["slanted", "flat"] = "flat"
     bold_vector_style: Literal["bold_upright", "blackboard"] = "bold_upright"
+    figure_caption_bold: bool = False
     page_geometry: PageGeometrySpec = Field(default_factory=PageGeometrySpec)
     header: HeaderMasterSpec = Field(default_factory=HeaderMasterSpec)
     footer: FooterMasterSpec = Field(default_factory=FooterMasterSpec)
@@ -325,7 +327,7 @@ LOCKED BOOK THEME API (`book_theme.typ`) — USE ONLY THESE SEMANTIC MACROS!
    - `#h3[Subsection / Exercise Group]` (supports optional `align: center | left`, e.g. `#h3[（一）任务的逐级扩大]`)
    - `#center-line[...]` / `#right-line[...]` — Centered or flush-right standalone line (e.g. centered subtitle/caption note, flush-right date/signature)
    - `#theorem-box(title: [1.39 子空间的和...])[Body of theorem/definition...]` — Bordered theorem/definition box
-   - `#theorem-inline[\\*定理 4（...） 如果 ...]` — Unboxed theorem/corollary paragraph (escape leading `*` as `\\*`!)
+   - `#theorem-inline[定理 4（...） 如果 ...]` — Unboxed theorem/corollary paragraph (ONLY if the scan visibly prints a literal `*` before the title, escape it as `\\*`; NEVER invent `*`!)
    - `#example-block[...]` — Example block (automatically applies book-wide top/bottom rules; pass `top-rule: false` or `bottom-rule: false` ONLY when a specific example lacks that rule on the scan!)
    - `#lead[证明]` / `#lead[证]` / `#lead[解]` / `#lead[注意]` / `#lead[1.41 例]` / `#lead[例 3]` — Locked bold/Heiti lead-in
    - `#qed` — Flush-right QED marker (auto-styled solid/hollow per book spec!)
@@ -342,12 +344,12 @@ LOCKED BOOK THEME API (`book_theme.typ`) — USE ONLY THESE SEMANTIC MACROS!
      `#eq-tag(tag: [(6-11)])[$ y_1 v'_1 + y_2 v'_2 = 0, $]`
    - Rectangular Sidebar / Callout Wrap-Around (text flows BESIDE a box, then wraps FULL-WIDTH BELOW):
      `#wrap-box(side: left, width: 38%, note: [Sidebar text...], beside: [ONLY lines beside box...], below: [Remaining lines returning to FULL PAGE WIDTH beneath box!])`
-   - Side-by-Side Text + Prebuilt Pure-Vector Figure (put ALL lines vertically BESIDE the figure inside `[...]`; use optional `below:` ONLY for lines strictly BELOW the bottom edge of the figure!):
-     `#side-figure(side: right, width: 34%, fig: "assets/fig-p0300-01.pdf", caption: [图 6-17], below: [Optional lines strictly BELOW figure...])[ALL equations & prose lines sitting BESIDE the figure!]`
-   - Two or Three Figures Side-by-Side (with aligned individual captions; pass `fig-width: 58%` for compact/quad subfigures; for a 2x2 grid of 4 figures, stack TWO 2-item `#figure-row` calls vertically — NEVER squeeze a 2x2 grid into a single 1x4 row!):
-     `#figure-row(fig-width: 72%, items: ((fig: "assets/fig-p0019-01.pdf", caption: [图 1-1]), (fig: "assets/fig-p0019-02.pdf", caption: [图 1-2])))`
-   - Centered Standalone Figure (use optional `note: [资料来源：...]` whenever a centered source note sits right under the figure caption!):
-     `#block-figure(fig: "assets/fig-p0103-01.pdf", width: 55%, caption: [图 3-2 ...], note: [资料来源：...])`
+   - Side-by-Side Text + Prebuilt Pure-Vector Figure (PASS EXACT 1:1 physical `width: 127pt` from manifest! Put ALL lines vertically BESIDE the figure inside `[...]`; use optional `below:` ONLY for lines strictly BELOW the bottom edge of the figure!):
+     `#side-figure(side: right, width: 127pt, fig: "assets/fig-p0300-01.pdf", caption: [图 6-17], below: [Optional lines strictly BELOW figure...])[ALL equations & prose lines sitting BESIDE the figure!]`
+   - Two or Three Figures Side-by-Side (PASS EXACT 1:1 physical `width: 133pt` inside EACH item tuple from manifest so figures NEVER shrink to tiny stamps! For a 2x2 grid of 4 figures, stack TWO 2-item `#figure-row` calls vertically — NEVER squeeze a 2x2 grid into one 1x4 row!):
+     `#figure-row(items: ((fig: "assets/fig-p0298-01.pdf", width: 133pt, caption: [图 6-13]), (fig: "assets/fig-p0298-02.pdf", width: 114pt, caption: [图 6-14])))`
+   - Centered Standalone Figure (PASS EXACT 1:1 physical `width: 250pt` from manifest! Use optional `note: [资料来源：...]` whenever a centered source note sits right under the figure caption!):
+     `#block-figure(fig: "assets/fig-p0103-01.pdf", width: 250pt, caption: [图 3-2 ...], note: [资料来源：...])`
    - 2-Column / 3-Column Sub-Items & True Multi-Column Flow:
      `#two-col[(1) ...][(2) ...]`  |  `#three-col[(1) ...][(2) ...][(3) ...]`  |  `#multi-col(cols: 2)[...]`
    - Flush-Left Unindented Continuation Paragraph (`[FLUSH-LEFT]`):
@@ -356,7 +358,7 @@ LOCKED BOOK THEME API (`book_theme.typ`) — USE ONLY THESE SEMANTIC MACROS!
 4. Typst 0.15 Math Essentials (ZERO syntax errors!):
    - Inline math `$...$`, display math `$ ... $` (spaces inside `$`). ALWAYS wrap EVERY formula inside `$...$`!
    - Fractions `frac(a, b)`, roots `sqrt(x)`, centered dots `dots.c` (between `+`/`-`/`times`/`plus.o`), baseline dots `dots`, circled plus `plus.o`, angle brackets `chevron.l u, v chevron.r`, norms `|| u ||`, calligraphy `cal(L)`.
-   - Conjugate overbar: ALWAYS `overline(lambda)` (NEVER `bar(lambda)` — `bar(...)` prints `|λ|`!).
+   - Conjugate overbar & Arc over-curve: `overline(lambda)` (NEVER `bar(lambda)`!), arc over chord `$arc(A B)$` / `$arc(M_(i-1) M_i)$`!
    - Set membership: ALWAYS spaces around `in`: `$0 in U_1$` (NEVER `$0inU_1$`).
    - Limits, integrals & inequalities: `limits(lim)_(n -> infinity)`, `integral_a^b f(x) dif x` (NEVER `diff`!), `⩽`, `⩾`, `!=`.
    - Matrices & Determinants: `mat(delim: "(", gap: #0.6em, 2, 0, 0; 0, 1, -1; 0, 1, 1)` | determinant: `mat(delim: "|", y_1, y_2; y'_1, y'_2)`.
@@ -385,6 +387,18 @@ def _detect_circled_footnotes(program: BookProgram) -> bool:
     return hits >= 2
 
 
+def _detect_slanted_inequalities(program: BookProgram) -> bool:
+    """Detect Chinese GB slanted inequalities (`⩽` / `⩾`) vs flat (`≤` / `≥`) from decoded lines."""
+    slanted = 0
+    flat = 0
+    for pg in program.content.get("pages", []):
+        for ln in pg.get("lines", []) or []:
+            t = str(ln.get("text", ""))
+            slanted += t.count("⩽") + t.count("⩾") + t.count(r"\leqslant") + t.count(r"\geqslant")
+            flat += t.count("≤") + t.count("≥")
+    return slanted >= 2 and slanted >= flat
+
+
 def compile_book_theme_typst(
     spec: BookHierarchySpec,
     palette: BookTypstPalette,
@@ -395,8 +409,14 @@ def compile_book_theme_typst(
     """Deterministically compile `BookHierarchySpec` into a locked, bug-free Typst 0.15 `book_theme.typ`."""
     body_pt = round(template.body_size_pt, 2)
     raw_pitch = round(template.body_leading_pt, 2)
-    base_lead = max(2.2, round((raw_pitch - 0.85 * body_pt) * max(0.72, min(1.35, spec.body_leading_scale)), 2))
+    # Typst 0.15 measured CJK line box height for FZShuSong/Songti is ~0.863 * body_pt.
+    # Clamp `body_leading_scale` tightly around 1.0 because `raw_pitch` is ALREADY exact S2 optical pitch!
+    base_lead = max(2.2, round((raw_pitch - 0.863 * body_pt) * max(0.92, min(1.06, spec.body_leading_scale)), 2))
     par_spacing = round(max(base_lead, base_lead + max(0.0, spec.paragraph_gap_em) * body_pt), 2)
+    body_tracking = round(
+        max(0.0, min(0.18, float(program.spec.styles["body"].tracking_em) if "body" in program.spec.styles else 0.0)),
+        4,
+    )
     pw = round(template.trim_width_bp, 2)
     ph = round(template.trim_height_bp, 2)
 
@@ -514,7 +534,7 @@ def compile_book_theme_typst(
     if fn.marker_style == "circled":
         fn_rules = [
             f"#set footnote(numbering: {fn_num})",
-            "#show footnote: set super(size: 0.80em, baseline: -0.32em)",
+            "#show footnote: set super(size: 0.62em, baseline: -0.35em)",
             f"#set footnote.entry(gap: 0.42em, separator: line(length: {fn.separator_pct:.0f}%, stroke: 0.5pt))",
             "#show footnote.entry: it => {",
             "  let loc = it.note.location()",
@@ -539,7 +559,7 @@ def compile_book_theme_typst(
     h3_wt = '"bold"' if h3.bold else '"regular"'
 
     exl = spec.exercise_block
-    exl_lead = max(2.0, round(base_lead * exl.leading_scale, 2))
+    exl_lead = max(2.0, round(base_lead * min(0.86, exl.leading_scale), 2))
     pg_geom = spec.page_geometry
 
     def _emit_heading_macro(name: str, hs: HeadingLevelSpec, wt_str: str) -> list[str]:
@@ -559,18 +579,28 @@ def compile_book_theme_typst(
     tbl_note_expr = (
         f"align(center)[#text(font: {_font_role_var(tbl.font_role)}, size: nt_sz)[#note]]"
         if tbl.note_align == "center"
-        else f"block(width: 100%)[#set par(first-line-indent: (amount: {tbl.note_indent_em:.2f}em, all: true), justify: true); #text(font: {_font_role_var(tbl.font_role)}, size: nt_sz)[#note]]"
+        else f"block(width: 100%)[#set par(first-line-indent: 0pt, justify: true); #text(font: {_font_role_var(tbl.font_role)}, size: nt_sz)[#h({tbl.note_indent_em:.2f}em)#note]]"
+    )
+    slanted_ineq_rules = (
+        ["#show sym.lt.eq: sym.lt.eq.slant", "#show sym.gt.eq: sym.gt.eq.slant"]
+        if spec.ineq_style == "slanted"
+        else []
+    )
+    fig_cap_expr = (
+        'text(font: FONT_HEADING, weight: "bold", size: 9.0pt)[#caption]'
+        if spec.figure_caption_bold
+        else "text(size: 9.0pt)[#caption]"
     )
 
     lines = [
         "// =============================================================================",
-        "// BookRecon v15 LOCKED Global Book Hierarchy Theme (`book_theme.typ`)",
+        "// BookRecon v15.2 LOCKED Global Book Hierarchy Theme (`book_theme.typ`)",
         "// Compiled deterministically from `BookHierarchySpec` — identical across ALL pages!",
         "// =============================================================================",
-        f'#let FONT_BODY = ("{lat_primary}", "{body_cjk}", "FZShuSong-Z01", "Songti SC")',
-        f'#let FONT_HEADING = ("{palette.latin_sans_family}", "{head_cjk}", "{lat_primary}", "Heiti SC")',
-        f'#let FONT_SECONDARY = ("{lat_primary}", "{sec_cjk}", "Kaiti SC")',
-        f'#let FONT_FANGSONG = ("{lat_primary}", "{fang_cjk}", "STFangsong")',
+        f'#let FONT_BODY = ((name: "{lat_primary}", covers: "latin-in-cjk"), "{body_cjk}", "FZShuSong-Z01", "Songti SC")',
+        f'#let FONT_HEADING = ((name: "{palette.latin_sans_family}", covers: "latin-in-cjk"), "{head_cjk}", "Heiti SC")',
+        f'#let FONT_SECONDARY = ((name: "{lat_primary}", covers: "latin-in-cjk"), "{sec_cjk}", "Kaiti SC")',
+        f'#let FONT_FANGSONG = ((name: "{lat_primary}", covers: "latin-in-cjk"), "{fang_cjk}", "STFangsong")',
         f'#let FONT_MONO = "{palette.latin_mono_family}"',
         f'#let FONT_MATH = "{palette.math_family}"',
         f"#let PAGE_W = {pw:.2f}pt",
@@ -582,15 +612,27 @@ def compile_book_theme_typst(
         f"#let HEADER_ASCENT = {pg_geom.header_ascent_pt:.2f}pt",
         f"#let FOOTER_DESCENT = {pg_geom.footer_descent_pt:.2f}pt",
         f"#let BODY_SIZE = {body_pt:.2f}pt",
+        f"#let BODY_TRACKING = {body_tracking:.4f}em",
         f"#let BODY_LEADING = {base_lead:.2f}pt",
         f"#let PAR_SPACING = {par_spacing:.2f}pt",
         "#let IS_ODD_PAGE = true",
         '#let FIG_SCALE_STATE = state("bookrecon-fig-scale", 1.0)',
+        "#let arc(body) = context {",
+        "  let m = measure($#body$)",
+        "  let w = m.width",
+        "  let bow = calc.min(2.6pt, calc.max(1.5pt, w * 0.08))",
+        "  math.attach(math.limits($#body$), t: move(dy: 1.5pt, curve(",
+        "    stroke: 0.55pt + black,",
+        "    curve.move((0.5pt, bow)),",
+        "    curve.quad((w * 0.5, -bow * 0.65), (w - 0.5pt, bow)),",
+        "  )))",
+        "}",
         "",
-        f'#set text(font: FONT_BODY, size: BODY_SIZE, weight: "{body_wt}", lang: "zh", region: "cn", cjk-latin-spacing: auto)',
+        f'#set text(font: FONT_BODY, size: BODY_SIZE, weight: "{body_wt}", tracking: BODY_TRACKING, lang: "zh", region: "cn", cjk-latin-spacing: auto)',
         f"#set par(leading: BODY_LEADING, spacing: PAR_SPACING, justify: {justify_str}, first-line-indent: (amount: {spec.body_indent_em:.2f}em, all: true))",
         "#show math.equation: set text(font: FONT_MATH)",
-        "#show math.equation.where(block: true): set block(above: 0.65em, below: 0.65em)",
+        *slanted_ineq_rules,
+        "#show math.equation.where(block: true): set block(above: 0.44em, below: 0.44em)",
         "#set math.cases(gap: 0.16em)",
         *fn_rules,
         "",
@@ -652,7 +694,7 @@ def compile_book_theme_typst(
         "#let indent-quote(body) = {",
         f"  v({iq.space_v_em:.2f}em)",
         f"  pad(left: {iq.left_indent_em:.2f}em, right: {iq.right_indent_em:.2f}em)[",
-        f"    #set text(font: {_font_role_var(iq.font_role)}, size: {iq.size_pt:.2f}pt)",
+        f"    #set text(font: {_font_role_var(iq.font_role)}, size: {body_pt if abs(iq.size_pt - body_pt) <= 0.6 else iq.size_pt:.2f}pt, tracking: BODY_TRACKING)",
         f"    #set par(first-line-indent: (amount: {iq.first_line_indent_em:.2f}em, all: true), justify: true)",
         "    #body",
         "  ]",
@@ -760,9 +802,9 @@ def compile_book_theme_typst(
         "  }",
         "}",
         "",
-        "#let figure-row(items: (), fig-width: 72%, max-height: none) = context {",
+        "#let figure-row(items: (), fig-width: 86%, max-height: none) = context {",
         "  let fs = FIG_SCALE_STATE.get()",
-        "  v(0.28em)",
+        "  v(0.18em)",
         "  let n = calc.max(1, items.len())",
         "  grid(",
         "    columns: (1fr,) * n,",
@@ -777,19 +819,19 @@ def compile_book_theme_typst(
         '      #if "caption" in it and it.caption != none { v(0.18em); align(center)[#text(size: 8.8pt)[#it.caption]] }',
         "    ]),",
         "  )",
-        "  v(0.28em)",
+        "  v(0.18em)",
         "}",
         "",
         "#let block-figure(fig: none, width: 60%, caption: none, note: none) = context {",
         "  let fs = FIG_SCALE_STATE.get()",
-        "  v(0.35em)",
+        "  v(0.30em)",
         "  align(center)[",
         "    #set par(first-line-indent: 0pt)",
         "    #if fig != none { image(fig, width: width * fs) }",
-        "    #if caption != none { v(0.22em); text(size: 9.0pt)[#caption] }",
+        f"    #if caption != none {{ v(0.22em); {fig_cap_expr} }}",
         "    #if note != none { v(0.14em); text(size: 8.0pt)[#note] }",
         "  ]",
-        "  v(0.35em)",
+        "  v(0.30em)",
         "}",
         "",
         "#let two-col(left_item, right_item) = {",
@@ -813,7 +855,7 @@ def compile_book_theme_typst(
         "  let period = 4.5pt",
         "  let n = calc.max(2, int(calc.round(w / period)))",
         "  let step = w / n",
-        "  box(width: w)[#set par(first-line-indent: 0pt);#body#place(bottom + left, dx: 0pt, dy: 2.3pt, curve(",
+        "  box(width: w)[#set par(first-line-indent: 0pt);#body#place(bottom + left, dx: 0pt, dy: 3.1pt, curve(",
         "    stroke: 0.55pt + black,",
         "    curve.move((0pt, 0pt)),",
         "    ..for i in range(n) {",
@@ -835,8 +877,8 @@ def compile_book_theme_typst(
     return "\n".join(lines)
 
 
-def _fix_math_and_bare_frac(src: str) -> str:
-    """Fix VLM Typst math slips strictly (LaTeX escapes inside `$...$`, `bar(lambda)`, `0inU_1`, `dots.c`, bare `frac(...)`)."""
+def _fix_math_and_bare_frac(src: str, *, slanted_ineq: bool = False) -> str:
+    """Fix VLM Typst math slips strictly (LaTeX escapes inside `$...$`, `bar(lambda)`, `0inU_1`, `dots.c`, `<=`->`⩽`, bare `frac(...)`)."""
     latex_to_typst_tokens = (
         (r"\\varepsilon\b", "epsilon"),
         (r"\\epsilon\b", "epsilon"),
@@ -911,7 +953,10 @@ def _fix_math_and_bare_frac(src: str) -> str:
         inner = re.sub(r"\bleqslant\b", "⩽", inner)
         inner = re.sub(r"\bgeqslant\b", "⩾", inner)
         inner = re.sub(r"\bdiff\b", "dif", inner)
+        inner = re.sub(r"\\(?:widehat|overparen|wideparen)\s*\{([^{}]+)\}", r"arc(\1)", inner)
         inner = re.sub(r"\bbar\s*\(\s*([A-Za-z\\]+)\s*\)", r"overline(\1)", inner)
+        if slanted_ineq:
+            inner = inner.replace("<=", "⩽").replace(">=", "⩾").replace("≤", "⩽").replace("≥", "⩾")
         # Upgrade baseline `dots` between binary operators (`+ dots +`, `- dots -`, `times dots times`, `plus.o dots plus.o`) to centered `dots.c`
         inner = re.sub(
             r"((?:\+|-|times|plus\.o|=)\s*)dots(?![.\w])(\s*(?:\+|-|times|plus\.o|=))",
@@ -940,6 +985,7 @@ def enforce_page_hierarchy_constraints(
     src: str,
     *,
     period_char: str | None = None,
+    slanted_ineq: bool = False,
 ) -> tuple[str, int, str | None]:
     """Hard-enforce Book-Wide Style Constraints on a single page's Typst body!
 
@@ -1012,7 +1058,7 @@ def enforce_page_hierarchy_constraints(
     # 3. Convert LaTeX math delimiters and fix Typst math slips
     s = re.sub(r"\\\((.+?)\\\)", r"$\1$", s)
     s = re.sub(r"\\\[(.+?)\\\]", r"$ \1 $", s, flags=re.DOTALL)
-    s = _fix_math_and_bare_frac(s)
+    s = _fix_math_and_bare_frac(s, slanted_ineq=slanted_ineq)
 
     # 3B. Strip accidental decorative dots/dashes inside `#page-footer([· 55 ·], ...)`, duplicate markers inside `#fn[① ...]`,
     # and convert LaTeX-style uncalled `#noindent <line>` (which prints literal `noindent` in Typst 0.15!) into `#noindent[<line>]`!
@@ -1057,7 +1103,7 @@ def _page_setup_block(
     ftr_arg = f"footer: [{footer_content}], " if footer_content else "footer: none, "
     fit_lines = ""
     if micro_scale < 0.995:
-        eq_gap = round(0.65 * micro_scale * micro_scale, 3)
+        eq_gap = round(0.44 * micro_scale * micro_scale, 3)
         fit_lines += (
             f"#set par(leading: BODY_LEADING * {micro_scale:.3f}, spacing: PAR_SPACING * {micro_scale:.3f})\n"
             f"#show math.equation.where(block: true): set block(above: {eq_gap:.3f}em, below: {eq_gap:.3f}em)\n"
@@ -1146,26 +1192,54 @@ def _clamp_page_geometry(pg: PageGeometrySpec, pw: float, ph: float) -> PageGeom
 def _book_default_page_geometry(
     template: BookTemplate,
     geom: dict[str, Any],
+    program: BookProgram | None = None,
 ) -> PageGeometrySpec:
-    """Derive a clean book-wide mirrored page geometry seed from whole-book census medians or template."""
+    """Derive an exact book-wide mirrored page geometry from S2/S3 body grid + whole-book census."""
     pw = float(template.trim_width_bp)
     ph = float(template.trim_height_bp)
     in_f = geom.get("margin_inner_frac")
     out_f = geom.get("margin_outer_frac")
     top_f = geom.get("margin_top_frac")
     bot_f = geom.get("margin_bottom_frac")
+    hdr_bot_f = geom.get("header_bottom_frac")
+    ftr_top_f = geom.get("footer_top_frac")
+
     m_in = float(in_f) * pw if isinstance(in_f, (int, float)) else float(template.margin_inner_bp or 50.0)
     m_out = float(out_f) * pw if isinstance(out_f, (int, float)) else float(template.margin_outer_bp or 48.0)
+
+    # Anchor total horizontal margin to S3 measured `n_chars * char_pitch_pt` so chars/line matches original book 1:1!
+    if program is not None and "body" in program.spec.styles:
+        st_b = program.spec.styles["body"]
+        char_pitch = float(st_b.size.size_pt) * (1.0 + float(st_b.tracking_em))
+        s3_body_w = float(program.spec.grid.n_chars) * char_pitch
+        if 0.62 * pw <= s3_body_w <= 0.88 * pw:
+            target_lr = pw - s3_body_w
+            cur_lr = max(m_in + m_out, 1.0)
+            ratio_in = max(0.38, min(0.65, m_in / cur_lr))
+            m_in = target_lr * ratio_in
+            m_out = target_lr * (1.0 - ratio_in)
+
     m_top = float(top_f) * ph if isinstance(top_f, (int, float)) else float(template.margin_top_bp or 64.0)
     m_bot = float(bot_f) * ph if isinstance(bot_f, (int, float)) else float(template.margin_bottom_bp or 56.0)
+
+    # Place header & footer at exact physical y measured on the whole-book scans (not hugging the body!)
+    if isinstance(hdr_bot_f, (int, float)) and 0.02 <= hdr_bot_f <= 0.14:
+        hdr_asc = max(12.0, m_top - float(hdr_bot_f) * ph)
+    else:
+        hdr_asc = max(12.0, min(28.0, m_top * 0.34))
+    if isinstance(ftr_top_f, (int, float)) and 0.86 <= ftr_top_f <= 0.98:
+        ftr_des = max(12.0, float(ftr_top_f) * ph - (ph - m_bot))
+    else:
+        ftr_des = max(12.0, min(28.0, m_bot * 0.34))
+
     return _clamp_page_geometry(
         PageGeometrySpec(
             margin_inner_pt=m_in,
             margin_outer_pt=m_out,
             margin_top_pt=m_top,
             margin_bottom_pt=m_bot,
-            header_ascent_pt=max(10.0, min(26.0, m_top * 0.28)),
-            footer_descent_pt=max(10.0, min(24.0, m_bot * 0.28)),
+            header_ascent_pt=hdr_asc,
+            footer_descent_pt=ftr_des,
         ),
         pw,
         ph,
@@ -1224,11 +1298,13 @@ def infer_book_hierarchy_spec(
             2, (int(geom.get("pages_analyzed", 1)) + 1) // 2
         )
 
-    default_pg = _book_default_page_geometry(template, geom)
+    has_slanted_ineq = _detect_slanted_inequalities(program)
+    default_pg = _book_default_page_geometry(template, geom, program=program)
 
     default_spec = BookHierarchySpec(
         period_style=period_style,
         period_char=period_char,  # type: ignore[arg-type]
+        ineq_style="slanted" if has_slanted_ineq else "flat",
         bold_vector_style=inferred_fonts.math_bold_vector_style,  # type: ignore[arg-type]
         page_geometry=default_pg,
         header=HeaderMasterSpec(
@@ -1315,6 +1391,8 @@ def infer_book_hierarchy_spec(
         '  "body_justify": true,\n'
         '  "body_leading_scale": 1.0,\n'
         '  "paragraph_gap_em": 0.0,\n'
+        '  "ineq_style": "slanted|flat",\n'
+        '  "figure_caption_bold": false,\n'
         '  "page_geometry": {\n'
         f'    "margin_inner_pt": {default_pg.margin_inner_pt:.1f},\n'
         f'    "margin_outer_pt": {default_pg.margin_outer_pt:.1f},\n'
@@ -1330,7 +1408,7 @@ def infer_book_hierarchy_spec(
         '    "even_align": "left|center|right|split",\n'
         '    "rule_style": "none|full_below|flanking_short|double_below|box_frame",\n'
         '    "font_role": "body|heading",\n'
-        '    "size_pt": 9.0\n'
+        '    "size_pt": 8.0\n'
         "  },\n"
         '  "footer": {\n'
         '    "present": false,\n'
@@ -1356,11 +1434,15 @@ def infer_book_hierarchy_spec(
         '  "notes": "<1-2 concise sentences summarizing key cross-page layout patterns>"\n'
         "}\n"
         "IMPORTANT:\n"
-        "- Set ONE visually balanced book-wide `page_geometry` (applied identically to EVERY page with odd/even `margin_inner_pt` <-> `margin_outer_pt` mirroring) and comfortable `body_leading_scale` (typically 0.92-1.15).\n"
+        "- Set ONE visually balanced book-wide `page_geometry` (applied identically to EVERY page with odd/even `margin_inner_pt` <-> `margin_outer_pt` mirroring; keep `header_ascent_pt` & `footer_descent_pt` close to the measured reference so headers sit high near the top edge and folios sit low near the bottom edge!).\n"
+        "- Inspect Image 2 (zoomed headers) carefully for `header.font_role` & `header.size_pt`: Chinese textbooks and monographs ALMOST ALWAYS use light Songti (`font_role: \"body\"`, `size_pt: 8.0`) — ONLY choose `\"heading\"` if the running header is genuinely heavy bold sans-serif Heiti!\n"
         "- Pay close attention to ALIGNMENT & INDENTATION across Image 1 & Image 3: check whether `h1`/`h2`/`h3` headings are CENTERED (`align: \"center\"`), 2em-INDENTED (`align: \"left\", indent_em: 2.0`, common for Chinese `三、...` / `（一）...`), or FLUSH-LEFT (`align: \"left\", indent_em: 0.0`); also check `theorem_inline.indent_em` (`2.0` if theorems start indented like Chinese textbooks, `0.0` if flush-left) and `exercise_block.indent_em` (`2.0` if numbered exercises start indented, `0.0` if flush-left)!\n"
         "- Honor the pixel-verified header `rule_style` (`flanking_short` means thin lines on the LEFT and RIGHT of the header text on the SAME baseline; `full_below` means a single continuous rule UNDERNEATH the text; `none` means no rule!).\n"
         "- Honor true PRINTED ODD vs PRINTED EVEN alignment! If only PRINTED ODD pages are sampled and they are right-aligned (outer margin), mirror EVEN to `left`!\n"
         "- Look at whether example blocks (`1.41 例`, `3.80 例`) have thin full-width horizontal rules above and below (`has_top_rule: true, has_bottom_rule: true`).\n"
+        "- Inspect math inequalities on Image 1 & Image 3 for `ineq_style`: Chinese GB math/science textbooks use slanted `⩽`/`⩾` (`\"slanted\"`), while Western/US/horizontal-bar textbooks use flat `≤`/`≥` (`\"flat\"`)!\n"
+        "- Inspect figure captions (`图 3-2`, `图 6-13`) for `figure_caption_bold`: set `true` if figure captions are printed in bold Heiti (common in monographs), `false` if printed in light Songti (common in math textbooks)!\n"
+        "- Keep `body_leading_scale` at `1.0` (exact line pitch is ALREADY optically measured from the scan; do NOT inflate it!).\n"
         "- Look at whether proof ends have a SOLID black square (`solid_square`), hollow square, or none."
     )
     raw = call_mllm_vision(prompt, imgs, vlm_config, max_tokens=1800, temperature=0.0)
@@ -1374,6 +1456,7 @@ def infer_book_hierarchy_spec(
         # Always enforce objectively pixel-measured physical facts!
         data["period_style"] = period_style
         data["period_char"] = period_char
+        data["ineq_style"] = "slanted" if (has_slanted_ineq or data.get("ineq_style") == "slanted") else "flat"
         data["bold_vector_style"] = inferred_fonts.math_bold_vector_style
         if isinstance(data.get("footnote"), dict):
             data["footnote"]["marker_style"] = (
@@ -1629,7 +1712,7 @@ def _calibrate_global_hierarchy_across_pages(
             if k not in allowed or v is None:
                 continue
             if k == "body_leading_scale":
-                fv = max(0.82, min(1.25, float(v)))
+                fv = max(0.90, min(1.06, float(v)))
                 cur[k] = fv
                 changed[k] = fv
             elif isinstance(v, dict) and isinstance(cur.get(k), dict):
@@ -1976,7 +2059,11 @@ def run_hierarchical_vlm_harness(
         rnd: int,
         allow_micro_fit: bool = False,
     ) -> tuple[str | None, str | None, TypstCompileResult | None, int]:
-        cand_body, violations, s_err = enforce_page_hierarchy_constraints(cand_raw, period_char=spec.period_char)
+        cand_body, violations, s_err = enforce_page_hierarchy_constraints(
+            cand_raw,
+            period_char=spec.period_char,
+            slanted_ineq=(spec.ineq_style == "slanted"),
+        )
         if s_err or not cand_body:
             _append_trace(trace_file, {"stage": "page_rejected", "page": st["pnum"], "round": rnd, "error": s_err})
             return None, None, None, violations
@@ -2076,7 +2163,11 @@ def run_hierarchical_vlm_harness(
                     fixed = call_mllm_vision(fix_p, [], vlm_config, max_tokens=4096, temperature=0.0)
                     if not fixed:
                         return None, None, None, violations
-                    cand_body, v_fix, s_err = enforce_page_hierarchy_constraints(fixed, period_char=spec.period_char)
+                    cand_body, v_fix, s_err = enforce_page_hierarchy_constraints(
+                        fixed,
+                        period_char=spec.period_char,
+                        slanted_ineq=(spec.ineq_style == "slanted"),
+                    )
                     violations += v_fix
                     if s_err or not cand_body:
                         return None, None, None, violations
@@ -2176,11 +2267,11 @@ def run_hierarchical_vlm_harness(
             "  A. Classify EVERY block into its exact book-wide hierarchy macro (`#h1`, `#h2`, `#h3`, `#theorem-box`, `#theorem-inline`, `#example-block`, `#lead`, `#indent-quote`, `#quote-box`, `#callout-box`, `#table-block`, `#exercise-block`, `#qed`, `#fn`, `#uwave`).\n"
             "  B. STRICT HORIZONTAL ALIGNMENT & INDENTATION (honor BOTH the scan AND the `[CENTER]`/`[FLUSH-LEFT]`/`[INDENT+2em]`/`[RIGHT]` tags below!):\n"
             "     - ANY `[CENTER]` heading/exercise title (e.g. `习 题 6-2`, `第一章`, `第一节`) -> MUST pass `align: center` (e.g. `#h2(align: center)[习 题 6-2]`)! Centered standalone lines/source notes -> `#center-line[...]` or `#block-figure(..., note: [资料来源：...])`!\n"
-            "     - ANY `[INDENT+2em]` subheading (e.g. `三、平面曲线的弧长`, `三、扩军任务的分配`, `（一）...`) -> MUST be left-aligned with 2em indent (`#h3[...]` or `#h2(align: left, indent: 2em)[...]`), NEVER centered!\n"
-            "     - ANY page-top continuation line from the previous page (`[FLUSH-LEFT]`, including inside `#indent-quote[#noindent[...] ...]`) AND ANY post-equation continuation line (`于是所求弧长为`, `给出，其中...`, `从而所求的弧长为`, `因此，所求弧长为`) -> MUST wrap in `#noindent[...]` so it sits FLUSH-LEFT (0pt), NEVER wrongly indented 2em!\n"
-            "     - Normal new paragraphs, `例 N`, `解`, and indented theorems (`[INDENT+2em]`) -> keep natural 2em indentation (NEVER add `#noindent` to an indented paragraph; ONLY write `\\*` if the scan actually prints an asterisk `*`!).\n"
-            "  C. Determine EXACT RELATIVE SPATIAL TOPOLOGY: where every figure, table, or sidebar box sits relative to text (`#wrap-box`, `#side-figure`, `#figure-row`, `#eq-tag`, `#two-col`/`#three-col`/`#multi-col`).\n"
-            "  D. Transcribe 100% of text, formulas, matrices, determinants, subscripts, optional `*` prefixes (`\\*定理 4`), and footnotes accurately (fix OCR typos you see in the scan!).\n\n"
+            "     - ANY `[INDENT+2em]` subheading (e.g. `三、平面曲线的弧长`, `三、扩军任务的分配`, `（一）任务的逐级扩大`) -> MUST be left-aligned with 2em indent (`#h3(indent: 2em)[...]` or `#h2(align: left, indent: 2em)[...]`), NEVER flush-left or centered!\n"
+            "     - ANY page-top continuation line from the previous page (`[FLUSH-LEFT]`, including inside `#indent-quote[#noindent[...] ...]`) AND ANY post-equation continuation line (`于是所求弧长为`, `给出，其中...`, `从而所求的弧长为`, `因此，所求弧长为`) -> wrap the ENTIRE continuous paragraph in ONE `#noindent[...]` block so it sits FLUSH-LEFT (0pt)! CRITICAL: MERGE consecutive wrapped physical lines of the SAME paragraph into ONE flowing paragraph — NEVER put `#noindent[...]` separately on every wrapped physical line!\n"
+            "     - Normal new paragraphs, `例 N`, `解`, and indented theorems (`[INDENT+2em]`) -> keep natural 2em indentation (NEVER add `#noindent` to an indented paragraph; NEVER invent a leading `\\*` unless an actual `*` is visibly printed on the scan!).\n"
+            "  C. Determine EXACT 1:1 SPATIAL TOPOLOGY & FIGURE SIZES: ALWAYS pass the EXACT physical `width: <bw>pt` from `[VECTOR FIGURE #...]` into `#figure-row`, `#side-figure`, and `#block-figure` so every figure matches its original printed millimeter size 1:1 (NEVER shrink figures to tiny 50% thumbnails!). Use `#wrap-box`, `#eq-tag` (ONLY when an equation actually has a right-side tag like `(1)`!), `#two-col`/`#three-col` where present.\n"
+            "  D. Transcribe 100% of text, formulas, arc accents (`$arc(A B)$`, `$arc(M_(i-1) M_i)$`), upright differentials (`dif x`, `dif y`, `dif t`, `dif s`, `dif theta` — NEVER italic `d x` or `d s`!), matrices, determinants, subscripts, exact folio digits (preserve leading zeros like `094`, `097`, `098`!), and footnotes accurately (fix OCR typos you see in the scan! NEVER copy decorative header logo OCR garbles like `当代` into `#page-header[...]`; preserve wide spacing in centered titles like `习#h(0.6em)题#h(0.8em)6-2`!).\n\n"
             f"Book Spec Summary: header={spec.header.model_dump()}, footer={spec.footer.model_dump()}, "
             f"qed={spec.proof_block.qed_style}, example_rules=({spec.example_block.has_top_rule}, {spec.example_block.has_bottom_rule}).\n"
             f"{bold_vec_hint}\n{period_hint}\n{hdr_presence_note}{fig_note}{tbl_note}\n"
@@ -2265,7 +2356,7 @@ def run_hierarchical_vlm_harness(
                 "Inspect the attached CLEAN side-by-side comparison: LEFT = Original Scan, RIGHT = Your Current Render.\n"
                 "DO NOT try to micro-hack spacing! Check strictly these 4 RELATIONAL & STRUCTURAL QUESTIONS:\n"
                 "  1. HORIZONTAL ALIGNMENT & INDENTATION (CENTER vs FLUSH-LEFT vs 2em-INDENT — CHECK LINE BY LINE!): Is ANY centered heading/exercise title (like `习 题 6-2`) or centered figure source note (`资料来源：...`) wrongly left-aligned? Fix with `#h2(align: center)[...]` or `#block-figure(..., note: [...])` or `#center-line[...]`! Conversely, is ANY left-indented subheading (like `三、平面曲线的弧长`) wrongly centered? Fix with `#h2(align: left, indent: 2em)[...]` or `#h3[...]`! Is ANY page-top continuation line (including first line inside `#indent-quote`) or post-equation continuation line (`于是所求弧长为`, `给出，其中...`, `从而所求的弧长为`, `因此，所求弧长为`) wrongly indented 2em when it sits FLUSH-LEFT on the scan? Fix with `#noindent[...]`! Check that 2x2 quad figures use TWO 2-item `#figure-row` rows rather than a cramped 1x4 row!\n"
-                "  2. WHERE EVERY WORD SITS & RELATIVE POSITION OF FIGURES/TABLES: If there is a sidebar box (`#wrap-box`) or side figure (`#side-figure`), check exact wrap-back `below: [...]` and figure side/width %. For footnotes (`#fn[...]`), check each `#fn[...]` is INLINE right where the marker belongs (replacing literal `①`–`⑧`). Check right-aligned `#eq-tag`, `#two-col`/`#three-col`, and odd/even header & folio alignment.\n"
+                "  2. EXACT 1:1 FIGURE SIZE & RELATIVE POSITION: Compare EVERY diagram's printed size on RIGHT vs LEFT — if a figure looks noticeably smaller than on the scan, pass its EXACT physical `width: <bw>pt` (e.g. `width: 133pt`) inside `#figure-row` / `#side-figure` / `#block-figure`! Verify `#wrap-box`, `#eq-tag`, `#two-col`/`#three-col`, and clean running header text (remove any logo OCR garble like `当代`!).\n"
                 "  3. HIERARCHY CONSISTENCY: Are unbordered indented Kaiti/secondary-font block quotations using `#indent-quote[...]` (NOT normal body or bordered box)? Does every theorem (including leading `\\*定理`), subheading, bold lead-in, wavy underline (`#uwave`), and exercise use the right locked `book_theme.typ` macro?\n"
                 "  4. CONTENT & MATH ACCURACY: Any typo, missing leading `\\*`, broken subscript/determinant/exponent, missing proof equation, baseline `dots` instead of centered `dots.c`, or missing `$` around `frac(...)`?\n\n"
                 + (
