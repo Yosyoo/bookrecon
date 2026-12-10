@@ -1200,7 +1200,7 @@ def _emit_native_table_items(
                 )
                 continue
 
-            # Vertical CJK stacked header (e.g. 19-col tables like `报了后悔的`, `村干部有意见`)
+            # Vertical CJK stacked header inside narrow multi-column table cells
             n_cjk = len(_RE_CJK.findall(txt))
             is_vert = n_cjk >= 2 and len(txt) >= 3 and cw <= base_sz * 2.4 and ch >= cw * 1.35
             if is_vert:

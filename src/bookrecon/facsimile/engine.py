@@ -280,7 +280,7 @@ def _proofread_lines_batch_mllm(
             f"{_PROOFREAD_RULES}\n\n"
             f"Current Line Drafts:\n{draft_list}\n\n"
             "CRITICAL: Keep EVERY line's exact start & end words from its scan crop (do NOT move words between lines!). "
-            "Fix missing spaces in English/numbers (e.g. `Chapter 4 · Convex Optimization`, `1.39 子空间`), fix OCR typos, wrap ALL math variables/formulas in `$...$`, "
+            "Fix missing spaces in English/numbers (e.g. `Chapter 1 · Introduction`, `1.2 Section`), fix OCR typos, wrap ALL math variables/formulas in `$...$`, "
             "and accurately mark bold/Heiti theorem lines (`font_role: \"heading\", bold: true`) vs Kaiti callout/analysis/quote lines (`font_role: \"secondary\", bold: false`).\n\n"
             "Return ONLY a JSON object mapping each line_id to its verified entry:\n"
             "{\n"

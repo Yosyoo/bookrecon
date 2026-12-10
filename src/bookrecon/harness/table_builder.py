@@ -564,33 +564,12 @@ def extract_complex_table_from_scan(
         )
     hint_block = ("\n".join(hint_lines) + "\n") if hint_lines else ""
 
-    prompt = (
-        "You are a Precision Table Structure Extractor reading a high-resolution crop of ONE single table from a scanned book.\n"
-        f"{hint_block}"
-        "Extract EVERY header row, EVERY data row, EVERY column, EVERY merged cell (`colspan`, `rowspan`), and EVERY number with 100% precision.\n\n"
-        "CRITICAL RULES FOR MULTI-LEVEL & VERTICAL-HEADER TABLES:\n"
-        "1. Follow the red numbered column ruler `1, 2, ..., N` along the top edge! Count EVERY leaf column from 1 through N — including narrow leftmost row-label columns and the rightmost `共计`/`合计` column!\n"
-        "2. For EVERY row (R1, R2, ... including multi-level merged header rows!), verify that `sum(colspan of cells in this row) + (columns occupied by active rowspans from earlier rows) == n_cols`!\n"
-        "   Double-check `rowspan` on header cells carefully: header cells MUST ONLY span the header rows (e.g. R1..R3 -> `rowspan: 3`), NEVER spilling into the first data row (R4)!\n"
-        "3. When a narrow column header stacks Chinese characters VERTICALLY top-to-bottom (e.g. `报/了/后/悔/的`, `压/（押）/送/来/的`, `被/斗/户/来/的`, `共/计`), read it top-to-bottom as a normal string (`\"报了后悔的\"`, `\"共计\"`) and set `\"vertical\": true`!\n"
-        "4. Preserve exact numbers, decimals, `%`, blank cells (`\"\"`), and row totals (`合计`/`总计`/`共计`). Read each data cell strictly aligned under its column number `1..N`!\n"
-        "5. Leave `\"note\"` as `\"\"` unless a complete short `资料来源：` / `注：` line sits cleanly inside this crop (NEVER put a partial/truncated paragraph in `note`!).\n"
-        "6. Check the outer borders (`full_grid`, `open_sides`, `booktabs`) and `body_h_rules` (`true` if horizontal lines separate data rows).\n\n"
-        "Return ONLY ONE strict JSON object with this exact schema:\n"
-        "{\n"
-        '  "caption": "表 X-Y ...",\n'
-        '  "note": "",\n'
-        f'  "n_cols": {cv_n_cols or 16},\n'
-        '  "n_header_rows": 3,\n'
-        f'  "table_style": "{cv_style or "full_grid"}",\n'
-        '  "body_h_rules": true,\n'
-        '  "col_weights": [1.0, ...],\n'
-        '  "rows": [\n'
-        '    [{"text": "", "colspan": 2, "rowspan": 3, "vertical": false, "align": "c"}, ...],\n'
-        "    ...\n"
-        "  ]\n"
-        "}\n"
-        "Return ONLY valid JSON (no markdown commentary)."
+    from .prompts import build_table_extract_prompt, build_table_repair_prompt
+
+    prompt = build_table_extract_prompt(
+        hint_block=hint_block,
+        cv_n_cols=cv_n_cols,
+        cv_style=cv_style,
     )
 
     raw = call_mllm_vision(prompt, [crop_bgr], vlm_config, max_tokens=4096, temperature=0.0)
@@ -625,14 +604,10 @@ def extract_complex_table_from_scan(
         )
 
     if not ok:
-        repair_prompt = (
-            "Your extracted table JSON failed deterministic 2D grid & physical gridline verification!\n"
-            "Exact mismatches:\n"
-            + "\n".join(f"  - {e}" for e in errs[:14])
-            + "\n\nRe-inspect the cropped table image carefully using the red numbered column ruler `1..N` along the top and row ruler `R1..M` on the left.\n"
-            f"Fix `n_cols`, `n_header_rows`, `colspan`, `rowspan`, and every row so ALL {cv_n_cols or spec.n_cols} columns and EVERY data row are 100% present and aligned!\n"
-            f"Previous JSON:\n```json\n{spec.model_dump_json()}\n```\n\n"
-            "Return ONLY the corrected complete JSON object."
+        repair_prompt = build_table_repair_prompt(
+            errs=errs,
+            target_cols=cv_n_cols or spec.n_cols,
+            prev_json=spec.model_dump_json(),
         )
         raw_fix = call_mllm_vision(repair_prompt, [crop_bgr], vlm_config, max_tokens=4096, temperature=0.0)
         fixed = _parse_table_json(raw_fix or "")

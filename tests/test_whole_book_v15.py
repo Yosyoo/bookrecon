@@ -509,3 +509,43 @@ def test_v15_2_cjk_punctuation_slanted_ineq_arc_and_gray_vector_shading(tmp_path
     assert gray_frac > 0.05, f"Expected smooth vector gray fill, got gray_frac={gray_frac:.4f}"
     assert black_frac > 0.01, f"Expected crisp black strokes over gray fill, got black_frac={black_frac:.4f}"
 
+
+def test_deterministic_blockquote_gating_and_paragraph_indentation_enforcement() -> None:
+    """Verify code deterministically strips illicit blockquotes & enforces measured 2em vs 0em indentation."""
+    from bookrecon.harness.hierarchical_vlm import enforce_page_hierarchy_constraints
+    from bookrecon.harness.prompts import build_theme_api_doc
+
+    assert "#blockquote" not in build_theme_api_doc(include_blockquote=False)
+    assert "#blockquote" in build_theme_api_doc(include_blockquote=True)
+
+    # Simulate a VLM page that wrongly wrapped body prose in `#indent-quote` and mis-applied `#noindent`
+    bad_typst = (
+        "#indent-quote[\n"
+        "  #noindent[第一段正常首行缩进正文测试内容。]\n\n"
+        "  #noindent[第二段也是正常首行缩进的正文。]\n"
+        "]\n\n"
+        "$ y = f(x) $\n\n"
+        "公式后的顶格续行漏掉了无缩进包装。\n\n"
+        "#noindent[新段落本该空两格却被错包了顶格。]\n"
+    )
+    truth = [
+        ("第一段正常首行缩进正文", "indent_2em"),
+        ("第二段也是正常首行缩进", "indent_2em"),
+        ("公式后的顶格续行漏掉了", "flush_0em"),
+        ("新段落本该空两格却被错", "indent_2em"),
+    ]
+    fixed, viol, err = enforce_page_hierarchy_constraints(
+        bad_typst,
+        period_char="。",
+        allow_blockquote=False,
+        par_indent_truth=truth,
+    )
+    assert err is None
+    assert viol >= 1
+    assert "#indent-quote" not in fixed and "#blockquote" not in fixed
+    assert "#noindent[第一段" not in fixed and "第一段正常首行缩进正文测试内容。" in fixed
+    assert "#noindent[第二段" not in fixed and "第二段也是正常首行缩进的正文。" in fixed
+    assert "#noindent[公式后的顶格续行漏掉了无缩进包装。]" in fixed
+    assert "#noindent[新段落本该空两格" not in fixed and "新段落本该空两格却被错包了顶格。" in fixed
+
+

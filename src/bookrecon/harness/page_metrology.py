@@ -858,12 +858,14 @@ def _build_page_reference_manifest(
     ]
     pitch_est = float(np.median(dys)) if dys else 1.55 * body_pt_est
 
-    # Identify sustained 2em-left-shifted blockquotes (e.g. Kaiti archival quotes):
+    # Identify sustained 2em-left-shifted blockquotes (e.g. Kaiti/Fangsong archival quotes):
     # A run of lines at `x0 >= body_x0 + 1.25em` is a blockquote ONLY when at least one line in the run
-    # reaches the right edge (`x1 >= body_x1 - 3.2em`) AND the very next wrapped line STAYS shifted at `>= 1.25em`
-    # (normal paragraphs ALWAYS wrap line 2 back to `body_x0`, and 1-line headings/theorems never reach right edge!).
+    # reaches the right edge MID-SENTENCE (not terminated by sentence-ending punctuation!) AND the very next
+    # wrapped line STAYS shifted at `>= 1.25em` (excluding bold lead-in items that happen to be 1 line long!).
     is_quote_line = [False] * len(parsed_lines)
     _fn_starts = ("①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩")
+    _sent_end = ("。", "．", ".", "！", "!", "？", "?", "：", ":")
+    _re_leadin = re.compile(r"^(?:例\s*\d+|解\b|证明\b|证\b|定理\b|引理\b|推论\b|注\b|\d{1,2}\.\s)")
     i = 0
     while i < len(parsed_lines):
         cur = parsed_lines[i]
@@ -900,9 +902,11 @@ def _build_page_reference_manifest(
             and 0.0 < (parsed_lines[j + 1]["y0"] - parsed_lines[j]["y0"]) <= 1.75 * pitch_est
         ):
             j -= 1
-        # Check if any line k in [i..j-1] wrapped from right edge into line k+1 STILL at >=1.25em
+        # Check if any line k in [i..j-1] wrapped MID-SENTENCE from right edge into line k+1 STILL at >=1.25em
         has_shifted_wrap = any(
             parsed_lines[k]["x1"] >= (body_x1 - 3.2 * body_pt_est)
+            and not parsed_lines[k]["txt"].rstrip().endswith(_sent_end)
+            and not _re_leadin.match(parsed_lines[k + 1]["txt"])
             and 0.0 < (parsed_lines[k + 1]["y0"] - parsed_lines[k]["y0"]) <= 1.75 * pitch_est
             for k in range(i, j)
         )
@@ -1009,6 +1013,28 @@ def _build_page_reference_manifest(
 
     ref_cjk = "".join(_RE_CJK.findall("".join(ref_texts)))
     return "\n".join(parts), ref_cjk, ref_lines
+
+
+def parse_manifest_paragraph_truth(manifest_txt: str) -> tuple[list[tuple[str, str]], bool]:
+    """Extract deterministic paragraph indentation truth `(cjk_prefix, 'indent_2em'|'flush_0em')` and `has_quote_blocks`."""
+    par_truth: list[tuple[str, str]] = []
+    has_quote_blocks = False
+    for ln in manifest_txt.splitlines():
+        if "[QUOTE-CONT]" in ln or "[QUOTE-NEW-PAR]" in ln:
+            has_quote_blocks = True
+            continue
+        m = re.search(r"\[(PAR-INDENT-2em|PAR-FLUSH-0em)\]\s+(.+)$", ln)
+        if not m:
+            continue
+        kind = "indent_2em" if m.group(1) == "PAR-INDENT-2em" else "flush_0em"
+        txt = m.group(2).strip()
+        # Exclude footnote lines (`①...`) so footnote text never collides with body prose matching
+        if txt.startswith(("①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩")):
+            continue
+        cjk = "".join(_RE_CJK.findall(txt))
+        if len(cjk) >= 3:
+            par_truth.append((cjk[:12], kind))
+    return par_truth, has_quote_blocks
 
 
 def _cjk_bigrams(s: str) -> Counter[str]:

@@ -873,7 +873,7 @@ def _strip_detached_bottom_caption(
 
     is_caption = bool(_RE_STANDALONE_FIG_CAPTION.match(joined))
     if not is_caption and caption_hint.strip():
-        # Match numeric figure tag (e.g. `6-17` inside `图 6-17`) if OCR dropped `图` on tiny font
+        # Match numeric figure tag (e.g. `N-M`) if OCR dropped the leading label on tiny font
         hint_nums = re.findall(r"\d+(?:[\-—–.]\d+)+", caption_hint)
         if hint_nums and any(hn in joined.replace(" ", "") for hn in hint_nums):
             is_caption = True
@@ -987,7 +987,7 @@ def reconstruct_vector_diagram(
     span = max(paper - ink, 35.0)
     dens = np.clip((paper - roi.astype(np.float32)) / span, 0.0, 1.0)
 
-    # Strip any detached bottom figure caption (`图 6-17`, `Fig. 2.1`) BEFORE contour tracing!
+    # Strip any detached bottom figure caption (`图 N-M`, `Fig. N.M`) BEFORE contour tracing!
     cap_y0_rel_px: float | None = None
     if caption_bbox_bp is not None and scale_pt_per_px > 0:
         cap_y0_rel_px = (float(caption_bbox_bp[1]) / scale_pt_per_px) - float(cy0)

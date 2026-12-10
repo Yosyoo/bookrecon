@@ -796,7 +796,7 @@ def _retrieve_latin_and_math_offline(
             x0, y0, x1, y1 = (float(v) for v in bb)
             if y0 < 0.095 * ph or y1 > 0.90 * ph:
                 continue
-            # Skip bold section / theorem / example headings (e.g. `1.39 子空间...`, `3.79 定义...`)
+            # Skip bold section / theorem / example headings (e.g. `1.2 ...`)
             if re.match(r"^\d+(?:\.\d+)+\s", txt):
                 continue
             lh = y1 - y0
@@ -957,41 +957,13 @@ def infer_book_font_palette_mllm(
                 stroke_clue = ""
             break
 
-    prompt = (
-        "You are a Master Typeface Forensic Analyst comparing REAL 300-DPI SCAN ROLE CROPS (top half of image) "
-        "against LIVE 20pt RENDERED CANDIDATE FONT SPECIMENS (bottom half of image).\n\n"
-        f"{stroke_clue}"
-        f"S4 pixel-domain glyph retrieval top body match hint: `{default_body}` (estimated tracking={s4_tracking:+.3f}em). "
-        "DO NOT blindly default to `FZShuSong-Z01` or `FZHei-B01`! Inspect EVERY 300-DPI scan crop directly against the candidate specimens below:\n"
-        "- Compare `SCAN: BODY PROSE` stroke thickness & ink weight carefully: `FZShuSong-Z01` is very thin/light (ALWAYS use `body_cjk_weight: \"regular\"` for standard book prose, NEVER `\"light\"` unless genuinely hairline); if the scan body Songti has noticeably fuller/darker strokes (like macOS `Songti SC` or `Source Han Serif CN`), pick the candidate whose visual blackness & stroke weight actually matches `SCAN: BODY PROSE`!\n"
-        "- Compare `SCAN: HEADING / TITLE` stroke weight carefully: note `FZHei-B01` only ships ONE thin/medium weight so `weight: \"bold\"` does NOT bold it, whereas `FandolHei` and `Source Han Sans CN` render TRUE heavy bold Heiti! Whenever `SCAN: HEADING / TITLE` (e.g. `例 11`, `三、...`) has thick solid black Heiti strokes, choose `Source Han Sans CN` or `FandolHei` (NOT `FZHei-B01`)!\n"
-        "- Inspect `SCAN: RUNNING HEADER` directly -> set `header_cjk_role`: `\"heading\"` if Heiti sans-serif, `\"body\"` if Songti serif, `\"fangsong\"` if Fangsong, `\"secondary\"` if Kaiti!\n"
-        "- Inspect `SCAN: FOOTNOTE / NOTE` directly -> set `footnote_cjk_role`: `\"fangsong\"` if slender tilted Fangsong (very common in Chinese humanities/social monographs!), `\"body\"` if Songti, `\"secondary\"` if Kaiti!\n"
-        "- Inspect `SCAN: FIG/TBL CAPTION` directly -> set `caption_cjk_role`: `\"heading\"` if Heiti (common for `图 6-13`, `表 3-1`, `图 3-2`!), `\"body\"` if Songti!\n"
-        "- Inspect `SCAN: SECONDARY / QUOTE` directly -> set `quote_cjk_role`: `\"secondary\"` if Kaiti, `\"fangsong\"` if Fangsong, `\"body\"` if Songti!\n"
-        "- Also inspect `SCAN: MATH FORMULA` and `SCAN: LATIN & NUMERALS` to distinguish Times (`TeX Gyre Termes`), Computer Modern (`NewComputerModern`), Palatino (`TeX Gyre Pagella`), Sans (`TeX Gyre Heros` / `Fira Math`), and solid bold upright vectors (`bold_upright`) vs double-struck blackboard (`blackboard`).\n\n"
-        f"Valid exact family names on disk:\n{json.dumps(avail_summary, ensure_ascii=False)}\n\n"
-        "Return ONLY a strict JSON object with these exact keys:\n"
-        "{\n"
-        '  "body_script_class": "songti|fangsong|sans_heiti|kaiti",\n'
-        '  "body_cjk_family": "<exact family from cjk_body matching body_script_class AND stroke weight>",\n'
-        '  "body_cjk_weight": "light|regular|medium",\n'
-        '  "heading_cjk_family": "<exact family from cjk_heading matching heading stroke weight>",\n'
-        '  "heading_cjk_weight": "regular|medium|semibold|bold|heavy",\n'
-        '  "secondary_cjk_family": "<exact family from cjk_secondary for Kaiti quotes>",\n'
-        '  "fangsong_family": "<exact fangsong family>",\n'
-        '  "header_cjk_role": "body|heading|secondary|fangsong",\n'
-        '  "footnote_cjk_role": "body|heading|secondary|fangsong",\n'
-        '  "caption_cjk_role": "body|heading|secondary|fangsong",\n'
-        '  "quote_cjk_role": "secondary|fangsong|body",\n'
-        '  "latin_serif_family": "<exact family from latin_serif>",\n'
-        '  "latin_sans_family": "<exact family from latin_sans>",\n'
-        '  "latin_mono_family": "<exact family from latin_mono>",\n'
-        '  "primary_latin_role": "serif|sans",\n'
-        '  "math_family": "<exact family from math>",\n'
-        '  "math_bold_vector_style": "bold_upright|blackboard",\n'
-        '  "reasoning": "<1-2 concise sentences citing specific visual glyph features observed across crops>"\n'
-        "}"
+    from ..harness.prompts import build_font_arbitration_prompt
+
+    prompt = build_font_arbitration_prompt(
+        stroke_clue=stroke_clue,
+        default_body=default_body,
+        s4_tracking=s4_tracking,
+        avail_summary=avail_summary,
     )
 
     raw = call_mllm_vision(prompt, [spec_bgr], vlm_config, max_tokens=700, temperature=0.0)
