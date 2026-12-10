@@ -958,7 +958,10 @@ def build_initial_facsimile_lines(
             ):
                 continue
             ch_bp = max(5.0, cy1 - cy0)
-            is_math = (ch_bp >= 1.55 * body_size_pt) or any(ch in ctxt for ch in ("=", "√", "∇", "ε", "μ", "∂", "/"))
+            is_math = (
+                (ch_bp >= 1.55 * body_size_pt)
+                or bool(re.search(r"(?:[=≤≥⩽⩾≠≈√∫∑∏∂∇±×⊕⊗]|\\(?:frac|sqrt|int|sum))", ctxt))
+            )
             items.append(
                 FacsimileLine(
                     line_id=f"L{idx_counter:02d}",

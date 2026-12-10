@@ -652,4 +652,68 @@ def test_onnx_line_font_manifest_gating_and_header_weight(tmp_path: Path) -> Non
         assert preds[2].script_class == "kaiti"
 
 
+def test_zero_overfit_generalization_and_vlm_local_feature_delegation() -> None:
+    """Verify anti-overfit fixes: safe math regexes, op() preservation, footer-only circled footnotes, and stylesheet derivation."""
+    from bookrecon.facsimile.residual_healer import _RE_MATH_FRAG_SIGNAL
+    from bookrecon.facsimile.stylesheet import build_book_stylesheet
+    from bookrecon.glyphs.font_catalog import InferredFontPalette
+    from bookrecon.harness.hierarchical_vlm import (
+        _auto_fix_unknown_math_var,
+        _detect_circled_footnotes,
+        enforce_page_hierarchy_constraints,
+    )
+    from bookrecon.typst_engine.compiler import _escape_typst_text
+
+    # 1. Math normalization must NOT break `sinX`/`minA` while still fixing `0inU_1`
+    cleaned, _, err = enforce_page_hierarchy_constraints("函数 $sinX + minA$ 与 $0inU_1$ 测试。", period_char="。")
+    assert err is None
+    assert "sinX" in cleaned and "minA" in cleaned and "0 in U_1" in cleaned
+
+    # 2. Unknown math operator fixer must emit `op("rank")` (NOT `r a n k`) and NOT turn `df` into `dif f`
+    assert _auto_fix_unknown_math_var("$rank(A) = 2$", "error: unknown variable: rank") == '$op("rank")(A) = 2$'
+    assert _auto_fix_unknown_math_var("$t = df - 1$", "error: unknown variable: df") == "$t = d f - 1$"
+    assert _auto_fix_unknown_math_var("$integral x dx$", "error: unknown variable: dx") == "$integral x dif x$"
+
+    # 3. Inline body prose `①②③` enumerations must NOT trigger circled-footnote detection or forced superscript
+    prog, tmpl = _make_minimal_book_context()
+    prog.content["pages"] = [
+        {
+            "page_number": 1,
+            "width_bp": 455.0,
+            "height_bp": 640.0,
+            "lines": [
+                {"text": "本段有两点：① 保持通用性；② 避免误伤正文列表。", "source_bbox_bp": [56.0, 180.0, 380.0, 192.0], "style_id": "body"},
+                {"text": "③ 第三点也在正文区中段。", "source_bbox_bp": [56.0, 210.0, 320.0, 222.0], "style_id": "body"},
+            ],
+        }
+    ]
+    assert _detect_circled_footnotes(prog) is False
+    assert "#super" not in _escape_typst_text("① 第一点；② 第二点")
+
+    # Footer-zone circled note DOES register as a footnote hint
+    prog.content["pages"][0]["lines"].append(
+        {"text": "① 页底真实脚注示例。", "source_bbox_bp": [56.0, 520.0, 240.0, 530.0], "style_id": "body"}
+    )
+    assert _detect_circled_footnotes(prog) is True
+
+    # 4. English prose lines without math operators must NOT be mistaken for math fragments
+    assert _RE_MATH_FRAG_SIGNAL.search("This chapter studies") is None
+    assert _RE_MATH_FRAG_SIGNAL.search("y = ax + b") is not None
+
+    # 5. BookStyleSheet derives role fonts from InferredFontPalette rather than hardcoded defaults
+    pal_inf = InferredFontPalette(
+        header_cjk_role="heading",
+        header_cjk_weight="bold",
+        footnote_cjk_role="fangsong",
+        caption_cjk_role="body",
+        quote_cjk_role="secondary",
+    )
+    ss = build_book_stylesheet(prog, tmpl, pal_inf, {})
+    assert ss.styles["header"].font_role == "heading" and ss.styles["header"].bold is True
+    assert ss.styles["footnote"].font_role == "fangsong"
+    assert ss.styles["caption"].font_role == "body" and ss.styles["caption"].bold is False
+    assert ss.styles["sidebar"].font_role == "secondary"
+
+
+
 

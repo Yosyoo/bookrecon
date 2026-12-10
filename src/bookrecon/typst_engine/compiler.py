@@ -35,18 +35,26 @@ class TypstCompileResult(BaseModel):
     page_images: list[str] = Field(default_factory=list)
 
 
-def _escape_typst_text(text: str, *, preserve_wide_gaps: bool = False) -> str:
+def _escape_typst_text(
+    text: str,
+    *,
+    preserve_wide_gaps: bool = False,
+    superscript_circled: bool = False,
+) -> str:
     """Escape plain prose text for Typst markup while mapping explicit wide gaps cleanly."""
     if preserve_wide_gaps and "  " in text:
         parts = re.split(r" {2,}", text)
-        return "#h(1em)".join(_escape_typst_text(p, preserve_wide_gaps=False) for p in parts)
+        return "#h(1em)".join(
+            _escape_typst_text(p, preserve_wide_gaps=False, superscript_circled=superscript_circled)
+            for p in parts
+        )
     out: list[str] = []
     for ch in text:
         if ch in r"\#*_$<>@[]~`":
             out.append("\\" + ch)
         elif ch == '"':
             out.append('\\"')
-        elif ch in _CIRCLED_SET:
+        elif superscript_circled and ch in _CIRCLED_SET:
             out.append(f"#super[{ch}];")
         else:
             out.append(ch)
@@ -71,7 +79,7 @@ def _format_rich_segment(
     palette: BookTypstPalette,
     *,
     preserve_wide_gaps: bool = False,
-    superscript_circled: bool = True,
+    superscript_circled: bool = False,
 ) -> str:
     """Emit Typst rich text supporting `\\uwave{...}`, inline `$...$`, and optional superscript notes."""
     parts: list[str] = []
@@ -79,11 +87,13 @@ def _format_rich_segment(
     for m in _RE_RICH_TOKEN.finditer(text):
         if m.start() > pos:
             seg = _normalize_cjk_parens(text[pos : m.start()])
-            if not superscript_circled:
-                seg_esc = "".join(("\\" + c if c in r"\#*_$<>@[]~`" else c) for c in seg)
-                parts.append(seg_esc)
-            else:
-                parts.append(_escape_typst_text(seg, preserve_wide_gaps=preserve_wide_gaps))
+            parts.append(
+                _escape_typst_text(
+                    seg,
+                    preserve_wide_gaps=preserve_wide_gaps,
+                    superscript_circled=superscript_circled,
+                )
+            )
         if m.group(1) is not None:
             inner = _format_rich_segment(
                 m.group(1),
@@ -100,11 +110,13 @@ def _format_rich_segment(
         pos = m.end()
     if pos < len(text):
         seg = _normalize_cjk_parens(text[pos:])
-        if not superscript_circled:
-            seg_esc = "".join(("\\" + c if c in r"\#*_$<>@[]~`" else c) for c in seg)
-            parts.append(seg_esc)
-        else:
-            parts.append(_escape_typst_text(seg, preserve_wide_gaps=preserve_wide_gaps))
+        parts.append(
+            _escape_typst_text(
+                seg,
+                preserve_wide_gaps=preserve_wide_gaps,
+                superscript_circled=superscript_circled,
+            )
+        )
     return "".join(parts)
 
 

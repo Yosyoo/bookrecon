@@ -1783,10 +1783,11 @@ def decode_page_array(
                 if best_cap is not None:
                     cap_bbox_fig = tuple(round(float(v), 2) for v in best_cap.source_bbox_bp)
                     # If side-by-side captions got merged by assemble_physical_lines via explicit_gaps, split!
-                    if best_cap.explicit_gaps and len(re.findall(r"图\s*\d", best_cap.text)) >= 2:
+                    _fig_cap_pat = r"(?:图|Fig\.?|Figure)\s*\d"
+                    if best_cap.explicit_gaps and len(re.findall(_fig_cap_pat, best_cap.text, flags=re.IGNORECASE)) >= 2:
                         parts_cap = [
                             p.strip()
-                            for p in re.split(r"(?=图\s*\d)", best_cap.text)
+                            for p in re.split(rf"(?={_fig_cap_pat})", best_cap.text, flags=re.IGNORECASE)
                             if p.strip()
                         ]
                         # Assign left part to left figure, right part to right figure

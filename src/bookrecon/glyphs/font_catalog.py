@@ -40,24 +40,56 @@ FontCategory = Literal[
     "math",
 ]
 
-_TEXLIVE_OTF_ROOTS = [
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/public/lm"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/public/lm-math"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/public/newcomputermodern"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/public/tex-gyre"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/public/tex-gyre-math"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/public/stix2-otf"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/public/libertinus-fonts"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/public/xits"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/public/fira"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/public/firamath"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/public/concmath-otf"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/public/garamond-math"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/adobe/sourceserif"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/adobe/sourcesans"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/adobe/sourcecodepro"),
-    Path("/usr/local/texlive/2026/texmf-dist/fonts/opentype/ibm/plex"),
-]
+_TEXLIVE_OTF_SUBDIRS = (
+    "public/lm",
+    "public/lm-math",
+    "public/newcomputermodern",
+    "public/tex-gyre",
+    "public/tex-gyre-math",
+    "public/stix2-otf",
+    "public/libertinus-fonts",
+    "public/xits",
+    "public/fira",
+    "public/firamath",
+    "public/concmath-otf",
+    "public/garamond-math",
+    "adobe/sourceserif",
+    "adobe/sourcesans",
+    "adobe/sourcecodepro",
+    "ibm/plex",
+)
+
+
+def _discover_texlive_otf_roots() -> list[Path]:
+    """Dynamically locate TeX Live & system OpenType font directories without hardcoding a year or OS."""
+    base_roots: list[Path] = []
+    tl_parent = Path("/usr/local/texlive")
+    if tl_parent.is_dir():
+        for yr in sorted(tl_parent.iterdir(), reverse=True):
+            cand = yr / "texmf-dist" / "fonts" / "opentype"
+            if cand.is_dir():
+                base_roots.append(cand)
+                break
+    for alt in (
+        Path("/Library/TeX/Root/texmf-dist/fonts/opentype"),
+        Path("/usr/share/texlive/texmf-dist/fonts/opentype"),
+        Path("/usr/share/texmf/fonts/opentype"),
+    ):
+        if alt.is_dir() and alt not in base_roots:
+            base_roots.append(alt)
+    out: list[Path] = []
+    for base in base_roots:
+        for rel in _TEXLIVE_OTF_SUBDIRS:
+            d = base / rel
+            if d.is_dir():
+                out.append(d)
+    for sys_otf in (Path("/usr/share/fonts/opentype"), Path("/usr/local/share/fonts")):
+        if sys_otf.is_dir():
+            out.append(sys_otf)
+    return out
+
+
+_TEXLIVE_OTF_ROOTS = _discover_texlive_otf_roots()
 
 # Clean curated Latin/Math publishing families to surface (avoids obscure Devanagari/Uncial noise)
 _LATIN_SERIF_FAMILIES = (
@@ -394,9 +426,9 @@ def _extract_role_crops_and_samples(
     """Extract clean native-resolution scan crops + short sample text for each universal visual role."""
     crops: list[tuple[str, np.ndarray]] = []
     samples: dict[str, str] = {
-        "cjk": "向量空间与历史文献的排版结构分析",
-        "latin": "Definition 3.78 Section 5.A (10, 20) 1945",
-        "math": "dim(U_1 + U_2) = integral_a^b frac(f(x), g(x)) dif x",
+        "cjk": "永和九年岁在癸丑暮春之初书版字形采样",
+        "latin": "The quick brown fox 0123456789 (A, B)",
+        "math": "f(x) = integral_a^b frac(p(t), q(t)) dif t",
     }
 
     body_cand: tuple[float, np.ndarray, str] | None = None
@@ -409,10 +441,11 @@ def _extract_role_crops_and_samples(
     math_cand: tuple[float, np.ndarray, str] | None = None
 
     _re_heading_txt = re.compile(
-        r"^(?:第[一二三四五六七八九十\d]+[章节篇]|[一二三四五六七八九十]+、|（[一二三四五六七八九十]）|例\s*\d+|定理|习\s*题)"
+        r"^(?:第[一二三四五六七八九十\d]+[章节篇]|[一二三四五六七八九十]+、|（[一二三四五六七八九十]）|"
+        r"例\s*\d+|定理|定义|命题|引理|推论|习\s*题|Chapter\s+\d|Section\s+\d|Theorem\s+\d|Definition\s+\d)"
     )
-    _re_caption_txt = re.compile(r"^(?:图|表|Fig\.?|Table)\s*\d")
-    _re_footnote_txt = re.compile(r"^(?:[①②③④⑤⑥⑦⑧⑨⑩]|资料来源|注[:：])")
+    _re_caption_txt = re.compile(r"^(?:图|表|Fig\.?|Figure|Table)\s*\d", re.IGNORECASE)
+    _re_footnote_txt = re.compile(r"^(?:[①②③④⑤⑥⑦⑧⑨⑩]|资料来源|数据来源|来源|出处|摘自|注[:：]|Source:|Note:)", re.IGNORECASE)
 
     for pg in program.content.get("pages", []):
         pnum = int(pg["page_number"])
@@ -682,19 +715,19 @@ def _render_candidate_specimen_sheet(
     lines.append('#v(5pt)\n=== CANDIDATE CJK HEADING (Heiti / Sans) ===')
     for fam in cjk_head_fams:
         tf = catalog.typst_name(fam)
-        lines.append(f'`{fam}`: #text(font: "{tf}", size: 16pt, weight: "bold")[{cjk_txt[:7]} 例1 证明]')
+        lines.append(f'`{fam}`: #text(font: "{tf}", size: 16pt, weight: "bold")[{cjk_txt[:7]} 标题样式]')
     lines.append('#v(5pt)\n=== CANDIDATE CJK SECONDARY (Kaiti / Fangsong) ===')
     for fam in cjk_sec_fams:
         tf = catalog.typst_name(fam)
-        lines.append(f'`{fam}`: #text(font: "{tf}", size: 16pt)[{cjk_txt[:8]} 注明：资料]')
+        lines.append(f'`{fam}`: #text(font: "{tf}", size: 16pt)[{cjk_txt[:8]} 引文注释]')
     lines.append('#v(5pt)\n=== CANDIDATE LATIN TEXT (Serif & Sans) ===')
     for fam in latin_fams:
         lines.append(f'`{fam}`: #text(font: "{fam}", size: 13pt)[{lat_txt[:28]}  0123456789 AbgQ]')
     lines.append('#v(5pt)\n=== CANDIDATE OPENTYPE MATH ===')
     for fam in math_fams:
         lines.append(
-            f'`{fam}`: #text(font: "{fam}", size: 13pt)[$f(x) = frac(phi\'(t), psi\'(t)), quad '
-            f'integral_a^b x^2 dif x, quad bold(upright(R))^2, quad RR^2, quad lambda_1 + dots.c + lambda_m$]'
+            f'`{fam}`: #text(font: "{fam}", size: 13pt)[$f(x) = frac(a + b, c), quad '
+            f'integral_0^1 x^2 dif x, quad bold(upright(R))^n, quad RR^n, quad alpha + dots.c + omega$]'
         )
 
     all_used = cjk_body_fams + cjk_head_fams + cjk_sec_fams + latin_fams + math_fams

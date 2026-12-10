@@ -46,7 +46,10 @@ _SHARED_VL_DIR: str = ""
 _RE_RAW_LATEX_LEAK = re.compile(
     r"\\(?:frac|sqrt|begin|end|left|right|quad|qquad|cdot|cdots|ldots|in|cup|cap|leq|geq|leqslant|geqslant|varepsilon|epsilon|mu|lambda|varphi|psi|oplus|int|sum|partial|nabla)\b"
 )
-_RE_GARBLED_MATH_OP = re.compile(r"(?:\+\+|⊕⊕|=[0-9]\s+[0-9]|EOHO|H['’]3)")
+_RE_GARBLED_MATH_OP = re.compile(r"(?:\+\+|⊕⊕|=[0-9]\s+[0-9])")
+_RE_MATH_FRAG_SIGNAL = re.compile(
+    r"(?:[=<>≤≥⩽⩾≠≈±×÷∑∏∫√∂∇∞∈∉⊂⊃∪∩→←⇒⇔⊕⊗^_\\$]|(?<![A-Za-z])[A-Za-z]\s*\([A-Za-z0-9,+\-\s]{1,12}\)|^[0-9\s.+\-*/()\[\]{}|,:;]+$)"
+)
 
 
 def get_shared_local_vl(model_dir: str | Path = "models/PaddleOCR-VL-1.6", cache_dir: str | Path = "results/vl-cache") -> LocalVL | None:
@@ -420,7 +423,7 @@ def heal_fragmented_math_clusters(
     """
     scan_ink_rf, ren_ink, red_only, blue_only = _compute_residual_masks(scan_gray, ren_gray, layers, pw_bp, ph_bp)
 
-    # Identify candidate short non-CJK fragments (potential numerator/denominator/cases pieces — NEVER mono code!)
+    # Identify candidate short math-like fragments (require actual math-syntax signal, NEVER plain prose!)
     frag_indices: list[int] = []
     frag_dious: dict[int, float] = {}
     for idx, ln in enumerate(lines):
@@ -431,6 +434,11 @@ def heal_fragmented_math_clusters(
         if re.search(r"[\u4e00-\u9fff]", ln.raw_text):
             continue
         if (ln.x1_bp - ln.x0_bp) > 0.52 * pw_bp:
+            continue
+        # Reject plain multi-word prose lines (e.g. English sentences/short tails) lacking math tokens
+        plain_words = re.findall(r"\b[A-Za-z]{4,}\b", ln.raw_text)
+        has_math_sig = bool(_RE_MATH_FRAG_SIGNAL.search(ln.raw_text)) or ln.kind == "display_math"
+        if not has_math_sig or (len(plain_words) >= 3 and "$" not in ln.raw_text and "\\" not in ln.raw_text):
             continue
         diou, _rf, _bf = _evaluate_line_pixel_fit(ln, scan_ink_rf, ren_ink, red_only, blue_only, pw_bp, ph_bp)
         frag_indices.append(idx)
@@ -879,11 +887,9 @@ def deduplicate_overlapping_lines(lines: list[FacsimileLine]) -> int:
 
 _RE_UNFORMATTED_MATH_LINE = re.compile(
     r"(?:"
-    r"\+\+|⊕|∈|∉|⊂|⊃|⊆|⊇|∪|∩|≤|≥|≠|≈|∞|∑|∏|∫|√|∂|∇|∀|∃|⇒|⇔|→|←|⋯|…"
-    r"|\b(?:dim|ker|im|det|tr|span|sin|cos|tan|lim|sup|inf|max|min|log|ln)\s*\("
-    r"|[A-Za-z][0-9]\s*[+\-=,)]"
-    r"|\b[RCNFZ]\s*[23n]\b"
-    r"|f['’]?\s*\([a-zA-Z0-9,\s+\-]+\)"
+    r"\+\+|⊕|∈|∉|⊂|⊃|⊆|⊇|∪|∩|≤|≥|⩽|⩾|≠|≈|∞|∑|∏|∫|√|∂|∇|∀|∃|⇒|⇔|→|←|⋯"
+    r"|\b(?:dim|ker|im|det|tr|span|rank|sin|cos|tan|lim|sup|inf|max|min|log|ln)\s*\("
+    r"|(?<![A-Za-z])[a-zA-Z]['’]?\s*\([a-zA-Z0-9,\s+\-]{1,16}\)\s*[=<>≤≥≠]"
     r"|\|\s*[a-zA-Z]\s*\|"
     r")"
 )
@@ -904,9 +910,8 @@ def promote_math_lines_via_local_vl(
 ) -> int:
     """Upstream Math-Line Direct VL Promotion (BEFORE initial render!).
 
-    Identifies prose/theorem lines that RapidOCR output WITHOUT `$...$` (e.g. `U1++Um`, `uj属于Uj`,
-    `R2`, `f(x)`, `∈`, `⊕`, `dim(...)`) and re-transcribes each clean single-row isolated crop via
-    local `PaddleOCR-VL-1.6("OCR:")` (SHA-256 cached!) so initial text ALREADY has clean `$...$` math!
+    Identifies prose/theorem lines that OCR emitted WITHOUT `$...$` math delimiters
+    and re-transcribes each isolated single-row crop via local `PaddleOCR-VL` (SHA-256 cached).
     """
     from .stylesheet import normalize_text_period_style
 

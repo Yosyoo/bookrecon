@@ -872,7 +872,11 @@ def _build_page_reference_manifest(
     is_quote_line = [False] * len(parsed_lines)
     _fn_starts = ("①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩")
     _sent_end = ("。", "．", ".", "！", "!", "？", "?", "：", ":")
-    _re_leadin = re.compile(r"^(?:例\s*\d+|解\b|证明\b|证\b|定理\b|引理\b|推论\b|注\b|\d{1,2}\.\s)")
+    _re_leadin = re.compile(
+        r"^(?:例\s*\d+|解\b|答\b|证明\b|证\b|定理\b|引理\b|推论\b|定义\b|命题\b|性质\b|注\b|评注\b|小结\b"
+        r"|Theorem\b|Lemma\b|Proposition\b|Definition\b|Corollary\b|Proof\b|Remark\b|Example\b|Solution\b"
+        r"|\d{1,2}\.\s)"
+    )
     i = 0
     while i < len(parsed_lines):
         cur = parsed_lines[i]
@@ -934,9 +938,12 @@ def _build_page_reference_manifest(
                     is_quote_line[k] = True
         i = max(i + 1, j + 1)
 
-    # Also detect unindented multi-line secondary-font (Kaiti/Fangsong) blockquotes directly from ONNX pixels!
-    _re_source_cap = re.compile(r"^(?:资料来源|数据来源|来源|注\s*[:：]|图\s*\d|表\s*\d)")
-    if line_fonts and body_script == "songti":
+    # Also detect unindented multi-line secondary-font (distinct from body_script) blockquotes via ONNX pixels!
+    _re_source_cap = re.compile(
+        r"^(?:资料来源|数据来源|来源|出处|摘自|注\s*[:：]|图\s*\d|表\s*\d|Source\s*:|Note\s*:|Fig\.?\s*\d|Figure\s*\d|Table\s*\d)",
+        re.IGNORECASE,
+    )
+    if line_fonts:
         k_run = 0
         while k_run < len(parsed_lines):
             pl_k = parsed_lines[k_run]
@@ -947,6 +954,7 @@ def _build_page_reference_manifest(
                 and not pl_k["txt"].startswith(_fn_starts)
                 and not _re_source_cap.match(pl_k["txt"])
                 and pl_k["onnx_script"] in ("kaiti", "fangsong")
+                and pl_k["onnx_script"] != body_script
                 and pl_k["onnx_conf"] >= 0.78
             ):
                 k_end = k_run
@@ -958,6 +966,7 @@ def _build_page_reference_manifest(
                         and not nxt_k["txt"].startswith(_fn_starts)
                         and not _re_source_cap.match(nxt_k["txt"])
                         and nxt_k["onnx_script"] in ("kaiti", "fangsong")
+                        and nxt_k["onnx_script"] != body_script
                         and nxt_k["onnx_conf"] >= 0.72
                         and 0.0 < (nxt_k["y0"] - parsed_lines[k_end]["y0"]) <= 2.0 * pitch_est
                     ):

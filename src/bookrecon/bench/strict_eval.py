@@ -47,8 +47,7 @@ _RE_RAW_LATEX_LEAK = re.compile(
 _RE_GARBLED_MATH = re.compile(
     r"(?:[A-Za-z0-9]\+\+[A-Za-z0-9])|"
     r"(?:[A-Za-z0-9]⊕⊕[A-Za-z0-9])|"
-    r"(?:[A-Za-z0-9]\s*属于\s*[A-Za-z])|"
-    r"(?:H['’]\s*3\s*=)"
+    r"(?:[A-Za-z0-9]==[A-Za-z0-9])"
 )
 _RE_CJK_SENT_PERIOD = re.compile(r"[\u4e00-\u9fff）)】」』》”’]([。．\.])")
 _CJK_FULLWIDTH_PUNCT = frozenset("，。．、；：？！“”‘’（）【】《》「」『』—…")

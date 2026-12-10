@@ -18,17 +18,21 @@ from ..util import file_hash, write_json
 from .atlas import GlyphAtlas, _is_cjk_ideograph
 
 # Core Simplified Chinese GB2312 ideographs (automatically excludes Japanese/Korean/Big5-only faces)
-_PROBE_CJK = "的一是不了在人有我这为国华农军实经学顾虑"
+_PROBE_CJK = "的一是不了在人有我这为中大国经学文理书版"
 
 _PROJECT_FONTS_DIR = Path(__file__).resolve().parents[3] / "fonts"
 
 _DEFAULT_FONT_PATHS = [
     _PROJECT_FONTS_DIR,
     Path.home() / "Library/Fonts",
+    Path.home() / ".local/share/fonts",
     Path("/Library/Fonts"),
+    Path("/usr/share/fonts"),
+    Path("/usr/local/share/fonts"),
     Path("/Library/TeX/Root/texmf-dist/fonts/opentype/public/fandol"),
     Path("/Library/TeX/Root/texmf-dist/fonts/truetype/public/lxgw-fonts"),
     Path("/Library/TeX/Root/texmf-dist/fonts/truetype/public/arphic-ttf"),
+    Path("/usr/share/texlive/texmf-dist/fonts/opentype/public/fandol"),
     Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
     Path("/System/Library/Fonts/Supplemental/Kaiti.ttc"),
     Path("/System/Library/Fonts/Supplemental/Fangsong.ttc"),

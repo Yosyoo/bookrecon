@@ -339,12 +339,20 @@ def _font_role_var(role: FontRole) -> str:
 
 
 def _detect_circled_footnotes(program: BookProgram) -> bool:
+    """Detect circled footnote markers ONLY when they appear in the bottom footnote zone or footnote role."""
     hits = 0
     for pg in program.content.get("pages", []):
+        ph = float(pg.get("height_bp", 600.0) or 600.0)
         for ln in pg.get("lines", []) or []:
-            if re.search(r"[①②③④⑤⑥⑦⑧⑨⑩]", str(ln.get("text", ""))):
+            txt = str(ln.get("text", "")).strip()
+            if not txt or not re.match(r"^[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]", txt):
+                continue
+            role = str(ln.get("style_id", "body"))
+            sb = ln.get("source_bbox_bp")
+            in_bottom_zone = bool(sb and len(sb) == 4 and float(sb[1]) >= 0.70 * ph)
+            if in_bottom_zone or role in ("footnote", "secondary_1"):
                 hits += 1
-    return hits >= 2
+    return hits >= 1
 
 
 def _detect_slanted_inequalities(program: BookProgram) -> bool:
@@ -927,9 +935,14 @@ def _fix_math_and_bare_frac(src: str, *, slanted_ineq: bool = False) -> str:
             r"\1dots.c\2",
             inner,
         )
-        # Handle `0inU_1`, `0in U_1`, `0 inU_1`, `xinV`
-        inner = re.sub(r"(?<![A-Za-z])([0-9A-Za-z])\s*in([A-Z])", r"\1 in \2", inner)
-        inner = re.sub(r"(?<![A-Za-z])([0-9A-Za-z])in\s+([A-Z])", r"\1 in \2", inner)
+        # Handle OCR-glued membership notation (`0inU_1`, `0in U_1`, `x inU_1`, `xin V`) without breaking
+        # standard functions/words like `sinX`, `minA`, `binX`, `dimV`!
+        _no_in_word = r"(?!(?:sin|min|bin|lin|pin|tin|win|fin|gin|hin|kin|din|dim))"
+        inner = re.sub(r"(?<![A-Za-z])([0-9])\s*in([A-Z])", r"\1 in \2", inner)
+        inner = re.sub(r"(?<![A-Za-z])([0-9])in\s+([A-Z])", r"\1 in \2", inner)
+        inner = re.sub(r"(?<![A-Za-z])([A-Za-z])\s+in([A-Z])", r"\1 in \2", inner)
+        inner = re.sub(rf"(?<![A-Za-z]){_no_in_word}([a-z])in\s+([A-Z])", r"\1 in \2", inner)
+        inner = re.sub(rf"(?<![A-Za-z]){_no_in_word}([a-z])in([A-Z])", r"\1 in \2", inner)
         inner = re.sub(r'"in"', " in ", inner)
         return inner
 
@@ -1383,9 +1396,20 @@ def _auto_fix_unknown_math_var(typst_src: str, err_msg: str) -> str | None:
     if not m_var:
         return None
     ident = m_var.group(1)
+    _common_math_ops = {
+        "rank", "diag", "span", "sgn", "sign", "tr", "trace", "ker", "im", "img",
+        "hom", "Hom", "End", "Aut", "Gal", "Spec", "proj", "grad", "div", "curl", "rot",
+        "supp", "diam", "dist", "vol", "area", "var", "Var", "Cov", "cov", "corr",
+        "argmax", "argmin", "ess", "lcm", "gcd", "mod", "ord", "deg", "Re", "Im",
+        "sech", "csch", "arccot", "arcsec", "arccsc", "arsinh", "arcosh", "artanh",
+        "adj", "codim", "coker", "Id", "Res", "conv", "aff",
+    }
+    _std_differentials = {"dx", "dy", "dz", "dt", "du", "dv", "ds", "dr", "dw"}
     if ident in _LATEX_BARE_MATH_ALIASES:
         repl = _LATEX_BARE_MATH_ALIASES[ident]
-    elif len(ident) == 2 and ident[0] == "d" and ident[1].islower():
+    elif ident in _common_math_ops:
+        repl = f'op("{ident}")'
+    elif ident in _std_differentials:
         repl = f"dif {ident[1]}"
     else:
         repl = " ".join(ident)
@@ -1654,10 +1678,10 @@ def infer_book_hierarchy_spec(
                 data["table_block"]["caption_font_role"] = inferred_fonts.caption_cjk_role
             if isinstance(data.get("indent_quote"), dict):
                 data["indent_quote"]["font_role"] = inferred_fonts.quote_cjk_role
-        if isinstance(data.get("footnote"), dict):
-            data["footnote"]["marker_style"] = (
-                "circled" if has_circled_fn else data["footnote"].get("marker_style", "arabic")
-            )
+        # Footnote marker style is a local typographic feature judged visually by the VLM
+        # (never force-overridden from body-text occurrences of ①②③); only fall back if missing.
+        if isinstance(data.get("footnote"), dict) and data["footnote"].get("marker_style") not in ("circled", "arabic"):
+            data["footnote"]["marker_style"] = "circled" if has_circled_fn else "arabic"
         if isinstance(data.get("header"), dict):
             if float(geom.get("header_rule_confidence", 0.0)) >= 0.80:
                 data["header"]["rule_style"] = hdr_rule_default
@@ -1680,10 +1704,8 @@ def infer_book_hierarchy_spec(
                     data["footer"]["even_align"] = "left"
             if ftr_dec_default in ("dots", "dashes", "brackets"):
                 data["footer"]["decoration"] = ftr_dec_default
-        if isinstance(data.get("example_block"), dict) and has_body_dividers:
-            # Objectively detected recurring full-width open horizontal rules in body -> enable top/bottom example rules!
-            data["example_block"]["has_top_rule"] = True
-            data["example_block"]["has_bottom_rule"] = True
+        # Note: whether body horizontal rules belong to `#example-block` (vs tables/section dividers/footnotes)
+        # is a semantic visual decision left to the VLM in Stage 1 / Stage 3A — NEVER hard-overwritten here.
         spec = BookHierarchySpec.model_validate(data)
         spec = spec.model_copy(
             update={

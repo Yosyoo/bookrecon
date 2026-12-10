@@ -294,22 +294,27 @@ def infer_line_fonts_analysis_by_synthesis(
         opt_states[c_i - 1] = int(back[c_i, opt_states[c_i]])
 
     # L4 Stylesheet discipline on `body` lines:
-    #   1) Suppress any non-body island AFTER the first 6 CJK chars (mid-line prose NEVER randomly changes font!),
-    #      EXCEPT when the ENTIRE line unambiguously switches (e.g. whole-line `theorem_head` or `sidebar` Kaiti)!
+    # Suppress isolated 1-char font flickers while preserving genuine multi-char inline emphasis/runs
+    # (whether lead-in labels or mid-line emphasized terms/quotes) when backed by a clear score margin!
     all_same = all(s == opt_states[0] for s in opt_states)
     body_idx = next((s.idx for s in states if s.role == "body"), 0)
     if not all_same:
-        # Only allow an inline lead-in switch (e.g. `证明`, `例1`, `解`, `【要点提示】`, `使用注意：`) within chars 0..6!
-        # Find where the lead-in prefix ends (first transition back to body, or max 6 chars)
-        lead_end = 0
-        if opt_states[0] != body_idx:
-            for c_i in range(min(7, n_c)):
-                if opt_states[c_i] == opt_states[0]:
-                    lead_end = c_i + 1
-                else:
-                    break
-        for c_i in range(lead_end, n_c):
-            opt_states[c_i] = body_idx
+        c_i = 0
+        while c_i < n_c:
+            st = opt_states[c_i]
+            c_j = c_i
+            while c_j + 1 < n_c and opt_states[c_j + 1] == st:
+                c_j += 1
+            run_len = c_j - c_i + 1
+            if st != body_idx:
+                mean_margin = float(np.mean(unary[c_i : c_j + 1, st] - unary[c_i : c_j + 1, body_idx]))
+                # Allow 1-char switch only at line start (e.g. single-char lead-in) with strong margin;
+                # allow mid-line switches when >= 2 consecutive chars clearly beat body by >= 0.04.
+                keep_run = (c_i == 0 and mean_margin >= 0.03) or (run_len >= 2 and mean_margin >= 0.04)
+                if not keep_run:
+                    for k_r in range(c_i, c_j + 1):
+                        opt_states[k_r] = body_idx
+            c_i = c_j + 1
     elif opt_states[0] != body_idx:
         # Require a clear margin (>= +0.035 mean score over `body`) before promoting an entire prose line!
         mean_win = float(np.mean(unary[:, opt_states[0]]))

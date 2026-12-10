@@ -243,16 +243,33 @@ def build_book_stylesheet(
     body_pt = snap_discrete_size_pt(raw_body_pt)
     body_lead = round(float(template.body_leading_pt or body_pt * 1.55), 2)
 
-    h1_raw = max(body_pt + 2.5, float(template.heading_size_pt or body_pt + 3.0))
-    h1_pt = snap_discrete_size_pt(h1_raw)
-    h2_pt = snap_discrete_size_pt(max(body_pt + 1.0, min(h1_pt - 1.0, body_pt * 1.14)))
-    sidebar_pt = snap_discrete_size_pt(max(8.0, body_pt - 1.5))
-    footnote_pt = snap_discrete_size_pt(max(7.5, body_pt - 2.0))
-    header_pt = snap_discrete_size_pt(max(7.5, body_pt - 1.5))
-    caption_pt = snap_discrete_size_pt(max(8.0, body_pt - 1.0))
-    mono_pt = snap_discrete_size_pt(max(7.5, body_pt - 1.5))
+    # Derive role sizes from measured `program.spec.styles` when present, falling back cleanly to proportional ratios
+    measured_styles = getattr(program.spec, "styles", {}) or {}
+
+    def _measured_size(keys: tuple[str, ...], fallback_pt: float) -> float:
+        for k in keys:
+            st = measured_styles.get(k)
+            if st is not None and float(getattr(st, "size_pt", 0.0) or 0.0) >= 6.0:
+                return snap_discrete_size_pt(float(st.size_pt))
+        return snap_discrete_size_pt(fallback_pt)
+
+    h1_raw = max(body_pt + 2.5, float(template.heading_size_pt or body_pt * 1.32))
+    h1_pt = _measured_size(("chapter", "h1", "heading_1", "heading"), h1_raw)
+    h2_pt = _measured_size(("section", "h2", "heading_2"), max(body_pt + 1.0, min(h1_pt - 1.0, body_pt * 1.14)))
+    sidebar_pt = _measured_size(("quote", "sidebar", "secondary_2"), max(8.0, body_pt * 0.88))
+    footnote_pt = _measured_size(("footnote", "secondary_1"), max(7.5, body_pt * 0.82))
+    header_pt = _measured_size(("header",), max(7.5, body_pt * 0.82))
+    caption_pt = _measured_size(("caption",), max(8.0, body_pt * 0.90))
+    mono_pt = _measured_size(("mono", "code"), max(7.5, body_pt * 0.85))
 
     p_style, p_char, p_votes = infer_book_period_style(program, scan_grays)
+
+    hdr_role = getattr(inferred_fonts, "header_cjk_role", "body")
+    hdr_bold = getattr(inferred_fonts, "header_cjk_weight", "regular") == "bold"
+    fn_role = getattr(inferred_fonts, "footnote_cjk_role", "body")
+    cap_role = getattr(inferred_fonts, "caption_cjk_role", "heading")
+    cap_bold = cap_role == "heading"
+    qt_role = getattr(inferred_fonts, "quote_cjk_role", "secondary")
 
     styles = {
         "body": BookStyleSpec(
@@ -285,39 +302,39 @@ def build_book_stylesheet(
             font_role="heading",
             bold=True,
             leading_pt=body_lead,
-            description="Same-size bold Heiti theorem/definition/example heading",
+            description="Same-size bold heading / theorem / definition lead",
         ),
         "caption": BookStyleSpec(
             style_id="caption",
             size_pt=caption_pt,
-            font_role="heading",
-            bold=False,
+            font_role=cap_role,
+            bold=cap_bold,
             leading_pt=round(caption_pt * 1.35, 2),
-            description="Figure/table caption in regular Heiti",
+            description="Figure/table caption derived from inferred book font palette",
         ),
         "sidebar": BookStyleSpec(
             style_id="sidebar",
             size_pt=sidebar_pt,
-            font_role="secondary",
+            font_role=qt_role,
             bold=False,
             leading_pt=round(sidebar_pt * 1.4, 2),
-            description="Boxed sidebar / callout / block quote / table note in Kaiti or secondary face",
+            description="Boxed sidebar / callout / block quote derived from inferred book font palette",
         ),
         "footnote": BookStyleSpec(
             style_id="footnote",
             size_pt=footnote_pt,
-            font_role="body",
+            font_role=fn_role,
             bold=False,
             leading_pt=round(footnote_pt * 1.35, 2),
-            description="Bottom-of-page footnote text",
+            description="Bottom-of-page footnote text derived from inferred book font palette",
         ),
         "header": BookStyleSpec(
             style_id="header",
             size_pt=header_pt,
-            font_role="body",
-            bold=False,
+            font_role=hdr_role,
+            bold=hdr_bold,
             leading_pt=round(header_pt * 1.25, 2),
-            description="Running header and page folio",
+            description="Running header and page folio derived from inferred book font palette",
         ),
         "mono": BookStyleSpec(
             style_id="mono",
@@ -420,20 +437,17 @@ def bind_lines_to_stylesheet(
         ln.style_id = sid
         # HARD-LOCK size_pt strictly to the discrete stylesheet spec!
         ln.size_pt = spec.size_pt
-        if sid in ("header", "footnote", "mono"):
+        if sid in ("header", "footnote", "mono", "caption"):
             ln.font_role = spec.font_role
             ln.bold = spec.bold
         elif sid == "body":
             ln.font_role = "body"
             ln.bold = False
         elif sid == "sidebar":
-            # Keep Kaiti/secondary if already secondary or inside narrow sidebar box
-            if in_narrow_sidebar:
-                ln.font_role = "secondary"
-                ln.bold = False
+            # Honor stylesheet role unless the line already carries a detected heading/bold label
+            if in_narrow_sidebar and ln.font_role == "body":
+                ln.font_role = spec.font_role
+                ln.bold = spec.bold
         elif sid in ("heading_1", "heading_2", "theorem_head"):
-            ln.font_role = "heading"
-            ln.bold = True
-        elif sid == "caption":
-            ln.font_role = "heading"
-            ln.bold = False
+            ln.font_role = spec.font_role
+            ln.bold = spec.bold

@@ -76,14 +76,14 @@ _PROOFREAD_RULES = """\
 Typst 0.15 Inline Markup Rules (for each line's `typst` string):
 - Math: `$...$` for inline math, `$ ... $` (spaces inside `$`) for display equations. NEVER use LaTeX `\\(...\\)` or `\\frac`.
   * Fractions: `frac(a, b)`; roots: `sqrt(x)`, `root(n, x)`; dots: `dots.c`, `dots`; circled plus: `plus.o`; differential d: `dif x`.
-  * Multi-letter subscripts/Chinese in math MUST be quoted: `$I_"obs"$`, `$underbrace(999 dots.c 9, n "个" 9)$`.
-  * Conjugates/bars: `bar(lambda)`; angle brackets: `chevron.l u, v chevron.r`; norms: `|| u ||`; cal: `cal(L)`, `cal(D)`.
-  * Matrices: `mat(delim: "(", 2, 0, 0; 0, 1, -1; 0, 1, 1)`; piecewise: `cases(x^2 "," & x >= 0, -x "," & x < 0)`.
-- Inline emphasis INSIDE a line (e.g. bold lead-in `例1`, `解`, `证明`, `【要点提示】`, `摘要`):
-  * Use `#text(font: FONT_HEADING, weight: "bold")[证明]` (or `*...*`).
-  * Wavy underline (ONLY if a wavy line is clearly drawn beneath words in the scan): `#uwave[分部积分公式]`.
-  * Superscript (e.g. footnote numbers or author indices): `#super[1]` or `#super[①]`.
-- Escape literal `#`, `*`, `_`, `<`, `>`, `@`, `[`, `]` in plain text outside math (e.g. `\\<`, `\\[ 12 \\]`, `13\\. `).
+  * Multi-letter subscripts/text in math MUST be quoted: `$I_"obs"$`, `$x_"max"$`.
+  * Conjugates/bars: `overline(z)`; angle brackets: `chevron.l u, v chevron.r`; norms: `|| u ||`; calligraphic: `cal(A)`.
+  * Matrices: `mat(delim: "(", a, b; c, d)`; piecewise: `cases(f(x) "," & x >= 0, g(x) "," & x < 0)`.
+- Inline emphasis INSIDE a line (e.g. bold lead-in labels or emphasized terms):
+  * Use `#text(font: FONT_HEADING, weight: "bold")[...]` (or `*...*`).
+  * Wavy underline (ONLY if a wavy line is clearly drawn beneath words in the scan): `#uwave[...]`.
+  * Superscript (e.g. footnote numbers or author indices): `#super[1]`.
+- Escape literal `#`, `*`, `_`, `<`, `>`, `@`, `[`, `]` in plain text outside math (e.g. `\\<`, `\\[ 12 \\]`, `1\\. `).
 - NEVER emit `#set`, `#pagebreak`, `#read`, `#import`, or newlines inside a single line's `typst` value!
 """
 

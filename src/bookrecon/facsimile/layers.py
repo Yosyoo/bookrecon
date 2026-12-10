@@ -218,19 +218,21 @@ def is_genuine_grid_table(
         gaps = np.where(np.diff(h_rule_rows) > max(3, round(3.0 * sy)))[0]
         n_h_rules = len(gaps) + 1
 
-    # Check if the interior has dense math formulas (`\frac`, `\nabla`, `\sqrt`, `=`) across few columns
-    all_cell_txt = " ".join(str(c.get("text", "")) for r in rows for c in r)
+    # Check general mathematical-expression density across non-empty cells
+    cells = [str(c.get("text", "")).strip() for r in rows for c in r if str(c.get("text", "")).strip()]
     n_cols = max((len(r) for r in rows), default=0)
-    math_heavy = sum(all_cell_txt.count(tok) for tok in ("\\frac", "\\nabla", "\\sqrt", "\\partial", "\\int", "=")) >= 4
+    math_cells = sum(
+        1
+        for txt in cells
+        if any(tok in txt for tok in ("\\frac", "\\sqrt", "\\int", "\\sum", "\\partial", "\\nabla", "=", "≤", "≥", "≠", "≈"))
+    )
+    math_heavy = len(cells) >= 4 and (math_cells / max(len(cells), 1)) >= 0.45
 
-    # A bordered 2-column formula card (`速查卡 7-1`) has outer top/bottom + 1 title divider (n_h_rules <= 3),
-    # NO per-row horizontal gridlines despite >= 4 rows, and math-heavy content!
+    # Reject boxed 1-2 column equation/reference cards that have outer border rules (<=3) and no per-row gridlines
     if math_heavy and n_cols <= 2 and n_h_rules <= 3 and len(rows) >= 3:
         return False
-    # Classic 3-line booktabs table has 3 horizontal rules (top, mid, bottom) and >= 3 columns or tabular data
-    if n_h_rules >= 3 or n_cols >= 3:
-        return True
-    return True
+    # Genuine grid / three-line tables need at least 2 columns or >= 3 spanning horizontal rules
+    return n_h_rules >= 3 or n_cols >= 2
 
 
 def _box_intersects_any(

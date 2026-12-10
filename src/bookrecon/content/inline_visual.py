@@ -117,7 +117,10 @@ def detect_line_underlines(
         nz_signs = signs[signs != 0]
         zc = int(np.sum(nz_signs[1:] * nz_signs[:-1] < 0)) if len(nz_signs) >= 2 else 0
 
-        if zc >= 3 and 0.85 <= amp <= 6.5:
+        # Scale wavy-underline amplitude bounds proportionally to glyph pitch (DPI-independent!)
+        amp_min = max(0.55, 0.022 * body_pitch_px)
+        amp_max = max(4.0, 0.17 * body_pitch_px)
+        if zc >= 3 and amp_min <= amp <= amp_max:
             kind = "uwave"
         else:
             continue

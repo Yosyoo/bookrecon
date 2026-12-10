@@ -221,19 +221,18 @@ def query_mllm_hierarchy_priors(
     if not vlm_config.base_url or not vlm_config.model or not api_key or not p.is_file():
         return None
     prompt = (
-        "You are a Chinese typography expert. The image shows real scanned line samples for each "
-        f"discovered typographic level of a Chinese book: {level_ids}.\n"
-        "For EACH level_id, classify its Chinese typeface family into ONE of:\n"
-        '  "songti" (宋体/明体, thin horizontal strokes + thick vertical strokes + serif triangles),\n'
-        '  "heiti" (黑体/无衬线, uniform bold/medium strokes without serifs),\n'
-        '  "kaiti" (楷体, brush calligraphy script),\n'
-        '  "fangsong" (仿宋, thin uniform slanted calligraphic strokes).\n'
+        "You are a book typography expert. The image shows real scanned line samples for each "
+        f"discovered typographic level of a scanned book: {level_ids}.\n"
+        "For EACH level_id, classify its primary CJK typeface class into ONE of:\n"
+        '  "songti" (serif/Ming, thin horizontal + thick vertical strokes with triangular serifs),\n'
+        '  "heiti" (sans-serif/Gothic, uniform strokes without serifs),\n'
+        '  "kaiti" (regular calligraphic script),\n'
+        '  "fangsong" (slanted thin-stroke imitation Song).\n'
         "Return ONLY a valid JSON object mapping each level_id to one of those 4 strings."
     )
     b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-    payload = {
+    payload: dict[str, Any] = {
         "model": vlm_config.model,
-        "thinking": {"type": vlm_config.thinking_mode or "disabled"},
         "messages": [
             {
                 "role": "user",
@@ -246,6 +245,8 @@ def query_mllm_hierarchy_priors(
         "temperature": 0.0,
         "max_tokens": 512,
     }
+    if vlm_config.thinking_mode:
+        payload["thinking"] = {"type": vlm_config.thinking_mode}
     url = vlm_config.base_url.rstrip("/")
     if not url.endswith("/chat/completions"):
         url = f"{url}/chat/completions"
@@ -812,9 +813,9 @@ def invert_book_hierarchy(
             if lvl != "folio":
                 est_p = float(np.median(rec["pitches"])) if rec["pitches"] else rec["line_h"]
                 words_for_font = rec["words"]
-                # On mixed running headers like `第二章 农民参军：动机、顾虑与意愿`, publishers often
-                # set the short leading `第X章` tag in bold/Heiti while the main title is Kaiti/FangSong/Songti.
-                # Skip that short leading tag when >= 5 CJK title characters follow it!
+                # On mixed running headers, publishers sometimes set a short leading chapter tag
+                # in a contrasting weight/face while the main header title carries the dominant face.
+                # Skip that short leading tag when >= 5 CJK title characters follow it.
                 if lvl == "header":
                     m_pref = re.match(r"^第[一二三四五六七八九十百\d]+[章节编篇]", rec["txt"].strip())
                     if m_pref:

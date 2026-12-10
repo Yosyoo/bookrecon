@@ -68,15 +68,15 @@ def call_mllm_vision(
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": content})
 
-    t_mode = vlm_config.thinking_mode if vlm_config.thinking_mode is not None else "disabled"
     tok_budget = max_tokens if max_tokens is not None else min(4096, vlm_config.max_tokens)
     payload: dict[str, Any] = {
         "model": vlm_config.model,
         "messages": messages,
         "temperature": temperature,
         "max_tokens": tok_budget,
-        "thinking": {"type": t_mode},
     }
+    if vlm_config.thinking_mode:
+        payload["thinking"] = {"type": vlm_config.thinking_mode}
     url = vlm_config.base_url.rstrip("/")
     if not url.endswith("/chat/completions"):
         url = f"{url}/chat/completions"

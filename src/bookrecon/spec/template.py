@@ -161,29 +161,29 @@ class BookTemplate(BaseModel):
 
 
 _MLLM_TEMPLATE_PROMPT = """\
-You are a senior Chinese book typography and LaTeX typesetting expert.
+You are a senior book typography and typesetting expert.
 Inspect the provided scanned book page image(s) and identify the book's GLOBAL publisher layout template.
 Do NOT output per-page pixel coordinates. Output ONLY a single valid JSON object with these exact keys:
 {
-  "book_genre": "monograph_humanities" | "stem_textbook" | "general",
-  "header_style": "flanking_rules" | "full_underline" | "plain" | "none",
-  "header_alignment": "center" | "outer" | "inner",
-  "header_font_role": "heiti" | "songti",
+  "book_genre": "<concise genre label>",
+  "header_style": "flanking_rules" | "full_underline" | "double_underline" | "box_frame" | "plain" | "none",
+  "header_alignment": "center" | "outer" | "inner" | "split",
+  "header_font_role": "heiti" | "songti" | "kaiti" | "fangsong",
   "folio_position": "bottom_outer" | "bottom_inner" | "bottom_center" | "in_header" | "none",
-  "folio_format": "plain" | "zero_padded_3" | "dotted",
+  "folio_format": "plain" | "zero_padded_3" | "dotted" | "dashed" | "bracketed",
   "footnote_enabled": true | false,
   "footnote_style": "circled" | "numeric",
-  "heading_style": "left_heiti" | "center_heiti" | "left_songti_bold",
-  "inline_emphasis_style": "none" | "uwave" | "underline",
+  "heading_style": "left_heiti" | "center_heiti" | "left_songti_bold" | "center_songti_bold",
+  "inline_emphasis_style": "none" | "uwave" | "underline" | "bold",
   "inline_leadin_bold": true | false,
   "notes": "brief 1-sentence justification"
 }
 Rules:
-- "flanking_rules": horizontal rules flanking left & right of a centered/outer header text on the same line.
+- "flanking_rules": short horizontal rules flanking left & right of header text on the same line.
 - "full_underline": a full-width horizontal rule underneath the running header.
-- "zero_padded_3": page numbers like 045; "dotted": page numbers like · 2 ·.
+- "zero_padded_3": zero-padded page numbers; "dotted" / "dashed" / "bracketed": decorated folios.
 - "inline_emphasis_style": "uwave" if key terms have wavy underlines underneath them.
-- "inline_leadin_bold": true if inline prefixes like 例1, 例2, 定理1, 证明 are set in bold/Heiti.
+- "inline_leadin_bold": true if inline block-lead labels are visually set in bold or contrasting heading font.
 Return ONLY valid JSON without markdown fences.
 """
 
@@ -206,13 +206,14 @@ def query_mllm_book_template(
         mime = "image/jpeg" if img_p.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
         content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
 
-    payload = {
+    payload: dict[str, Any] = {
         "model": vlm_config.model,
-        "thinking": {"type": vlm_config.thinking_mode or "disabled"},
         "messages": [{"role": "user", "content": content}],
         "temperature": 0.0,
         "max_tokens": min(1024, vlm_config.max_tokens),
     }
+    if vlm_config.thinking_mode:
+        payload["thinking"] = {"type": vlm_config.thinking_mode}
     url = vlm_config.base_url.rstrip("/")
     if not url.endswith("/chat/completions"):
         url = f"{url}/chat/completions"
@@ -243,6 +244,7 @@ def infer_book_template_from_program(
     hierarchy: BookHierarchy | None = None,
     vlm_config: VLMConfig | None = None,
     sample_page_images: list[str | Path] | None = None,
+    printed_parity_flip: bool = False,
 ) -> BookTemplate:
     """Fuse book-wide S2/S3/S4 subpixel metrology with MLLM (or geometric) qualitative template analysis.
 
@@ -260,9 +262,9 @@ def infer_book_template_from_program(
     trim_w = round(float(np.median([float(p["width_bp"]) for p in pages])), 2)
     trim_h = round(float(np.median([float(p["height_bp"]) for p in pages])), 2)
 
-    # Book-wide mirror margins from S3 margins_odd / margins_even
-    m_odd = spec.margins_odd_pt
-    m_even = spec.margins_even_pt
+    # Book-wide mirror margins from S3 margins_odd / margins_even, respecting printed parity when front matter flips PDF parity
+    m_odd = spec.margins_even_pt if printed_parity_flip else spec.margins_odd_pt
+    m_even = spec.margins_odd_pt if printed_parity_flip else spec.margins_even_pt
     if m_odd and m_even:
         text_w = round(0.5 * ((m_odd[1] - m_odd[0]) + (m_even[1] - m_even[0])), 2)
         # Standard bookbinding convention: odd (recto) left = inner, even (verso) right = inner
