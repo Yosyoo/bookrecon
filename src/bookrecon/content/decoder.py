@@ -1930,10 +1930,13 @@ def decode_book_to_program(
     max_pages: int | None = None,
     page_numbers: list[int] | None = None,
     use_paddle_vl: bool = True,
-    vl_model_dir: str | Path = "models/PaddleOCR-VL-1.6",
+    vl_model_dir: str | Path | None = None,
     vl_cache_dir: str | Path | None = None,
 ) -> tuple[BookProgram, list[DecodedPage]]:
     """Run S5 across a scanned book and assemble a recompilable `BookProgram` (L4 deliverable)."""
+    from ..local_vl import default_vl_model_dir
+
+    vl_dir_eff = Path(vl_model_dir) if vl_model_dir is not None else default_vl_model_dir()
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     path = Path(pdf_path)
@@ -1957,7 +1960,7 @@ def decode_book_to_program(
 
     vl_runner: _LazyLocalVL | None = None
     if use_paddle_vl:
-        cand_vl = _LazyLocalVL(vl_model_dir, vl_cache_dir or (out / "vl-cache"))
+        cand_vl = _LazyLocalVL(vl_dir_eff, vl_cache_dir or (out / "vl-cache"))
         if cand_vl.available:
             vl_runner = cand_vl
 

@@ -27,11 +27,13 @@ def _load_config(path: Path | None) -> ReconstructionConfig:
 
 @app.command()
 def doctor(config: ConfigOption = None) -> None:
-    """检查本地工具链（Typst、pdftoppm、PaddleOCR-VL-1.6、书刊字体库）与可选外部 VLM 配置。"""
+    """检查本地工具链（Typst、pdftoppm、PaddleOCR-VL、ONNX 字体分类器、书刊字体库）与可选外部 VLM 配置。"""
     import importlib.metadata
     import shutil
 
+    from .glyphs.font_detector_onnx import get_onnx_font_detector
     from .glyphs.retrieve import discover_cjk_fonts
+    from .local_vl import default_vl_model_dir
     from .util import executable
     from .vlm_client import vlm_is_configured
 
@@ -47,13 +49,16 @@ def doctor(config: ConfigOption = None) -> None:
     except importlib.metadata.PackageNotFoundError:
         typst_ver = None
 
-    vl_weights = Path("models/PaddleOCR-VL-1.6/model.safetensors")
+    vl_dir = default_vl_model_dir()
+    vl_weights = vl_dir / "model.safetensors"
     fonts = discover_cjk_fonts()
     emit(
         {
             "typst_version": typst_ver,
             "tools": tools,
+            "local_paddle_vl_dir": str(vl_dir),
             "local_paddle_vl_ready": vl_weights.is_file(),
+            "onnx_font_detector_ready": get_onnx_font_detector() is not None,
             "cjk_book_fonts_discovered": len(fonts),
             "vlm_configured": vlm_is_configured(cfg.vlm),
             "vlm_model": cfg.vlm.model or None,

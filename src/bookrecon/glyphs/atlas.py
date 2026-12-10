@@ -82,24 +82,47 @@ class GlyphAtlas(BaseModel):
     outliers: list[AtlasOutlier] = Field(default_factory=list)
 
 
-_OCR_ENGINE_CACHE: Any = None
+_OCR_ENGINE_CACHE: dict[tuple[int, str], Any] = {}
 
 
-def _get_rapidocr_engine(threads: int = 4) -> Any:
-    global _OCR_ENGINE_CACHE
-    if _OCR_ENGINE_CACHE is None:
+def _get_rapidocr_engine(threads: int = 4, tier: str | None = None) -> Any:
+    """Return cached RapidOCR (PP-OCRv6) engine.
+
+    `tier` (or `BOOKRECON_OCR_TIER`):
+      - `small` (default): `PP-OCRv6_det_small` + `PP-OCRv6_rec_small` (~1.4s/page CPU)
+      - `hybrid`: `PP-OCRv6_det_small` + `PP-OCRv6_rec_medium` (higher rec precision without det fragmentation)
+      - `medium`: `PP-OCRv6_det_medium` + `PP-OCRv6_rec_medium` (server-grade 34.5M)
+      - `tiny`: `PP-OCRv6_det_tiny` + `PP-OCRv6_rec_tiny` (fastest edge tier)
+    """
+    import os
+
+    eff_tier = (tier or os.environ.get("BOOKRECON_OCR_TIER", "small")).strip().lower()
+    if eff_tier not in ("tiny", "small", "hybrid", "medium"):
+        eff_tier = "small"
+    key = (threads, eff_tier)
+    if key not in _OCR_ENGINE_CACHE:
         import rapidocr
+        from rapidocr import ModelType
 
         logging.getLogger("RapidOCR").setLevel(logging.WARNING)
-        _OCR_ENGINE_CACHE = rapidocr.RapidOCR(
+        tier_map = {
+            "tiny": (ModelType.TINY, ModelType.TINY),
+            "small": (ModelType.SMALL, ModelType.SMALL),
+            "hybrid": (ModelType.SMALL, ModelType.MEDIUM),
+            "medium": (ModelType.MEDIUM, ModelType.MEDIUM),
+        }
+        det_mt, rec_mt = tier_map[eff_tier]
+        _OCR_ENGINE_CACHE[key] = rapidocr.RapidOCR(
             params={
+                "Det.model_type": det_mt,
+                "Rec.model_type": rec_mt,
                 "EngineConfig.onnxruntime.intra_op_num_threads": threads,
                 "EngineConfig.onnxruntime.inter_op_num_threads": 1,
                 "EngineConfig.onnxruntime.use_cuda": False,
                 "EngineConfig.onnxruntime.use_coreml": False,
             }
         )
-    return _OCR_ENGINE_CACHE
+    return _OCR_ENGINE_CACHE[key]
 
 
 def _crop_centered_density(

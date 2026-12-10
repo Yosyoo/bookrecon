@@ -55,7 +55,7 @@ def run_v2_book_pipeline(
     force_reconstruct_font: bool = False,
     use_pdf_scale_hint: bool = True,
     use_paddle_vl: bool = True,
-    vl_model_dir: str | Path = "models/PaddleOCR-VL-1.6",
+    vl_model_dir: str | Path | None = None,
     vlm_config: VLMConfig | None = None,
     engine: str = "hierarchy",
     dpi: int = 144,

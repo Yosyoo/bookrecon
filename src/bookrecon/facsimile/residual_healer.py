@@ -52,10 +52,15 @@ _RE_MATH_FRAG_SIGNAL = re.compile(
 )
 
 
-def get_shared_local_vl(model_dir: str | Path = "models/PaddleOCR-VL-1.6", cache_dir: str | Path = "results/vl-cache") -> LocalVL | None:
+def get_shared_local_vl(
+    model_dir: str | Path | None = None,
+    cache_dir: str | Path = "results/vl-cache",
+) -> LocalVL | None:
     """Lazy-load a process-wide singleton `LocalVL` instance so the 3s load runs at most once."""
+    from ..local_vl import default_vl_model_dir
+
     global _SHARED_VL, _SHARED_VL_DIR
-    mdir = Path(model_dir)
+    mdir = Path(model_dir) if model_dir is not None else default_vl_model_dir()
     if not (mdir / "model.safetensors").is_file():
         return None
     mdir_s = str(mdir.resolve())
@@ -410,7 +415,7 @@ def heal_fragmented_math_clusters(
     ph_bp: float,
     *,
     bold_vector_style: str = "bold_upright",
-    vl_model_dir: str | Path = "models/PaddleOCR-VL-1.6",
+    vl_model_dir: str | Path | None = None,
     vl_cache_dir: str | Path = "results/vl-cache",
     vlm_config: VLMConfig | None = None,
 ) -> list[tuple[list[FacsimileLine], FacsimileLine, float]]:
@@ -613,7 +618,7 @@ def heal_high_residual_lines(
     ph_bp: float,
     *,
     bold_vector_style: str = "bold_upright",
-    vl_model_dir: str | Path = "models/PaddleOCR-VL-1.6",
+    vl_model_dir: str | Path | None = None,
     vl_cache_dir: str | Path = "results/vl-cache",
     vlm_config: VLMConfig | None = None,
     max_heal_lines: int = 12,
@@ -904,7 +909,7 @@ def promote_math_lines_via_local_vl(
     *,
     bold_vector_style: str = "bold_upright",
     period_char: str = "。",
-    vl_model_dir: str | Path = "models/PaddleOCR-VL-1.6",
+    vl_model_dir: str | Path | None = None,
     vl_cache_dir: str | Path = "results/vl-cache",
     max_lines: int = 16,
 ) -> int:

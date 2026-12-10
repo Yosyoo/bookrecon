@@ -2,12 +2,32 @@
 
 import hashlib
 import json
+import os
+import re
 from importlib.metadata import version
 from pathlib import Path
 
 from PIL import Image
 
 from .util import file_hash, stable_hash, write_json
+
+
+def default_vl_model_dir() -> Path:
+    """Auto-discover the newest local `models/PaddleOCR-VL-*` checkpoint (or honor `BOOKRECON_VL_MODEL_DIR`)."""
+    env_dir = os.environ.get("BOOKRECON_VL_MODEL_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    models_root = Path("models")
+    if models_root.is_dir():
+        cands: list[tuple[tuple[int, ...], Path]] = []
+        for d in models_root.iterdir():
+            if d.is_dir() and d.name.startswith("PaddleOCR-VL") and (d / "model.safetensors").is_file():
+                nums = tuple(int(x) for x in re.findall(r"\d+", d.name)) or (0,)
+                cands.append((nums, d))
+        if cands:
+            cands.sort(key=lambda item: item[0], reverse=True)
+            return cands[0][1]
+    return Path("models/PaddleOCR-VL-1.8")
 
 
 class LocalVL:
