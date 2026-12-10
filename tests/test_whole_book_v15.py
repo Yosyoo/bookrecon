@@ -332,3 +332,70 @@ def test_auto_fix_unknown_math_var() -> None:
     assert f3 is not None and "$integral varphi(t) dif x$" in f3
     f4 = _auto_fix_unknown_math_var(f3, "error: unknown variable: varphi")
     assert f4 is not None and "$integral phi(t) dif x$" in f4
+
+
+def test_page_geometry_and_alignment_macros_pdf_coords(tmp_path: Path) -> None:
+    """Verify book-wide asymmetric odd/even margins + center vs flush-left vs 2em-indent alignment coordinates."""
+    from bookrecon.harness.hierarchical_vlm import HeadingLevelSpec, PageGeometrySpec
+    from bookrecon.harness.page_metrology import _build_page_reference_manifest
+
+    prog, tmpl = _make_minimal_book_context()
+    pal = build_typst_palette(tmpl)
+    spec = BookHierarchySpec(
+        page_geometry=PageGeometrySpec(
+            margin_inner_pt=64.0,
+            margin_outer_pt=38.0,
+            margin_top_pt=58.0,
+            margin_bottom_pt=52.0,
+        ),
+        h2=HeadingLevelSpec(size_pt=11.5, align="left", indent_em=2.0),
+    )
+    theme = compile_book_theme_typst(spec, pal, tmpl, prog)
+    assert "#let MARGIN_INNER = 64.00pt" in theme
+    assert "#let MARGIN_OUTER = 38.00pt" in theme
+
+    doc = (
+        theme
+        + "\n#set page(width: 455pt, height: 640pt, margin: (left: MARGIN_INNER, right: MARGIN_OUTER, top: MARGIN_TOP, bottom: MARGIN_BOTTOM))\n"
+        + "#noindent[续行顶格无缩进内容。]\n\n"
+        + "#h2[三、左缩进两字标题]\n\n"
+        + "#h2(align: center)[习 题 6-2]\n\n"
+        + "#center-line[资料来源：居中标注测试]\n"
+    )
+    res = compile_book_typst(doc, pal, tmp_path / "align_test", ppi=144.0)
+    assert res.page_count == 1
+    with pdfplumber.open(res.pdf_path) as pdf:
+        words = pdf.pages[0].extract_words()
+    by_txt = {w["text"]: w for w in words}
+    # Flush-left continuation starts right at MARGIN_INNER (~64pt)
+    x_flush = next(w["x0"] for w in words if w["text"].startswith("续行"))
+    # 2em-indented h2 starts ~21pt to the right of MARGIN_INNER
+    x_ind = next(w["x0"] for w in words if w["text"].startswith("三、"))
+    # Centered h2 sits near the center of [64, 455-38=417] -> midpoint ~240.5pt
+    x_cen_start = next(w["x0"] for w in words if w["text"].startswith("习"))
+    assert abs(x_flush - 64.0) < 3.0
+    assert x_ind - x_flush >= 16.0
+    assert x_cen_start > x_ind + 60.0
+    assert any("资料来源" in k for k in by_txt)
+
+    # Also verify manifest alignment tagger classifies CENTER / FLUSH-LEFT / INDENT+2em / RIGHT accurately
+    prog_page = {
+        "page_number": 1,
+        "width_bp": 455.0,
+        "height_bp": 640.0,
+        "body_size_pt": 10.5,
+        "lines": [
+            {"text": "正文满行基准文本用于确立左右版心边界范围测试一", "source_bbox_bp": [56.0, 100.0, 400.0, 112.0], "baseline_y_bp": 110.0},
+            {"text": "正文满行基准文本用于确立左右版心边界范围测试二", "source_bbox_bp": [56.0, 120.0, 400.0, 132.0], "baseline_y_bp": 130.0},
+            {"text": "于是所求弧长为", "source_bbox_bp": [56.0, 140.0, 130.0, 152.0], "baseline_y_bp": 150.0},
+            {"text": "三、平面曲线的弧长", "source_bbox_bp": [78.0, 165.0, 180.0, 178.0], "baseline_y_bp": 176.0},
+            {"text": "习 题 6-2", "source_bbox_bp": [196.0, 200.0, 260.0, 214.0], "baseline_y_bp": 212.0},
+            {"text": "1948年5月", "source_bbox_bp": [330.0, 240.0, 398.0, 252.0], "baseline_y_bp": 250.0},
+        ],
+        "nontext_blocks": [],
+    }
+    manifest, _, _ = _build_page_reference_manifest(prog_page, pal, tmp_path / "assets", 500.0)
+    assert "[FLUSH-LEFT] 于是所求弧长为" in manifest
+    assert "[INDENT+2em] 三、平面曲线的弧长" in manifest
+    assert "[CENTER] 习 题 6-2" in manifest
+    assert "[RIGHT] 1948年5月" in manifest

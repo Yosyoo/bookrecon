@@ -3,6 +3,7 @@
 from .hierarchical_vlm import (
     BookHierarchySpec,
     HierarchicalVLMResult,
+    PageGeometrySpec,
     RelationalPageTelemetry,
     compile_book_theme_typst,
     enforce_page_hierarchy_constraints,
@@ -21,6 +22,7 @@ from .table_builder import (
 __all__ = [
     "BookHierarchySpec",
     "HierarchicalVLMResult",
+    "PageGeometrySpec",
     "RelationalPageTelemetry",
     "StructuredTableSpec",
     "TableCellSpec",

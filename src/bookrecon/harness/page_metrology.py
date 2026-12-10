@@ -782,8 +782,29 @@ def _build_page_reference_manifest(
         prog_page.get("lines", []) or [],
         key=lambda ln: (round(float(ln.get("baseline_y_bp", 0.0)), 1), float(ln.get("x_bp", 0.0))),
     )
+    # Compute objective page text-column bounds (`body_x0`, `body_x1`) to tag each line's TRUE alignment
+    # (`[CENTER]`, `[RIGHT]`, `[INDENT+2em]`, `[FLUSH-LEFT]`) — eliminates center vs left/indent mistakes!
+    body_pt_est = max(8.0, float(prog_page.get("body_size_pt", 10.0) or 10.0))
+    page_w_est = float(prog_page.get("width_bp", 450.0) or 450.0)
+    line_spans: list[tuple[float, float]] = []
+    for ln in raw_lines:
+        sb = ln.get("source_bbox_bp")
+        lx0 = float(sb[0]) if sb else float(ln.get("x_bp", 0.0))
+        lx1 = float(sb[2]) if sb else (lx0 + float(ln.get("width_bp", 0.0)))
+        if (lx1 - lx0) >= 0.42 * page_w_est and not ln.get("is_formula"):
+            line_spans.append((lx0, lx1))
+    if line_spans:
+        body_x0 = float(np.percentile([s[0] for s in line_spans], 12))
+        body_x1 = float(np.percentile([s[1] for s in line_spans], 88))
+    else:
+        body_x0 = 0.12 * page_w_est
+        body_x1 = 0.88 * page_w_est
+    body_w_est = max(120.0, body_x1 - body_x0)
+    body_mid = 0.5 * (body_x0 + body_x1)
+
     parts.append(
-        "\n=== HIGH-RECALL OCR / PADDLE-VL REFERENCE TRANSCRIPT (verify against scan image & fix OCR typos!) ==="
+        "\n=== HIGH-RECALL OCR / PADDLE-VL REFERENCE TRANSCRIPT "
+        "(alignment tags `[CENTER]`/`[FLUSH-LEFT]`/`[INDENT+2em]`/`[RIGHT]` are measured from scan bboxes — HONOR THEM!) ==="
     )
     for ln in raw_lines:
         txt = str(ln.get("text", "")).strip()
@@ -795,9 +816,29 @@ def _build_page_reference_manifest(
         x0 = float(sb[0]) if sb else float(ln.get("x_bp", 0.0))
         y0 = float(sb[1]) if sb else float(ln.get("baseline_y_bp", 0.0))
         x1 = float(sb[2]) if sb else (x0 + float(ln.get("width_bp", 0.0)))
+        lw = max(0.0, x1 - x0)
+        l_gap = x0 - body_x0
+        r_gap = body_x1 - x1
+        l_mid = 0.5 * (x0 + x1)
+        if (
+            lw < 0.72 * body_w_est
+            and l_gap >= 1.6 * body_pt_est
+            and r_gap >= 1.6 * body_pt_est
+            and abs(l_mid - body_mid) <= 0.09 * body_w_est
+        ):
+            al_tag = "[CENTER]"
+        elif lw < 0.60 * body_w_est and l_gap >= 0.28 * body_w_est and r_gap <= 0.08 * body_w_est:
+            al_tag = "[RIGHT]"
+        elif 1.1 * body_pt_est <= l_gap <= 3.6 * body_pt_est:
+            al_tag = "[INDENT+2em]"
+        elif abs(l_gap) <= 1.0 * body_pt_est:
+            al_tag = "[FLUSH-LEFT]"
+        else:
+            al_tag = ""
         role = str(ln.get("style_id", "body"))
         tag = "[FORMULA]" if ln.get("is_formula") else f"[{role}]"
-        parts.append(f"  (x={x0:.0f}..{x1:.0f}, y={y0:.0f}) {tag} {txt}")
+        al_s = f" {al_tag}" if al_tag else ""
+        parts.append(f"  (x={x0:.0f}..{x1:.0f}, y={y0:.0f}) {tag}{al_s} {txt}")
 
     ref_cjk = "".join(_RE_CJK.findall("".join(ref_texts)))
     return "\n".join(parts), ref_cjk, ref_lines
