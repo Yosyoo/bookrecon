@@ -903,6 +903,7 @@ def infer_book_font_palette_mllm(
     *,
     vlm_config: VLMConfig | None = None,
     s4_hint: dict[str, Any] | None = None,
+    layout_boxes_by_page: dict[int, list[dict[str, Any]]] | None = None,
 ) -> tuple[InferredFontPalette, MultiScriptFontCatalog]:
     """Infer strict per-role CJK + Latin + OpenType Math fonts using S4 metrology + MLLM visual inspection."""
     catalog = discover_multiscript_catalog()
@@ -948,7 +949,11 @@ def infer_book_font_palette_mllm(
 
     from .font_detector_onnx import classify_book_role_scripts_onnx, script_to_font_role
 
-    onnx_votes = classify_book_role_scripts_onnx(program, scan_grays)
+    onnx_votes = classify_book_role_scripts_onnx(
+        program,
+        scan_grays,
+        layout_boxes_by_page=layout_boxes_by_page,
+    )
     body_script = onnx_votes["body"].script_class if "body" in onnx_votes else "songti"
 
     def _apply_onnx_roles(pal_obj: InferredFontPalette) -> InferredFontPalette:

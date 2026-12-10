@@ -715,5 +715,101 @@ def test_zero_overfit_generalization_and_vlm_local_feature_delegation() -> None:
     assert ss.styles["sidebar"].font_role == "secondary"
 
 
+def test_doclayout_25_class_manifest_and_onnx_formula_recognizer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify PP-DocLayoutV3 25-class role tagging, stamp filtering, and PP-FormulaNet+ ONNX fallback/inference."""
+    from bookrecon.content.formula_onnx import (
+        RecognizedFormula,
+        get_onnx_formula_recognizer,
+        prep_formula_tensor,
+        recognize_page_display_formulas_onnx,
+    )
+    from bookrecon.harness.page_metrology import (
+        _build_page_reference_manifest,
+        parse_manifest_paragraph_truth,
+    )
+    from bookrecon.nontext.layout import DOCLAYOUT_ROLE_MAP
+
+    assert DOCLAYOUT_ROLE_MAP["vision_footnote"] == "source_note"
+    assert DOCLAYOUT_ROLE_MAP["footnote"] == "footnote"
+    assert DOCLAYOUT_ROLE_MAP["seal"] == "stamp_or_seal"
+    assert DOCLAYOUT_ROLE_MAP["header_image"] == "stamp_or_seal"
+    assert DOCLAYOUT_ROLE_MAP["display_formula"] == "display_formula"
+
+    _, tmpl = _make_minimal_book_context()
+    pal = build_typst_palette(tmpl)
+    prog_page = {
+        "page_number": 1,
+        "width_bp": 455.0,
+        "height_bp": 640.0,
+        "body_size_pt": 10.5,
+        "lines": [
+            {"text": "装饰印章噪点", "source_bbox_bp": [40.0, 22.0, 72.0, 38.0], "baseline_y_bp": 34.0},
+            {"text": "第一节 视觉版面分析", "source_bbox_bp": [78.0, 90.0, 210.0, 104.0], "baseline_y_bp": 102.0},
+            {"text": "正文首段首行空两格测试内容用于确立版心边界范围一", "source_bbox_bp": [78.0, 120.0, 400.0, 132.0], "baseline_y_bp": 130.0},
+            {"text": "资料来源：通用档案统计表。", "source_bbox_bp": [78.0, 420.0, 260.0, 430.0], "baseline_y_bp": 428.0},
+            {"text": "① 页底脚注样例测试文本。", "source_bbox_bp": [78.0, 560.0, 260.0, 570.0], "baseline_y_bp": 568.0},
+        ],
+        "nontext_blocks": [],
+    }
+    layout_boxes = [
+        {"label": "header_image", "role": "stamp_or_seal", "score": 0.91, "bbox_bp": [38.0, 20.0, 74.0, 40.0]},
+        {"label": "paragraph_title", "role": "title", "score": 0.94, "bbox_bp": [75.0, 88.0, 215.0, 106.0]},
+        {"label": "vision_footnote", "role": "source_note", "score": 0.89, "bbox_bp": [75.0, 418.0, 265.0, 432.0]},
+        {"label": "footnote", "role": "footnote", "score": 0.92, "bbox_bp": [75.0, 558.0, 265.0, 572.0]},
+    ]
+    frefs = [RecognizedFormula(bbox_bp=(140.0, 220.0, 310.0, 252.0), latex=r"y = \int_0^1 x^2 \mathrm{d}x", score=0.95)]
+    manifest, _, _ = _build_page_reference_manifest(
+        prog_page,
+        pal,
+        tmp_path / "assets",
+        500.0,
+        expected_body_x0=56.0,
+        layout_boxes=layout_boxes,
+        formula_refs=frefs,
+    )
+    assert "装饰印章噪点" not in manifest
+    assert "[LAYOUT:Title]" in manifest
+    assert "[LAYOUT:SourceNote]" in manifest
+    assert "[LAYOUT:Footnote]" in manifest
+    assert "[FORMULA #1]" in manifest and r"\int_0^1" in manifest
+
+    par_truth, _ = parse_manifest_paragraph_truth(manifest)
+    # Only the body prose paragraph enters `par_truth` (Title/SourceNote/Footnote excluded!)
+    assert any(p.startswith("正文首段") for p, _ in par_truth)
+    assert not any("视觉版面" in p or "资料来源" in p or "页底脚注" in p for p, _ in par_truth)
+
+    # Preprocessing tensor shape & offline fallback check
+    blank = np.full((64, 180), 255, dtype=np.uint8)
+    blank[20:44, 30:150] = 20
+    ten = prep_formula_tensor(blank)
+    assert ten.shape == (1, 1, 384, 384) and ten.dtype == np.float32
+
+    monkeypatch.setenv("BOOKRECON_FORMULA_ONNX_DIR", str(tmp_path / "missing_formula_weights"))
+    get_onnx_formula_recognizer.cache_clear()
+    try:
+        assert get_onnx_formula_recognizer() is None
+        assert recognize_page_display_formulas_onnx(blank, layout_boxes, 455.0, 640.0) == []
+    finally:
+        monkeypatch.delenv("BOOKRECON_FORMULA_ONNX_DIR", raising=False)
+        get_onnx_formula_recognizer.cache_clear()
+
+    # Conditional live ONNX smoke check when local PP-FormulaNet+ weights are staged
+    rec = get_onnx_formula_recognizer()
+    if rec is not None:
+        import pypdfium2 as pdfium
+
+        src = '#set page(width: 240pt, height: 55pt, margin: 6pt)\n$ y = integral_0^1 x^2 dif x $\n'
+        r = compile_book_typst(src, pal, tmp_path / "formula_syn", ppi=240.0)
+        pdoc = pdfium.PdfDocument(str(r.pdf_path))
+        crop = np.asarray(pdoc[0].render(scale=300.0 / 72.0).to_pil().convert("L"))
+        pdoc.close()
+        latex = rec.recognize_crop(crop)
+        assert "\\int" in latex and "x" in latex
+
+
+
 
 

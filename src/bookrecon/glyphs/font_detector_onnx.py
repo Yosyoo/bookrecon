@@ -313,11 +313,35 @@ def _crop_bbox_bp(scan_gray: np.ndarray, pw: float, ph: float, sb: list[float], 
     return scan_gray[y0:y1, x0:x1]
 
 
+def _match_layout_role(sb: list[float], page_layout_boxes: list[dict[str, Any]] | None) -> str | None:
+    """Return the dominant PP-DocLayoutV3 semantic role overlapping line bbox `sb` (IoA >= 0.40)."""
+    if not page_layout_boxes:
+        return None
+    lx0, ly0, lx1, ly1 = (float(v) for v in sb)
+    l_area = max(1.0, (lx1 - lx0) * (ly1 - ly0))
+    best_role: str | None = None
+    best_ov = 0.40
+    for box in page_layout_boxes:
+        bb = box.get("bbox_bp")
+        if not bb or len(bb) != 4:
+            continue
+        ix0, iy0 = max(lx0, float(bb[0])), max(ly0, float(bb[1]))
+        ix1, iy1 = min(lx1, float(bb[2])), min(ly1, float(bb[3]))
+        if ix1 <= ix0 or iy1 <= iy0:
+            continue
+        ov = ((ix1 - ix0) * (iy1 - iy0)) / l_area
+        if ov >= best_ov:
+            best_ov = ov
+            best_role = str(box.get("role") or box.get("label") or "")
+    return best_role
+
+
 def classify_book_role_scripts_onnx(
     program: Any,
     scan_grays: dict[int, np.ndarray],
     *,
     max_per_role: int = 6,
+    layout_boxes_by_page: dict[int, list[dict[str, Any]]] | None = None,
 ) -> dict[str, RoleScriptVote]:
     """Deterministically vote book-wide script & weight classes for every visual role via ONNX."""
     det = get_onnx_font_detector()
@@ -369,23 +393,37 @@ def classify_book_role_scripts_onnx(
                 continue
             role = str(ln.get("style_id", "body"))
             is_math = bool(ln.get("is_formula")) or ("$" in txt)
-            in_header = role == "header" or by0 < 0.095 * ph
-            in_footer = role == "folio" or by0 > 0.915 * ph
+            lay_role = _match_layout_role(
+                sb,
+                layout_boxes_by_page.get(pnum) if layout_boxes_by_page else None,
+            )
+            if lay_role == "stamp_or_seal":
+                continue
+            in_header = lay_role == "header" or role == "header" or by0 < 0.095 * ph
+            in_footer = lay_role in ("footer", "folio") or role == "folio" or by0 > 0.915 * ph
             in_body = (not in_header) and (not in_footer)
 
             target_role: str | None = None
             if in_header and cjk_cnt >= 4:
                 target_role = "header"
-            elif in_body and _RE_SOURCE_NOTE_PREFIX.match(txt) and cjk_cnt >= 5:
+            elif in_body and (lay_role == "source_note" or _RE_SOURCE_NOTE_PREFIX.match(txt)) and cjk_cnt >= 5:
                 target_role = "source_note"
-            elif in_body and (_RE_FOOTNOTE_PREFIX.match(txt) or role in ("footnote", "secondary_1")) and cjk_cnt >= 6:
+            elif (
+                in_body
+                and (lay_role == "footnote" or _RE_FOOTNOTE_PREFIX.match(txt) or role in ("footnote", "secondary_1"))
+                and cjk_cnt >= 6
+            ):
                 target_role = "footnote"
-            elif in_body and _RE_CAPTION_PREFIX.match(txt) and cjk_cnt >= 2:
+            elif in_body and (lay_role == "caption" or _RE_CAPTION_PREFIX.match(txt)) and cjk_cnt >= 2:
                 target_role = "caption"
             elif (
                 in_body
                 and not is_math
-                and (role in ("heading", "chapter", "section", "subsection") or _RE_HEADING_PREFIX.match(txt))
+                and (
+                    lay_role == "title"
+                    or role in ("heading", "chapter", "section", "subsection")
+                    or _RE_HEADING_PREFIX.match(txt)
+                )
                 and cjk_cnt >= 3
             ):
                 target_role = "heading"

@@ -48,6 +48,7 @@ import pdfplumber
 from pydantic import BaseModel, Field
 
 from ..config import VLMConfig
+from ..content.formula_onnx import recognize_page_display_formulas_onnx
 from ..facsimile.stylesheet import infer_book_period_style, normalize_text_period_style
 from ..glyphs.font_catalog import (
     InferredFontPalette,
@@ -55,6 +56,7 @@ from ..glyphs.font_catalog import (
     infer_book_font_palette_mllm,
 )
 from ..glyphs.font_detector_onnx import classify_page_lines_onnx
+from ..nontext.layout import run_doclayout_bp
 from ..program import BookProgram
 from ..spec.book_census import (
     WholeBookCensus,
@@ -948,13 +950,15 @@ def _fix_math_and_bare_frac(src: str, *, slanted_ineq: bool = False) -> str:
 
     s = re.sub(r"\$[^$]+\$", _clean_math, src)
 
-    # Wrap accidental bare `frac(a, b)` outside `$...$` in `$...$`
+    # Wrap accidental bare `frac(a, b)` outside `$...$` in `$...$` and convert leaked `quad` spacers outside math
     parts = re.split(r"(\$[^$]+\$)", s)
     for idx in range(0, len(parts), 2):
         seg = parts[idx]
         if "frac(" in seg:
             seg = re.sub(r"(?<![A-Za-z0-9#])frac\(([^()]+,\s*[^()]+)\)", r"$frac(\1)$", seg)
-            parts[idx] = seg
+        if "quad" in seg:
+            seg = re.sub(r"(?<=[;；,，])\s*\\?q?quad\s*(?=[（(])", " #h(2em)", seg)
+        parts[idx] = seg
     return "".join(parts)
 
 
@@ -2039,7 +2043,23 @@ def run_hierarchical_vlm_harness(
     if not spec_cache_hit and census is not None and source_pdf is not None and Path(source_pdf).is_file():
         exemplar_grays = render_whole_book_exemplars(source_pdf, census, dpi=240.0)
 
-    # Stage 0B: Multi-Script Font Catalog + S4/Visual Font Arbitration (grounded across whole-book exemplars!)
+    pw_def = float(template.trim_width_bp)
+    ph_def = float(template.trim_height_bp)
+
+    # Stage 0A.5: Run 25-class PP-DocLayoutV3 once per target page (0.28s/page CPU) so BOTH Stage 0B font-role
+    # voting AND Stage 2 manifest/formula extraction use visual layout labels (titles, footnotes, source notes,
+    # display formulas, captions, asides, decorative stamps/seals)!
+    layout_boxes_by_page: dict[int, list[dict[str, Any]]] = {}
+    for prog_page in program.content.get("pages", []):
+        pnum_l = int(prog_page["page_number"])
+        sg_l = scan_grays.get(pnum_l)
+        if sg_l is None:
+            continue
+        pw_l = float(prog_page.get("width_bp", pw_def))
+        ph_l = float(prog_page.get("height_bp", ph_def))
+        layout_boxes_by_page[pnum_l] = run_doclayout_bp(sg_l, pw_l, ph_l, min_score=0.35)
+
+    # Stage 0B: Multi-Script Font Catalog + S4/Visual/ONNX Font Arbitration (grounded across whole-book exemplars!)
     base_palette = build_typst_palette(template)
     if cached_fonts is not None:
         inferred_fonts = cached_fonts
@@ -2056,12 +2076,10 @@ def run_hierarchical_vlm_harness(
             out,
             vlm_config=vlm_config,
             s4_hint=s4_hint,
+            layout_boxes_by_page=layout_boxes_by_page or None,
         )
     palette = _merge_inferred_fonts_into_palette(base_palette, inferred_fonts, catalog)
     (out / "font_palette.json").write_text(inferred_fonts.model_dump_json(indent=2), encoding="utf-8")
-
-    pw_def = float(template.trim_width_bp)
-    ph_def = float(template.trim_height_bp)
 
     # Objective book-wide printed parity & header/footer/divider geometry metrology!
     local_parities = _infer_book_printed_parities(program, ph_def)
@@ -2195,6 +2213,18 @@ def run_hierarchical_vlm_harness(
                             },
                         )
 
+        page_layout_boxes = layout_boxes_by_page.get(pnum) or []
+        formula_refs = recognize_page_display_formulas_onnx(scan_g, page_layout_boxes, pw, ph)
+        if page_layout_boxes or formula_refs:
+            _append_trace(
+                trace_file,
+                {
+                    "stage": "page_layout_and_formulas",
+                    "page": pnum,
+                    "layout_boxes": len(page_layout_boxes),
+                    "onnx_display_formulas": len(formula_refs),
+                },
+            )
         line_fonts = classify_page_lines_onnx(prog_page, scan_g)
         manifest_txt, ref_cjk, ref_lines = _build_page_reference_manifest(
             prog_page,
@@ -2205,6 +2235,8 @@ def run_hierarchical_vlm_harness(
             expected_body_x0=m_l,
             line_fonts=line_fonts or None,
             body_script=inferred_fonts.body_script_class,
+            layout_boxes=page_layout_boxes or None,
+            formula_refs=formula_refs or None,
         )
         par_indent_truth, has_quote_blocks = parse_manifest_paragraph_truth(manifest_txt)
         ref_formulas = [

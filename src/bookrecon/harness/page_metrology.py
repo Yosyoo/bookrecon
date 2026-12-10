@@ -671,6 +671,8 @@ def _build_page_reference_manifest(
     expected_body_x0: float | None = None,
     line_fonts: dict[int, Any] | None = None,
     body_script: str = "songti",
+    layout_boxes: list[dict[str, Any]] | None = None,
+    formula_refs: list[Any] | None = None,
 ) -> tuple[str, str, list[str]]:
     """Build concise, high-recall content + prebuilt vector figure & `#table` asset manifest."""
     asset_staging_dir.mkdir(parents=True, exist_ok=True)
@@ -783,10 +785,49 @@ def _build_page_reference_manifest(
                     ref_texts.append(cap)
                     ref_lines.append(cap)
 
+    if formula_refs:
+        parts.append(
+            "\n=== LOCAL ONNX DISPLAY FORMULA REFERENCE "
+            "(PP-FormulaNet+ LaTeX — cross-check with scan, translate to Typst math, & keep `\\\\` line breaks!) ==="
+        )
+        for fi, fref in enumerate(formula_refs, 1):
+            fb = fref.bbox_bp if hasattr(fref, "bbox_bp") else fref["bbox_bp"]
+            fl = fref.latex if hasattr(fref, "latex") else fref["latex"]
+            parts.append(f"  [FORMULA #{fi}] (x={fb[0]:.0f}..{fb[2]:.0f}, y={fb[1]:.0f}..{fb[3]:.0f}) {fl}")
+
+    def _layout_role_for_box(lx0: float, ly0: float, lx1: float, ly1: float) -> str | None:
+        if not layout_boxes:
+            return None
+        area = max(1.0, (lx1 - lx0) * (ly1 - ly0))
+        best_r: str | None = None
+        best_ov = 0.42
+        for lb in layout_boxes:
+            bb = lb.get("bbox_bp")
+            if not bb or len(bb) != 4:
+                continue
+            ix0, iy0 = max(lx0, float(bb[0])), max(ly0, float(bb[1]))
+            ix1, iy1 = min(lx1, float(bb[2])), min(ly1, float(bb[3]))
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            ov = ((ix1 - ix0) * (iy1 - iy0)) / area
+            if ov >= best_ov:
+                best_ov = ov
+                best_r = str(lb.get("role") or lb.get("label") or "")
+        return best_r
+
     indexed_raw_lines = sorted(
         enumerate(prog_page.get("lines", []) or []),
         key=lambda pair: (round(float(pair[1].get("baseline_y_bp", 0.0)), 1), float(pair[1].get("x_bp", 0.0))),
     )
+    # Filter OCR noise that falls squarely inside decorative stamps/header logos/seals detected by PP-DocLayoutV3
+    if layout_boxes:
+        filtered_indexed = []
+        for oidx, ln in indexed_raw_lines:
+            sb = ln.get("source_bbox_bp")
+            if sb and len(sb) == 4 and _layout_role_for_box(float(sb[0]), float(sb[1]), float(sb[2]), float(sb[3])) == "stamp_or_seal":
+                continue
+            filtered_indexed.append((oidx, ln))
+        indexed_raw_lines = filtered_indexed
     raw_lines = [ln for _, ln in indexed_raw_lines]
     # Compute objective page text-column bounds (`body_x0`, `body_x1`) from BODY lines only,
     # anchored by `expected_body_x0` (book-wide locked margin) so full-page indented quotes
@@ -1073,6 +1114,16 @@ def _build_page_reference_manifest(
             al_tag = ""
 
         al_s = f" {al_tag}" if al_tag else ""
+        lay_role = _layout_role_for_box(x0, y0, x1, pl["y1"])
+        _lay_tag_map = {
+            "title": "[LAYOUT:Title]",
+            "footnote": "[LAYOUT:Footnote]",
+            "source_note": "[LAYOUT:SourceNote]",
+            "caption": "[LAYOUT:Caption]",
+            "aside": "[LAYOUT:Aside]",
+            "display_formula": "[LAYOUT:Formula]",
+        }
+        lay_tag = f" {_lay_tag_map[lay_role]}" if lay_role in _lay_tag_map else ""
         sc_tag = ""
         if (
             pl["onnx_script"] is not None
@@ -1082,7 +1133,7 @@ def _build_page_reference_manifest(
         ):
             wt_suffix = f"/{pl['onnx_weight'].title()}" if pl["onnx_weight"] in ("bold", "light") else ""
             sc_tag = f" [SCRIPT:{pl['onnx_script'].title()}{wt_suffix}]"
-        parts.append(f"  (x={x0:.0f}..{x1:.0f}, y={y0:.0f}) {tag}{al_s}{sc_tag} {txt}")
+        parts.append(f"  (x={x0:.0f}..{x1:.0f}, y={y0:.0f}) {tag}{al_s}{lay_tag}{sc_tag} {txt}")
         prev_body = pl
 
     ref_cjk = "".join(_RE_CJK.findall("".join(ref_texts)))
@@ -1097,11 +1148,22 @@ def parse_manifest_paragraph_truth(manifest_txt: str) -> tuple[list[tuple[str, s
         if "[QUOTE-CONT]" in ln or "[QUOTE-NEW-PAR]" in ln:
             has_quote_blocks = True
             continue
+        if any(
+            skip_t in ln
+            for skip_t in (
+                "[LAYOUT:Footnote]",
+                "[LAYOUT:SourceNote]",
+                "[LAYOUT:Title]",
+                "[LAYOUT:Caption]",
+                "[LAYOUT:Formula]",
+            )
+        ):
+            continue
         m = re.search(r"\[(PAR-INDENT-2em|PAR-FLUSH-0em)\]\s+(.+)$", ln)
         if not m:
             continue
         kind = "indent_2em" if m.group(1) == "PAR-INDENT-2em" else "flush_0em"
-        txt = m.group(2).strip()
+        txt = re.sub(r"^(?:\[(?:LAYOUT|SCRIPT):[^\]]+\]\s*)+", "", m.group(2).strip()).strip()
         # Exclude footnote lines (`①...`) so footnote text never collides with body prose matching
         if txt.startswith(("①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩")):
             continue

@@ -68,3 +68,62 @@ def run_doclayout(
         )
     out.sort(key=lambda b: (b.bbox_px[1], b.bbox_px[0]))
     return out
+
+
+# Canonical semantic role mapping across all 25 PP-DocLayoutV3 visual classes
+DOCLAYOUT_ROLE_MAP: dict[str, str] = {
+    "doc_title": "title",
+    "paragraph_title": "title",
+    "header": "header",
+    "footer": "footer",
+    "number": "folio",
+    "footnote": "footnote",
+    "vision_footnote": "source_note",
+    "figure_title": "caption",
+    "table_title": "caption",
+    "display_formula": "display_formula",
+    "inline_formula": "inline_formula",
+    "formula_number": "formula_number",
+    "aside_text": "aside",
+    "abstract": "abstract",
+    "algorithm": "algorithm",
+    "reference": "reference",
+    "reference_content": "reference",
+    "header_image": "stamp_or_seal",
+    "footer_image": "stamp_or_seal",
+    "seal": "stamp_or_seal",
+    "image": "figure",
+    "chart": "figure",
+    "table": "table",
+    "text": "text",
+    "vertical_text": "vertical_text",
+}
+
+
+def run_doclayout_bp(
+    work_gray: np.ndarray,
+    pw_bp: float,
+    ph_bp: float,
+    *,
+    min_score: float = 0.35,
+) -> list[dict[str, Any]]:
+    """Run PP-DocLayoutV3 and return all 25-class detections converted into page points (bp)."""
+    sh, sw = work_gray.shape[:2]
+    if sw < 16 or sh < 16 or pw_bp <= 1.0 or ph_bp <= 1.0:
+        return []
+    boxes = run_doclayout(work_gray, min_score=min_score)
+    sx, sy = pw_bp / sw, ph_bp / sh
+    return [
+        {
+            "label": b.label,
+            "role": DOCLAYOUT_ROLE_MAP.get(b.label, b.label),
+            "score": b.score,
+            "bbox_bp": [
+                round(b.bbox_px[0] * sx, 2),
+                round(b.bbox_px[1] * sy, 2),
+                round(b.bbox_px[2] * sx, 2),
+                round(b.bbox_px[3] * sy, 2),
+            ],
+        }
+        for b in boxes
+    ]
