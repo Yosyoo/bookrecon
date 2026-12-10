@@ -7,6 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pdfplumber
+import pytest
 
 from bookrecon.config import VLMConfig
 from bookrecon.harness import (
@@ -547,5 +548,108 @@ def test_deterministic_blockquote_gating_and_paragraph_indentation_enforcement()
     assert "#noindent[第二段" not in fixed and "第二段也是正常首行缩进的正文。" in fixed
     assert "#noindent[公式后的顶格续行漏掉了无缩进包装。]" in fixed
     assert "#noindent[新段落本该空两格" not in fixed and "新段落本该空两格却被错包了顶格。" in fixed
+
+
+def test_onnx_font_label_classifier_and_graceful_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify ONNX label taxonomy mapping and clean fallback when local weights are absent."""
+    from bookrecon.glyphs.font_detector_onnx import (
+        classify_book_role_scripts_onnx,
+        classify_font_label,
+        get_onnx_font_detector,
+        script_to_font_role,
+    )
+
+    assert classify_font_label("方正新书宋_GBK.ttf", 1) == ("songti", "regular")
+    assert classify_font_label("华康黑体W7(P).TTF", 0) == ("heiti", "bold")
+    assert classify_font_label("MHei PRC Light.ttf", 0) == ("heiti", "light")
+    assert classify_font_label("楷体_GB2312.TTF", 1) == ("kaiti", "regular")
+    assert classify_font_label("仿宋_GB2312.ttf", 1) == ("fangsong", "regular")
+
+    assert script_to_font_role("songti", "songti") == "body"
+    assert script_to_font_role("heiti", "songti") == "heading"
+    assert script_to_font_role("kaiti", "songti") == "secondary"
+    assert script_to_font_role("fangsong", "songti") == "fangsong"
+
+    # Graceful offline fallback when weights directory is absent
+    prog, _ = _make_minimal_book_context()
+    monkeypatch.setenv("BOOKRECON_FONT_ONNX_DIR", str(tmp_path / "nonexistent_weights"))
+    get_onnx_font_detector.cache_clear()
+    try:
+        assert get_onnx_font_detector() is None
+        assert classify_book_role_scripts_onnx(prog, {}) == {}
+    finally:
+        monkeypatch.delenv("BOOKRECON_FONT_ONNX_DIR", raising=False)
+        get_onnx_font_detector.cache_clear()
+
+
+def test_onnx_line_font_manifest_gating_and_header_weight(tmp_path: Path) -> None:
+    """Verify ONNX per-line font hints drive blockquote detection, [SCRIPT:...] tags, and header weight."""
+    from bookrecon.glyphs.font_detector_onnx import LineFontPrediction, get_onnx_font_detector
+    from bookrecon.harness.page_metrology import _build_page_reference_manifest
+
+    prog, tmpl = _make_minimal_book_context()
+    pal = build_typst_palette(tmpl)
+
+    # Verify HeaderMasterSpec.weight propagates cleanly into locked book_theme.typ
+    spec = BookHierarchySpec(
+        header=HeaderMasterSpec(font_role="heading", weight="light", size_pt=8.0),
+    )
+    theme = compile_book_theme_typst(spec, pal, tmpl, prog)
+    assert 'weight: "light"' in theme
+
+    # Verify ONNX per-line predictions detect unindented multi-line Kaiti quotes & tag Heiti headings
+    prog_page = {
+        "page_number": 1,
+        "width_bp": 455.0,
+        "height_bp": 640.0,
+        "body_size_pt": 10.5,
+        "lines": [
+            {"text": "正文基准段第一行用来建立版心左边界坐标基准线一", "source_bbox_bp": [56.0, 100.0, 400.0, 112.0], "baseline_y_bp": 110.0},
+            {"text": "一、黑体粗体小节标题", "source_bbox_bp": [78.0, 130.0, 220.0, 143.0], "baseline_y_bp": 141.0},
+            {"text": "未缩进楷体引文第一行内容测试样例一二三四五六七", "source_bbox_bp": [56.0, 160.0, 400.0, 172.0], "baseline_y_bp": 170.0},
+            {"text": "未缩进楷体引文第二行连续内容测试样例八九十十一", "source_bbox_bp": [56.0, 178.0, 398.0, 190.0], "baseline_y_bp": 188.0},
+        ],
+        "nontext_blocks": [],
+    }
+    mock_preds = {
+        0: LineFontPrediction(script_class="songti", weight_class="regular", confidence=0.98, top_font_name="Song"),
+        1: LineFontPrediction(script_class="heiti", weight_class="bold", confidence=0.99, top_font_name="HeiBold"),
+        2: LineFontPrediction(script_class="kaiti", weight_class="regular", confidence=0.96, top_font_name="Kai"),
+        3: LineFontPrediction(script_class="kaiti", weight_class="regular", confidence=0.97, top_font_name="Kai"),
+    }
+    manifest, _, _ = _build_page_reference_manifest(
+        prog_page,
+        pal,
+        tmp_path / "assets",
+        500.0,
+        expected_body_x0=56.0,
+        line_fonts=mock_preds,
+        body_script="songti",
+    )
+    assert "[SCRIPT:Heiti/Bold]" in manifest
+    assert "[QUOTE-CONT]" in manifest or "[QUOTE-NEW-PAR]" in manifest
+
+    # Conditional live ONNX smoke check when local weights are staged in models/
+    det = get_onnx_font_detector()
+    if det is not None:
+        import pypdfium2 as pdfium
+
+        crops: list[np.ndarray] = []
+        samples = [
+            ('FZShuSong-Z01', 'regular', '传统学术书籍正文排版样例测试字符'),
+            ('FandolHei', 'bold', '第三章 线性空间与线性变换标题'),
+            ('FZKai-Z03', 'regular', '资料来源：历史档案文献引文楷体测试'),
+        ]
+        for idx, (fam, wt, txt) in enumerate(samples):
+            src = f'#set page(width: 320pt, height: 40pt, margin: 6pt)\n#text(font: "{fam}", weight: "{wt}", size: 12pt)[{txt}]\n'
+            r = compile_book_typst(src, pal, tmp_path / f"onnx_syn_{idx}", ppi=240.0)
+            pdoc = pdfium.PdfDocument(str(r.pdf_path))
+            crops.append(np.asarray(pdoc[0].render(scale=300.0 / 72.0).to_pil().convert("L")))
+            pdoc.close()
+        preds = det.predict_batch(crops)
+        assert preds[0].script_class == "songti"
+        assert preds[1].script_class == "heiti"
+        assert preds[2].script_class == "kaiti"
+
 
 

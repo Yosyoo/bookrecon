@@ -54,6 +54,7 @@ from ..glyphs.font_catalog import (
     discover_multiscript_catalog,
     infer_book_font_palette_mllm,
 )
+from ..glyphs.font_detector_onnx import classify_page_lines_onnx
 from ..program import BookProgram
 from ..spec.book_census import (
     WholeBookCensus,
@@ -113,6 +114,7 @@ class HeaderMasterSpec(BaseModel):
     even_align: Literal["left", "center", "right", "split"] = "left"
     rule_style: Literal["none", "full_below", "flanking_short", "double_below", "box_frame"] = "none"
     font_role: FontRole = "body"
+    weight: Literal["light", "regular", "bold"] = "regular"
     size_pt: float = 8.0
 
 
@@ -598,7 +600,7 @@ def compile_book_theme_typst(
         "// --- Page Master: Running Header & Footer (Odd/Even Mirrored) ---",
         "#let page-header(title, folio: none, is_odd: true) = {",
         "  set par(first-line-indent: 0pt)",
-        f"  set text(font: {hdr_fvar}, size: {hdr.size_pt:.2f}pt, weight: \"regular\")",
+        f'  set text(font: {hdr_fvar}, size: {hdr.size_pt:.2f}pt, weight: "{hdr.weight}")',
         f"  let content_line = if is_odd {{ {odd_hdr_expr} }} else {{ {even_hdr_expr} }}",
         hdr_body,
         "}",
@@ -1549,6 +1551,7 @@ def infer_book_hierarchy_spec(
             even_align=hdr_even_default,  # type: ignore[arg-type]
             rule_style=hdr_rule_default,  # type: ignore[arg-type]
             font_role=inferred_fonts.header_cjk_role,  # type: ignore[arg-type]
+            weight=inferred_fonts.header_cjk_weight,  # type: ignore[arg-type]
         ),
         footer=FooterMasterSpec(
             present=ftr_present_default,
@@ -1563,7 +1566,7 @@ def infer_book_hierarchy_spec(
         indent_quote=IndentQuoteSpec(font_role=inferred_fonts.quote_cjk_role),  # type: ignore[arg-type]
         table_block=TableBlockSpec(
             caption_font_role=inferred_fonts.caption_cjk_role,  # type: ignore[arg-type]
-            note_font_role=inferred_fonts.footnote_cjk_role,  # type: ignore[arg-type]
+            note_font_role=inferred_fonts.source_note_cjk_role,  # type: ignore[arg-type]
         ),
         footnote=FootnoteSpec(
             font_role=inferred_fonts.footnote_cjk_role,  # type: ignore[arg-type]
@@ -1637,16 +1640,17 @@ def infer_book_hierarchy_spec(
         data["period_char"] = period_char
         data["ineq_style"] = "slanted" if (has_slanted_ineq or data.get("ineq_style") == "slanted") else "flat"
         data["bold_vector_style"] = inferred_fonts.math_bold_vector_style
-        # Honor 300-DPI Font Forensic Arbiter's zoomed role-font classifications!
-        if inferred_fonts.source == "mllm_arbitrated":
+        # Honor 300-DPI deterministic ONNX + Font Forensic Arbiter role-font classifications!
+        if inferred_fonts.source == "mllm_arbitrated" or inferred_fonts.onnx_role_votes:
             data["figure_caption_font_role"] = inferred_fonts.caption_cjk_role
             data["figure_caption_bold"] = inferred_fonts.caption_cjk_role == "heading"
             if isinstance(data.get("header"), dict):
                 data["header"]["font_role"] = inferred_fonts.header_cjk_role
+                data["header"]["weight"] = inferred_fonts.header_cjk_weight
             if isinstance(data.get("footnote"), dict):
                 data["footnote"]["font_role"] = inferred_fonts.footnote_cjk_role
             if isinstance(data.get("table_block"), dict):
-                data["table_block"]["note_font_role"] = inferred_fonts.footnote_cjk_role
+                data["table_block"]["note_font_role"] = inferred_fonts.source_note_cjk_role
                 data["table_block"]["caption_font_role"] = inferred_fonts.caption_cjk_role
             if isinstance(data.get("indent_quote"), dict):
                 data["indent_quote"]["font_role"] = inferred_fonts.quote_cjk_role
@@ -1901,6 +1905,7 @@ def _calibrate_global_hierarchy_across_pages(
                 # Never overwrite high-confidence pixel-verified header/footer geometry on downscaled sheets!
                 if k == "header" and rule_geom is not None:
                     v_clean.pop("font_role", None)
+                    v_clean.pop("weight", None)
                     if float(rule_geom.get("header_rule_confidence", 0.0)) >= 0.80:
                         v_clean.pop("rule_style", None)
                     if rule_geom.get("header_odd_align") and rule_geom.get("header_even_align"):
@@ -2168,6 +2173,7 @@ def run_hierarchical_vlm_harness(
                             },
                         )
 
+        line_fonts = classify_page_lines_onnx(prog_page, scan_g)
         manifest_txt, ref_cjk, ref_lines = _build_page_reference_manifest(
             prog_page,
             palette,
@@ -2175,6 +2181,8 @@ def run_hierarchical_vlm_harness(
             body_h,
             prebuilt_tables=prebuilt_tables or None,
             expected_body_x0=m_l,
+            line_fonts=line_fonts or None,
+            body_script=inferred_fonts.body_script_class,
         )
         par_indent_truth, has_quote_blocks = parse_manifest_paragraph_truth(manifest_txt)
         ref_formulas = [

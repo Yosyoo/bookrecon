@@ -669,6 +669,8 @@ def _build_page_reference_manifest(
     *,
     prebuilt_tables: dict[int, tuple[str, list[str]]] | None = None,
     expected_body_x0: float | None = None,
+    line_fonts: dict[int, Any] | None = None,
+    body_script: str = "songti",
 ) -> tuple[str, str, list[str]]:
     """Build concise, high-recall content + prebuilt vector figure & `#table` asset manifest."""
     asset_staging_dir.mkdir(parents=True, exist_ok=True)
@@ -781,10 +783,11 @@ def _build_page_reference_manifest(
                     ref_texts.append(cap)
                     ref_lines.append(cap)
 
-    raw_lines = sorted(
-        prog_page.get("lines", []) or [],
-        key=lambda ln: (round(float(ln.get("baseline_y_bp", 0.0)), 1), float(ln.get("x_bp", 0.0))),
+    indexed_raw_lines = sorted(
+        enumerate(prog_page.get("lines", []) or []),
+        key=lambda pair: (round(float(pair[1].get("baseline_y_bp", 0.0)), 1), float(pair[1].get("x_bp", 0.0))),
     )
+    raw_lines = [ln for _, ln in indexed_raw_lines]
     # Compute objective page text-column bounds (`body_x0`, `body_x1`) from BODY lines only,
     # anchored by `expected_body_x0` (book-wide locked margin) so full-page indented quotes
     # (e.g. an entire page inside a 2em blockquote) never collapse `body_x0` onto the 2em edge!
@@ -825,7 +828,7 @@ def _build_page_reference_manifest(
     # Pre-extract geometric records for paragraph-start vs wrapped-continuation classification.
     # CRITICAL: NEVER tag wrapped lines 2..N of an indented paragraph as `[FLUSH-LEFT]`!
     parsed_lines: list[dict[str, Any]] = []
-    for ln in raw_lines:
+    for orig_idx, ln in indexed_raw_lines:
         txt = str(ln.get("text", "")).strip()
         if not txt:
             continue
@@ -835,6 +838,7 @@ def _build_page_reference_manifest(
         x1 = float(sb[2]) if sb else (x0 + float(ln.get("width_bp", 0.0)))
         y1 = float(sb[3]) if sb else (y0 + body_pt_est)
         role = str(ln.get("style_id", "body"))
+        lf = line_fonts.get(orig_idx) if line_fonts else None
         parsed_lines.append(
             {
                 "txt": txt,
@@ -846,6 +850,9 @@ def _build_page_reference_manifest(
                 "role": role,
                 "is_formula": bool(ln.get("is_formula")),
                 "is_margin": role in ("header", "folio") or y0 < 0.075 * page_h_est or y0 > 0.925 * page_h_est,
+                "onnx_script": lf.script_class if lf is not None else None,
+                "onnx_weight": lf.weight_class if lf is not None else None,
+                "onnx_conf": float(lf.confidence) if lf is not None else 0.0,
             }
         )
 
@@ -911,9 +918,58 @@ def _build_page_reference_manifest(
             for k in range(i, j)
         )
         if has_shifted_wrap:
-            for k in range(i, j + 1):
-                is_quote_line[k] = True
+            # Cross-check against ONNX script when available: if >=60% of lines in the run are high-confidence
+            # body script (e.g. Songti), do NOT misclassify normal Songti text as a secondary-font blockquote!
+            run_onnx = [
+                parsed_lines[k]
+                for k in range(i, j + 1)
+                if parsed_lines[k]["onnx_script"] is not None and parsed_lines[k]["onnx_conf"] >= 0.72
+            ]
+            mostly_body_script = (
+                len(run_onnx) >= 2
+                and sum(1 for r in run_onnx if r["onnx_script"] == body_script) / len(run_onnx) >= 0.65
+            )
+            if not mostly_body_script:
+                for k in range(i, j + 1):
+                    is_quote_line[k] = True
         i = max(i + 1, j + 1)
+
+    # Also detect unindented multi-line secondary-font (Kaiti/Fangsong) blockquotes directly from ONNX pixels!
+    _re_source_cap = re.compile(r"^(?:资料来源|数据来源|来源|注\s*[:：]|图\s*\d|表\s*\d)")
+    if line_fonts and body_script == "songti":
+        k_run = 0
+        while k_run < len(parsed_lines):
+            pl_k = parsed_lines[k_run]
+            if (
+                not is_quote_line[k_run]
+                and not pl_k["is_margin"]
+                and not pl_k["is_formula"]
+                and not pl_k["txt"].startswith(_fn_starts)
+                and not _re_source_cap.match(pl_k["txt"])
+                and pl_k["onnx_script"] in ("kaiti", "fangsong")
+                and pl_k["onnx_conf"] >= 0.78
+            ):
+                k_end = k_run
+                while k_end + 1 < len(parsed_lines):
+                    nxt_k = parsed_lines[k_end + 1]
+                    if (
+                        not nxt_k["is_margin"]
+                        and not nxt_k["is_formula"]
+                        and not nxt_k["txt"].startswith(_fn_starts)
+                        and not _re_source_cap.match(nxt_k["txt"])
+                        and nxt_k["onnx_script"] in ("kaiti", "fangsong")
+                        and nxt_k["onnx_conf"] >= 0.72
+                        and 0.0 < (nxt_k["y0"] - parsed_lines[k_end]["y0"]) <= 2.0 * pitch_est
+                    ):
+                        k_end += 1
+                    else:
+                        break
+                if (k_end - k_run + 1) >= 2:
+                    for m_k in range(k_run, k_end + 1):
+                        is_quote_line[m_k] = True
+                k_run = k_end + 1
+            else:
+                k_run += 1
 
     def _is_quote_2em(idx: int) -> bool:
         return is_quote_line[idx]
@@ -1008,7 +1064,16 @@ def _build_page_reference_manifest(
             al_tag = ""
 
         al_s = f" {al_tag}" if al_tag else ""
-        parts.append(f"  (x={x0:.0f}..{x1:.0f}, y={y0:.0f}) {tag}{al_s} {txt}")
+        sc_tag = ""
+        if (
+            pl["onnx_script"] is not None
+            and pl["onnx_conf"] >= 0.80
+            and pl["onnx_script"] != body_script
+            and not is_quote_line[idx]
+        ):
+            wt_suffix = f"/{pl['onnx_weight'].title()}" if pl["onnx_weight"] in ("bold", "light") else ""
+            sc_tag = f" [SCRIPT:{pl['onnx_script'].title()}{wt_suffix}]"
+        parts.append(f"  (x={x0:.0f}..{x1:.0f}, y={y0:.0f}) {tag}{al_s}{sc_tag} {txt}")
         prev_body = pl
 
     ref_cjk = "".join(_RE_CJK.findall("".join(ref_texts)))

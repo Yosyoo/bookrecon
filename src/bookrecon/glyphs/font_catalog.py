@@ -218,10 +218,14 @@ class InferredFontPalette(BaseModel):
     primary_latin_role: Literal["serif", "sans"] = "serif"
     math_family: str = "TeX Gyre Termes Math"
     math_bold_vector_style: Literal["bold_upright", "blackboard"] = "bold_upright"
+    body_script_class: Literal["songti", "heiti", "kaiti", "fangsong"] = "songti"
     header_cjk_role: Literal["body", "heading", "secondary", "fangsong"] = "body"
+    header_cjk_weight: Literal["light", "regular", "bold"] = "regular"
     footnote_cjk_role: Literal["body", "heading", "secondary", "fangsong"] = "body"
+    source_note_cjk_role: Literal["body", "heading", "secondary", "fangsong"] = "body"
     caption_cjk_role: Literal["body", "heading", "secondary", "fangsong"] = "heading"
     quote_cjk_role: Literal["secondary", "fangsong", "body"] = "secondary"
+    onnx_role_votes: dict[str, Any] = Field(default_factory=dict)
     specimen_sheet_path: str | None = None
     source: Literal["mllm_arbitrated", "s4_catalog_fallback"] = "s4_catalog_fallback"
     reasoning: str = ""
@@ -909,6 +913,65 @@ def infer_book_font_palette_mllm(
         math_family=math_retrieved,
     )
 
+    from .font_detector_onnx import classify_book_role_scripts_onnx, script_to_font_role
+
+    onnx_votes = classify_book_role_scripts_onnx(program, scan_grays)
+    body_script = onnx_votes["body"].script_class if "body" in onnx_votes else "songti"
+
+    def _apply_onnx_roles(pal_obj: InferredFontPalette) -> InferredFontPalette:
+        if not onnx_votes:
+            return pal_obj
+        upd: dict[str, Any] = {
+            "body_script_class": body_script,
+            "onnx_role_votes": {k: v.model_dump() for k, v in onnx_votes.items()},
+        }
+        if "header" in onnx_votes and onnx_votes["header"].confidence >= 0.65:
+            upd["header_cjk_role"] = script_to_font_role(onnx_votes["header"].script_class, body_script)
+            upd["header_cjk_weight"] = onnx_votes["header"].weight_class
+        if "footnote" in onnx_votes and onnx_votes["footnote"].confidence >= 0.65:
+            upd["footnote_cjk_role"] = script_to_font_role(onnx_votes["footnote"].script_class, body_script)
+        if "source_note" in onnx_votes and onnx_votes["source_note"].confidence >= 0.65:
+            upd["source_note_cjk_role"] = script_to_font_role(onnx_votes["source_note"].script_class, body_script)
+        elif "footnote" in onnx_votes and onnx_votes["footnote"].confidence >= 0.65:
+            upd["source_note_cjk_role"] = script_to_font_role(onnx_votes["footnote"].script_class, body_script)
+        if "caption" in onnx_votes and onnx_votes["caption"].confidence >= 0.65:
+            upd["caption_cjk_role"] = script_to_font_role(onnx_votes["caption"].script_class, body_script)
+        if "quote" in onnx_votes and onnx_votes["quote"].confidence >= 0.65:
+            qr = script_to_font_role(onnx_votes["quote"].script_class, body_script)
+            upd["quote_cjk_role"] = qr if qr in ("secondary", "fangsong", "body") else "secondary"
+        # When ONNX objectively verifies headings are BOLD Heiti, ensure `heading_cjk_family` supports true bold weight!
+        if (
+            "heading" in onnx_votes
+            and onnx_votes["heading"].script_class == "heiti"
+            and onnx_votes["heading"].weight_class == "bold"
+            and onnx_votes["heading"].confidence >= 0.70
+        ):
+            cur_ent = next(
+                (e for e in catalog.families if e.family.lower() == pal_obj.heading_cjk_family.lower()),
+                None,
+            )
+            has_true_bold = cur_ent is not None and any(
+                any(k in w.lower() for k in ("bold", "heavy", "semibold", "black", "demi"))
+                for w in cur_ent.weights
+            )
+            if not has_true_bold:
+                bold_heiti = next(
+                    (
+                        e.family
+                        for e in catalog.by_category("cjk_heiti")
+                        if any(
+                            any(k in w.lower() for k in ("bold", "heavy", "semibold", "black"))
+                            for w in e.weights
+                        )
+                    ),
+                    None,
+                )
+                if bold_heiti:
+                    upd["heading_cjk_family"] = bold_heiti
+                    upd["heading_cjk_weight"] = "bold"
+        return pal_obj.model_copy(update=upd)
+
+    fallback = _apply_onnx_roles(fallback)
     crops, samples = _extract_role_crops_and_samples(program, scan_grays)
     specimen_png = _render_candidate_specimen_sheet(catalog, crops, samples, work_dir)
     if specimen_png is not None:
@@ -1007,6 +1070,7 @@ def infer_book_font_palette_mllm(
         fangsong_family=_pick_any_cjk(data.get("fangsong_family", ""), "cjk_fangsong", fallback.fangsong_family),
         header_cjk_role=_hdr_r if _hdr_r in _valid_roles else "body",  # type: ignore[arg-type]
         footnote_cjk_role=_fn_r if _fn_r in _valid_roles else "body",  # type: ignore[arg-type]
+        source_note_cjk_role=_fn_r if _fn_r in _valid_roles else "body",  # type: ignore[arg-type]
         caption_cjk_role=_cap_r if _cap_r in _valid_roles else "heading",  # type: ignore[arg-type]
         quote_cjk_role=_qt_r if _qt_r in ("secondary", "fangsong", "body") else "secondary",  # type: ignore[arg-type]
         latin_serif_family=catalog.resolve_family(
@@ -1027,4 +1091,4 @@ def infer_book_font_palette_mllm(
         source="mllm_arbitrated",
         reasoning=str(data.get("reasoning", ""))[:400],
     )
-    return inferred, catalog
+    return _apply_onnx_roles(inferred), catalog
