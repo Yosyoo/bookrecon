@@ -207,6 +207,8 @@ class IndentQuoteSpec(BaseModel):
     right_indent_em: float = 0.0
     first_line_indent_em: float = 2.0
     space_v_em: float = 0.45
+    leading_pt: float | None = None
+    tracking_em: float | None = None
 
 
 class CalloutBoxSpec(BaseModel):
@@ -309,6 +311,7 @@ class RelationalPageTelemetry(BaseModel):
     missing_lines: list[str] = Field(default_factory=list)
     missing_formulas: list[str] = Field(default_factory=list)
     missing_figures: list[str] = Field(default_factory=list)
+    missing_blockquote: bool = False
     qa_defects_found: int = 0
     rounds_executed: int = 0
 
@@ -363,6 +366,56 @@ def _detect_circled_footnotes(program: BookProgram) -> bool:
             if in_bottom_zone or role in ("footnote", "secondary_1"):
                 hits += 1
     return hits >= 1
+
+
+def _measure_indent_quote_line_grid(
+    program: BookProgram,
+    body_pt: float,
+) -> tuple[float | None, float | None]:
+    """Measure exact pixel-verified `(leading_pt, tracking_em)` for blockquote lines across the book."""
+    q_dys: list[float] = []
+    q_char_pitches: list[float] = []
+    for pg in program.content.get("pages", []):
+        pw = float(pg.get("width_bp", 420.0) or 420.0)
+        ph = float(pg.get("height_bp", 595.0) or 595.0)
+        qlines: list[tuple[float, float, float, str]] = []
+        for ln in pg.get("lines", []) or []:
+            role = str(ln.get("style_id", "body"))
+            if role not in ("quote", "secondary_2"):
+                continue
+            sb = ln.get("source_bbox_bp")
+            txt = str(ln.get("text", "")).strip()
+            if not txt or not sb or len(sb) != 4:
+                continue
+            bx0, by0, bx1, _by1 = (float(v) for v in sb)
+            if by0 < 0.08 * ph or by0 > 0.90 * ph:
+                continue
+            qlines.append((by0, bx0, bx1, txt))
+        if len(qlines) < 3:
+            continue
+        qlines.sort(key=lambda item: item[0])
+        for i in range(1, len(qlines)):
+            dy = qlines[i][0] - qlines[i - 1][0]
+            if 0.85 * body_pt <= dy <= 2.35 * body_pt:
+                q_dys.append(dy)
+        for _y0, x0, x1, txt in qlines:
+            lw = x1 - x0
+            if lw < 0.55 * pw:
+                continue
+            # Effective em-width count: CJK / fullwidth = 1.0, narrow ASCII = 0.5
+            eff_n = sum(1.0 if ord(ch) > 127 else 0.5 for ch in txt if not ch.isspace())
+            if eff_n >= 18.0:
+                q_char_pitches.append(lw / eff_n)
+
+    q_leading: float | None = None
+    if len(q_dys) >= 4:
+        med_dy = float(np.median(q_dys))
+        q_leading = max(2.0, round(med_dy - 0.863 * body_pt, 2))
+    q_tracking: float | None = None
+    if len(q_char_pitches) >= 4:
+        med_cp = float(np.median(q_char_pitches))
+        q_tracking = round(max(-0.04, min(0.12, med_cp / max(body_pt, 6.0) - 1.0)), 4)
+    return q_leading, q_tracking
 
 
 def _detect_slanted_inequalities(program: BookProgram) -> bool:
@@ -611,6 +664,7 @@ def compile_book_theme_typst(
         f"#let PAR_SPACING = {par_spacing:.2f}pt",
         "#let IS_ODD_PAGE = true",
         '#let FIG_SCALE_STATE = state("bookrecon-fig-scale", 1.0)',
+        '#let LEAD_SCALE_STATE = state("bookrecon-lead-scale", 1.0)',
         "#let arc(body) = context {",
         "  let m = measure($#body$)",
         "  let w = m.width",
@@ -687,13 +741,17 @@ def compile_book_theme_typst(
         "}",
         "",
         "#let indent-quote(body) = {",
-        f"  v({iq.space_v_em:.2f}em)",
+        f"  v({iq.space_v_em:.2f}em, weak: true)",
         f"  pad(left: {iq.left_indent_em:.2f}em, right: {iq.right_indent_em:.2f}em)[",
-        f"    #set text(font: {_font_role_var(iq.font_role)}, size: {body_pt if abs(iq.size_pt - body_pt) <= 0.6 else iq.size_pt:.2f}pt, tracking: BODY_TRACKING)",
-        f"    #set par(first-line-indent: (amount: {iq.first_line_indent_em:.2f}em, all: true), justify: true)",
-        "    #body",
+        f"    #set text(font: {_font_role_var(iq.font_role)}, size: {body_pt if abs(iq.size_pt - body_pt) <= 0.6 else iq.size_pt:.2f}pt, "
+        + (f"tracking: {iq.tracking_em:.4f}em)" if iq.tracking_em is not None else "tracking: BODY_TRACKING)"),
+        (
+            f"    #context {{ let ls = LEAD_SCALE_STATE.get(); set par(leading: {iq.leading_pt:.2f}pt * ls, spacing: {iq.leading_pt:.2f}pt * ls, first-line-indent: (amount: {iq.first_line_indent_em:.2f}em, all: true), justify: true); body }}"
+            if iq.leading_pt is not None
+            else f"    #set par(first-line-indent: (amount: {iq.first_line_indent_em:.2f}em, all: true), justify: true)\n    #body"
+        ),
         "  ]",
-        f"  v({iq.space_v_em:.2f}em)",
+        f"  v({iq.space_v_em:.2f}em, weak: true)",
         "}",
         "",
         "#let blockquote(body) = indent-quote(body)",
@@ -1357,9 +1415,12 @@ def _page_setup_block(
     if micro_scale < 0.995:
         eq_gap = round(0.44 * micro_scale * micro_scale, 3)
         fit_lines += (
+            f"#LEAD_SCALE_STATE.update({micro_scale:.3f})\n"
             f"#set par(leading: BODY_LEADING * {micro_scale:.3f}, spacing: PAR_SPACING * {micro_scale:.3f})\n"
             f"#show math.equation.where(block: true): set block(above: {eq_gap:.3f}em, below: {eq_gap:.3f}em)\n"
         )
+    else:
+        fit_lines += "#LEAD_SCALE_STATE.update(1.000)\n"
     if text_scale < 0.995:
         fit_lines += f"#set text(size: BODY_SIZE * {text_scale:.3f})\n"
     return (
@@ -1790,6 +1851,8 @@ def _verify_page_structural(
     actual_pages: int,
     image_xobjects: int,
     violations_stripped: int,
+    *,
+    require_blockquote: bool = False,
 ) -> RelationalPageTelemetry:
     """Objective non-pixel structural & content verifier (recall, overflow, collisions, figure & formula presence)."""
     from ..bench.strict_eval import _count_char_overlap_collisions
@@ -1853,6 +1916,9 @@ def _verify_page_structural(
         else 1.0
     )
 
+    missing_blockquote = bool(
+        require_blockquote and "#blockquote" not in composed_typst and "#indent-quote" not in composed_typst
+    )
     return RelationalPageTelemetry(
         page_number=page_number,
         compiled=True,
@@ -1870,6 +1936,7 @@ def _verify_page_structural(
         missing_lines=missing_lines[:8],
         missing_formulas=missing_formulas[:5],
         missing_figures=missing_figures,
+        missing_blockquote=missing_blockquote,
     )
 
 
@@ -1879,6 +1946,8 @@ def _structural_score(tel: RelationalPageTelemetry) -> float:
         return -1e6
     sc = 0.0
     sc -= 200.0 * max(0, tel.page_count - 1)
+    if tel.missing_blockquote:
+        sc -= 140.0
     sc -= 80.0 * len(tel.missing_figures)
     sc -= 25.0 * tel.bare_math_leaks
     sc -= 25.0 * tel.literal_dollar_leaks
@@ -2165,18 +2234,25 @@ def run_hierarchical_vlm_harness(
             exemplar_grays=exemplar_grays or None,
             boards_output_dir=out,
         )
-    # Bind discovered cross-page master vector header logos onto locked `spec.header`!
+    # Bind discovered cross-page master vector header logos & pixel-measured quote line-grid onto locked `spec`!
+    q_lead_meas, q_track_meas = _measure_indent_quote_line_grid(program, float(template.body_size_pt))
+    spec_updates: dict[str, Any] = {}
     if header_assets.odd_logo is not None or header_assets.even_logo is not None:
-        spec = spec.model_copy(
+        spec_updates["header"] = spec.header.model_copy(
             update={
-                "header": spec.header.model_copy(
-                    update={
-                        "odd_logo": header_assets.odd_logo or spec.header.odd_logo,
-                        "even_logo": header_assets.even_logo or spec.header.even_logo,
-                    }
-                )
+                "odd_logo": header_assets.odd_logo or spec.header.odd_logo,
+                "even_logo": header_assets.even_logo or spec.header.even_logo,
             }
         )
+    if q_lead_meas is not None or q_track_meas is not None:
+        spec_updates["indent_quote"] = spec.indent_quote.model_copy(
+            update={
+                "leading_pt": q_lead_meas if q_lead_meas is not None else spec.indent_quote.leading_pt,
+                "tracking_em": q_track_meas if q_track_meas is not None else spec.indent_quote.tracking_em,
+            }
+        )
+    if spec_updates:
+        spec = spec.model_copy(update=spec_updates)
     spec_path = out / "hierarchy_spec.json"
     spec_path.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
     theme_typ = compile_book_theme_typst(spec, palette, template, program, inferred_fonts=inferred_fonts)
@@ -2420,15 +2496,36 @@ def run_hierarchical_vlm_harness(
                 full_doc = cur_theme_typ + "\n" + setup + "\n" + clean_body + "\n"
                 try:
                     res = compile_book_typst(full_doc, palette, st["p_work"], ppi=ppi)
-                    if res.page_count > 1 and allow_micro_fit:
-                        for m_sc, t_sc, f_sc in (
-                            (0.93, 1.0, 1.0),
-                            (0.86, 1.0, 0.92),
-                            (0.80, 1.0, 0.85),
-                            (0.80, 0.96, 0.78),
-                            (0.75, 0.93, 0.68),
-                            (0.70, 0.90, 0.56),
-                        ):
+                    # Line-grid-first gentle leading fit: if a structurally complete page spills ONLY 1..3 lines onto
+                    # page 2 (tiny 1-3% vertical pitch drift), absorb it cleanly via leading-only scaling (`text_scale=1.0`,
+                    # `fig_scale=1.0`) BEFORE ever firing an overflow alarm that tempts the VLM to drop `#blockquote`!
+                    gentle_spilled_ok = False
+                    if res.page_count == 2 and not allow_micro_fit:
+                        try:
+                            with pdfplumber.open(res.pdf_path) as _pchk:
+                                p2_lines = _pchk.pages[1].extract_text_lines() if len(_pchk.pages) >= 2 else []
+                            gentle_spilled_ok = len(p2_lines) <= 3
+                        except Exception:  # noqa: BLE001
+                            gentle_spilled_ok = False
+                    if res.page_count > 1 and (allow_micro_fit or gentle_spilled_ok):
+                        fit_schedule = (
+                            (
+                                (0.93, 1.0, 1.0),
+                                (0.86, 1.0, 0.92),
+                                (0.80, 1.0, 0.85),
+                                (0.80, 0.96, 0.78),
+                                (0.75, 0.93, 0.68),
+                                (0.70, 0.90, 0.56),
+                            )
+                            if allow_micro_fit
+                            else (
+                                (0.97, 1.0, 1.0),
+                                (0.94, 1.0, 1.0),
+                                (0.91, 1.0, 1.0),
+                                (0.88, 1.0, 1.0),
+                            )
+                        )
+                        for m_sc, t_sc, f_sc in fit_schedule:
                             setup_f = _page_setup_block(
                                 st["pw"],
                                 st["ph"],
@@ -2531,6 +2628,7 @@ def run_hierarchical_vlm_harness(
             comp_res.page_count,
             comp_res.total_image_xobjects,
             violations,
+            require_blockquote=bool(st.get("has_quote_blocks", False)),
         )
         tel.rounds_executed = rnd
         tel.qa_defects_found = qa_defects
@@ -2653,9 +2751,15 @@ def run_hierarchical_vlm_harness(
             tel: RelationalPageTelemetry = st["cur_tel"]
 
             hard_issues: list[str] = []
+            if tel.missing_blockquote:
+                hard_issues.append(
+                    "MISSING #blockquote[...]: ONNX/geometry verified secondary-font blockquote paragraphs on this page — "
+                    "wrap them in `#blockquote[...]` (with `#noindent` ONLY on `[QUOTE-CONT]` page-top continuations) and "
+                    "NEVER delete `#blockquote[...]` to save vertical space!"
+                )
             if tel.page_count > 1:
                 hard_issues.append(
-                    f"OVERFLOW: page spilled onto {tel.page_count} pages! Fit cleanly on 1 page by: (a) putting ALL equations/lines sitting beside a `#side-figure` inside its `[...]` body (not below!), (b) setting compact `fig-width: 52%` on `#figure-row` when subfigures are oversized, and (c) removing redundant blank lines (NEVER add negative #v!)."
+                    f"OVERFLOW: page spilled onto {tel.page_count} pages! Fit cleanly on 1 page by: (a) putting ALL equations/lines sitting beside a `#side-figure` inside its `[...]` body (not below!), (b) setting compact `fig-width: 52%` on `#figure-row` when subfigures are oversized, and (c) removing redundant blank lines (NEVER delete `#blockquote[...]`, drop text, or add negative #v!)."
                 )
             if tel.missing_figures:
                 hard_issues.append(

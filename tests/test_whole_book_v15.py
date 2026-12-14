@@ -943,6 +943,57 @@ def test_master_header_logo_vector_extraction_and_cross_page_header_consensus(tm
     assert comp.total_image_xobjects == 0
 
 
+def test_quote_line_grid_measurement_weak_spacing_and_symmetric_blockquote_gate(tmp_path: Path) -> None:
+    """Verify per-role quote line-grid measurement, weak boundary spacing, and symmetric missing_blockquote penalty."""
+    from bookrecon.harness.hierarchical_vlm import (
+        IndentQuoteSpec,
+        RelationalPageTelemetry,
+        _measure_indent_quote_line_grid,
+        _structural_score,
+    )
+
+    prog, tmpl = _make_minimal_book_context()
+    pal = build_typst_palette(tmpl)
+    # Build 6 synthetic quote lines at dy=16.6pt, width=326pt, 31 CJK chars -> pitch ~10.52pt (tracking ~0.052em)
+    sample_line = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌"
+    assert len(sample_line) == 31
+    prog.content["pages"] = [
+        {
+            "page_number": 1,
+            "width_bp": 444.0,
+            "height_bp": 648.0,
+            "lines": [
+                {
+                    "text": sample_line,
+                    "source_bbox_bp": [74.0, 80.0 + i * 16.6, 400.0, 90.0 + i * 16.6],
+                    "style_id": "secondary_2",
+                }
+                for i in range(6)
+            ],
+        }
+    ]
+    q_lead, q_track = _measure_indent_quote_line_grid(prog, 10.0)
+    assert q_lead is not None and 7.5 <= q_lead <= 8.4
+    assert q_track is not None and 0.04 <= q_track <= 0.07
+
+    # Compile theme with measured quote line-grid -> must emit weak boundary v() + LEAD_SCALE_STATE
+    spec = BookHierarchySpec(
+        indent_quote=IndentQuoteSpec(leading_pt=q_lead, tracking_em=q_track),
+    )
+    theme = compile_book_theme_typst(spec, pal, tmpl, prog)
+    assert "weak: true" in theme
+    assert "LEAD_SCALE_STATE" in theme
+    doc = theme + "\n#set page(width: 444pt, height: 220pt, margin: 48pt)\n#blockquote[\n#noindent[测试弱边界引文。]\n]\n"
+    comp = compile_book_typst(doc, pal, tmp_path / "quote_grid_test", ppi=144.0)
+    assert comp.page_count == 1
+
+    # Symmetric blockquote gate: dropping `#blockquote` when required must incur a steep penalty (-140)
+    t_ok = RelationalPageTelemetry(page_number=1, compiled=True, page_count=1, cjk_recall=0.99, bigram_recall=0.99, missing_blockquote=False)
+    t_cheated = RelationalPageTelemetry(page_number=1, compiled=True, page_count=1, cjk_recall=0.99, bigram_recall=0.99, missing_blockquote=True)
+    assert _structural_score(t_ok) - _structural_score(t_cheated) >= 135.0
+
+
+
 
 
 
