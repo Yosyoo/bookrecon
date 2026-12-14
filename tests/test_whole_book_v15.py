@@ -810,6 +810,140 @@ def test_doclayout_25_class_manifest_and_onnx_formula_recognizer(
         assert "\\int" in latex and "x" in latex
 
 
+def test_master_header_logo_vector_extraction_and_cross_page_header_consensus(tmp_path: Path) -> None:
+    """Verify cross-page master logo discovery (pure-vector SVG, 0 raster XObjects), single-page seal rejection, and header consensus."""
+    from bookrecon.harness.master_ornament import (
+        HeaderLogoSpec,
+        _consensus_cluster_headers,
+        extract_book_header_master_assets,
+    )
+
+    # 1. Cross-page header consensus smooths single-page OCR typos while preserving distinct chapter titles
+    per_pg, dom = _consensus_cluster_headers(
+        {
+            2: "书名测试样例",
+            4: "书名测试样例",
+            6: "误书名测试样例",
+        }
+    )
+    assert dom == "书名测试样例"
+    assert per_pg == {2: "书名测试样例", 4: "书名测试样例", 6: "书名测试样例"}
+
+    # Distinct chapter titles across chapters must NOT be merged into one another
+    per_ch, dom_ch = _consensus_cluster_headers(
+        {
+            1: "第一章 绪论与背景",
+            3: "第一章 绪论与背景",
+            5: "第二章 实验方法与分析",
+            7: "第二章 实验方法与分析",
+        }
+    )
+    assert dom_ch is None
+    assert per_ch[1] == "第一章 绪论与背景"
+    assert per_ch[5] == "第二章 实验方法与分析"
+
+    # 2. Synthetic 3-even-page book with recurring header emblem vs 1-odd-page stray stamp
+    prog, tmpl = _make_minimal_book_context()
+    pal = build_typst_palette(tmpl)
+    pw, ph = 440.0, 620.0
+    sh, sw = 1240, 880
+
+    def _make_logo_patch(seed: int) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        patch = np.full((60, 96), 248, dtype=np.uint8)
+        cv2.rectangle(patch, (4, 6), (44, 52), 75, -1)
+        cv2.rectangle(patch, (14, 16), (34, 42), 248, -1)
+        cv2.rectangle(patch, (52, 12), (90, 54), 75, -1)
+        cv2.line(patch, (56, 46), (86, 20), 248, 5)
+        noise = rng.integers(-6, 7, size=patch.shape)
+        return np.clip(patch.astype(np.int32) + noise, 0, 255).astype(np.uint8)
+
+    scan_grays: dict[int, np.ndarray] = {}
+    layout_boxes_by_page: dict[int, list[dict]] = {}
+    printed_parities: dict[int, bool] = {}
+    prog.content["pages"] = []
+
+    for idx, pnum in enumerate((2, 4, 6)):
+        g = np.full((sh, sw), 252, dtype=np.uint8)
+        g[60:120, 100:196] = _make_logo_patch(idx)
+        scan_grays[pnum] = g
+        printed_parities[pnum] = False
+        layout_boxes_by_page[pnum] = [
+            {"label": "header_image", "role": "stamp_or_seal", "score": 0.9, "bbox_bp": [50.0, 30.0, 98.0, 60.0]},
+            {"label": "header", "role": "header", "score": 0.9, "bbox_bp": [102.0, 34.0, 240.0, 52.0]},
+        ]
+        prog.content["pages"].append(
+            {
+                "page_number": pnum,
+                "width_bp": pw,
+                "height_bp": ph,
+                "lines": [
+                    {"text": "统一书名页眉", "source_bbox_bp": [103.0, 35.0, 238.0, 50.0], "style_id": "header"},
+                ],
+            }
+        )
+
+    # Add 2 odd pages where only ONE has a stray stamp -> must NOT become odd_logo!
+    for pnum, has_stray in ((3, True), (5, False)):
+        g = np.full((sh, sw), 252, dtype=np.uint8)
+        lboxes = [{"label": "header", "role": "header", "score": 0.9, "bbox_bp": [200.0, 34.0, 360.0, 52.0]}]
+        if has_stray:
+            g[60:120, 100:196] = _make_logo_patch(99)
+            lboxes.append({"label": "header_image", "role": "stamp_or_seal", "score": 0.8, "bbox_bp": [50.0, 30.0, 98.0, 60.0]})
+        scan_grays[pnum] = g
+        printed_parities[pnum] = True
+        layout_boxes_by_page[pnum] = lboxes
+        prog.content["pages"].append(
+            {
+                "page_number": pnum,
+                "width_bp": pw,
+                "height_bp": ph,
+                "lines": [
+                    {"text": "第一章 章节标题", "source_bbox_bp": [202.0, 35.0, 358.0, 50.0], "style_id": "header"},
+                ],
+            }
+        )
+
+    asset_dir = tmp_path / "assets"
+    assets = extract_book_header_master_assets(
+        prog, scan_grays, layout_boxes_by_page, printed_parities, asset_dir, default_pw_bp=pw, default_ph_bp=ph
+    )
+    assert assets.even_logo is not None
+    assert assets.odd_logo is None  # single-page stray stamp rejected!
+    assert (asset_dir / "master_header_logo_even.svg").is_file()
+    assert assets.even_logo.side == "left"
+    assert assets.even_consensus_title == "统一书名页眉"
+
+    # 3. Compile book_theme.typ with embedded vector SVG logo -> verify 0 raster image XObjects in PDF!
+    spec = BookHierarchySpec(
+        header=HeaderMasterSpec(
+            rule_style="flanking_short",
+            even_align="left",
+            odd_align="right",
+            even_logo=HeaderLogoSpec(**assets.even_logo.model_dump()),
+        )
+    )
+    theme = compile_book_theme_typst(spec, pal, tmpl, prog)
+    assert "master_header_logo_even.svg" in theme
+    work_dir = tmp_path / "compile_logo"
+    work_dir.mkdir(exist_ok=True)
+    (work_dir / "assets").mkdir(exist_ok=True)
+    (work_dir / "assets" / "master_header_logo_even.svg").write_text(
+        (asset_dir / "master_header_logo_even.svg").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    doc = (
+        theme
+        + '\n#set page(width: 440pt, height: 180pt, margin: (left: 48pt, right: 48pt, top: 64pt, bottom: 40pt), '
+        + 'header: [#page-header([统一书名页眉], is_odd: false)])\n'
+        + "正文内容测试。\n"
+    )
+    comp = compile_book_typst(doc, pal, work_dir, ppi=144.0)
+    assert comp.page_count == 1
+    assert comp.total_image_xobjects == 0
+
+
+
 
 
 

@@ -673,6 +673,7 @@ def _build_page_reference_manifest(
     body_script: str = "songti",
     layout_boxes: list[dict[str, Any]] | None = None,
     formula_refs: list[Any] | None = None,
+    clean_header_title: str | None = None,
 ) -> tuple[str, str, list[str]]:
     """Build concise, high-recall content + prebuilt vector figure & `#table` asset manifest."""
     asset_staging_dir.mkdir(parents=True, exist_ok=True)
@@ -785,6 +786,14 @@ def _build_page_reference_manifest(
                     ref_texts.append(cap)
                     ref_lines.append(cap)
 
+    if clean_header_title:
+        parts.append(
+            f"\n=== CROSS-PAGE CONSENSUS RUNNING HEADER (USE VERBATIM — master logo is auto-embedded by `book_theme.typ`!) ===\n"
+            f"  [HEADER-LOCKED] {clean_header_title}"
+        )
+        ref_texts.append(clean_header_title)
+        ref_lines.append(clean_header_title)
+
     if formula_refs:
         parts.append(
             "\n=== LOCAL ONNX DISPLAY FORMULA REFERENCE "
@@ -819,13 +828,21 @@ def _build_page_reference_manifest(
         enumerate(prog_page.get("lines", []) or []),
         key=lambda pair: (round(float(pair[1].get("baseline_y_bp", 0.0)), 1), float(pair[1].get("x_bp", 0.0))),
     )
-    # Filter OCR noise that falls squarely inside decorative stamps/header logos/seals detected by PP-DocLayoutV3
-    if layout_boxes:
+    # Filter OCR noise that falls squarely inside decorative stamps/header logos/seals detected by PP-DocLayoutV3,
+    # and suppress raw top-margin header OCR lines when `clean_header_title` already supplies the isolated consensus header.
+    if layout_boxes or clean_header_title:
         filtered_indexed = []
         for oidx, ln in indexed_raw_lines:
             sb = ln.get("source_bbox_bp")
-            if sb and len(sb) == 4 and _layout_role_for_box(float(sb[0]), float(sb[1]), float(sb[2]), float(sb[3])) == "stamp_or_seal":
-                continue
+            if sb and len(sb) == 4:
+                lx0_f, ly0_f, lx1_f, ly1_f = (float(v) for v in sb)
+                lay_r = _layout_role_for_box(lx0_f, ly0_f, lx1_f, ly1_f) if layout_boxes else None
+                if lay_r == "stamp_or_seal":
+                    continue
+                if clean_header_title and (
+                    lay_r == "header" or str(ln.get("style_id", "")) == "header" or ly0_f < 0.085 * float(prog_page.get("height_bp", 630.0) or 630.0)
+                ):
+                    continue
             filtered_indexed.append((oidx, ln))
         indexed_raw_lines = filtered_indexed
     raw_lines = [ln for _, ln in indexed_raw_lines]

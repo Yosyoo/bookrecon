@@ -70,6 +70,12 @@ from ..spec.template import BookTemplate
 from ..typst_engine.compiler import TypstCompileResult, compile_book_typst
 from ..typst_engine.palette import BookTypstPalette, build_typst_palette
 from ..vlm_client import call_mllm_vision, vlm_is_configured
+from .master_ornament import (
+    HeaderLogoSpec,
+    HeaderMasterAssets,
+    _edit_distance,
+    extract_book_header_master_assets,
+)
 from .page_metrology import (
     _RE_CJK,
     _RE_NUM_TAG,
@@ -118,6 +124,8 @@ class HeaderMasterSpec(BaseModel):
     font_role: FontRole = "body"
     weight: Literal["light", "regular", "bold"] = "regular"
     size_pt: float = 8.0
+    odd_logo: HeaderLogoSpec | None = None
+    even_logo: HeaderLogoSpec | None = None
 
 
 class FooterMasterSpec(BaseModel):
@@ -402,9 +410,24 @@ def compile_book_theme_typst(
     body_wt = palette.body_weight or "regular"
     justify_str = "true" if spec.body_justify else "false"
 
-    # Header rule rendering logic
+    # Header rule & optional master vector/alpha logo rendering logic
     hdr = spec.header
     hdr_fvar = _font_role_var(hdr.font_role)
+
+    def _decorated_title_expr(logo: HeaderLogoSpec | None) -> str:
+        if logo is None:
+            return "title"
+        img_box = (
+            f'box(baseline: {logo.baseline_pct:.1f}%, '
+            f'image("{logo.asset_rel}", width: {logo.width_pt:.2f}pt, height: {logo.height_pt:.2f}pt))'
+        )
+        if logo.side == "right":
+            return f"[#title#h({logo.gap_pt:.2f}pt)#{img_box}]"
+        return f"[#{img_box}#h({logo.gap_pt:.2f}pt)#title]"
+
+    odd_title_expr = _decorated_title_expr(hdr.odd_logo)
+    even_title_expr = _decorated_title_expr(hdr.even_logo)
+
     if hdr.rule_style == "full_below":
         hdr_body = (
             "  stack(dir: ttb, spacing: 3.5pt, content_line, line(length: 100%, stroke: 0.5pt + black))"
@@ -430,9 +453,9 @@ def compile_book_theme_typst(
         hdr_body = (
             "  let fl_rule = box(width: 100%, move(dy: -2.2pt, line(length: 100%, stroke: 0.45pt + luma(80))))\n"
             f"  if is_odd {{\n"
-            f"    grid(columns: {_flank_cols(hdr.odd_align)}, column-gutter: 5pt, align: bottom, fl_rule, title, fl_rule)\n"
+            f"    grid(columns: {_flank_cols(hdr.odd_align)}, column-gutter: 5pt, align: bottom, fl_rule, dec_title, fl_rule)\n"
             "  } else {\n"
-            f"    grid(columns: {_flank_cols(hdr.even_align)}, column-gutter: 5pt, align: bottom, fl_rule, title, fl_rule)\n"
+            f"    grid(columns: {_flank_cols(hdr.even_align)}, column-gutter: 5pt, align: bottom, fl_rule, dec_title, fl_rule)\n"
             "  }"
         )
     else:
@@ -441,13 +464,13 @@ def compile_book_theme_typst(
     def _align_expr(al: str) -> str:
         if al == "split":
             return (
-                "if folio != none { grid(columns: (1fr, auto), align: horizon, title, folio) } else { align(left)[#title] }"
+                "if folio != none { grid(columns: (1fr, auto), align: horizon, dec_title, folio) } else { align(left)[#dec_title] }"
             )
         if al == "left":
-            return "align(left)[#if folio != none { [#folio #h(1.0em) #title] } else { title }]"
+            return "align(left)[#if folio != none { [#folio #h(1.0em) #dec_title] } else { dec_title }]"
         if al == "center":
-            return "align(center)[#title]"
-        return "align(right)[#if folio != none { [#title #h(1.0em) #folio] } else { title }]"
+            return "align(center)[#dec_title]"
+        return "align(right)[#if folio != none { [#dec_title #h(1.0em) #folio] } else { dec_title }]"
 
     odd_hdr_expr = _align_expr(hdr.odd_align)
     even_hdr_expr = _align_expr(hdr.even_align)
@@ -611,6 +634,7 @@ def compile_book_theme_typst(
         "#let page-header(title, folio: none, is_odd: true) = {",
         "  set par(first-line-indent: 0pt)",
         f'  set text(font: {hdr_fvar}, size: {hdr.size_pt:.2f}pt, weight: "{hdr.weight}")',
+        f"  let dec_title = if is_odd {{ {odd_title_expr} }} else {{ {even_title_expr} }}",
         f"  let content_line = if is_odd {{ {odd_hdr_expr} }} else {{ {even_hdr_expr} }}",
         hdr_body,
         "}",
@@ -1932,6 +1956,8 @@ def _calibrate_global_hierarchy_across_pages(
                 if k == "header" and rule_geom is not None:
                     v_clean.pop("font_role", None)
                     v_clean.pop("weight", None)
+                    v_clean.pop("odd_logo", None)
+                    v_clean.pop("even_logo", None)
                     if float(rule_geom.get("header_rule_confidence", 0.0)) >= 0.80:
                         v_clean.pop("rule_style", None)
                     if rule_geom.get("header_odd_align") and rule_geom.get("header_even_align"):
@@ -2099,6 +2125,29 @@ def run_hierarchical_vlm_harness(
     else:
         rule_geom = local_rule_geom
 
+    # Stage 0A.7: Discover recurring master header logos (pure-vector SVG) & cross-page running-header consensus!
+    header_assets: HeaderMasterAssets = extract_book_header_master_assets(
+        program,
+        scan_grays,
+        layout_boxes_by_page,
+        printed_parities,
+        asset_dir,
+        default_pw_bp=pw_def,
+        default_ph_bp=ph_def,
+    )
+    if header_assets.odd_logo or header_assets.even_logo or header_assets.per_page_clean_header:
+        _append_trace(
+            trace_file,
+            {
+                "stage": "master_header_assets_extracted",
+                "odd_logo": header_assets.odd_logo.model_dump() if header_assets.odd_logo else None,
+                "even_logo": header_assets.even_logo.model_dump() if header_assets.even_logo else None,
+                "logo_inliers": header_assets.logo_inlier_counts,
+                "odd_consensus_title": header_assets.odd_consensus_title,
+                "even_consensus_title": header_assets.even_consensus_title,
+            },
+        )
+
     # Stage 1: Whole-Book Cross-Page Hierarchy Inversion -> Locked `BookHierarchySpec` + `book_theme.typ`
     if cached_spec is not None:
         spec = cached_spec
@@ -2116,20 +2165,39 @@ def run_hierarchical_vlm_harness(
             exemplar_grays=exemplar_grays or None,
             boards_output_dir=out,
         )
+    # Bind discovered cross-page master vector header logos onto locked `spec.header`!
+    if header_assets.odd_logo is not None or header_assets.even_logo is not None:
+        spec = spec.model_copy(
+            update={
+                "header": spec.header.model_copy(
+                    update={
+                        "odd_logo": header_assets.odd_logo or spec.header.odd_logo,
+                        "even_logo": header_assets.even_logo or spec.header.even_logo,
+                    }
+                )
+            }
+        )
     spec_path = out / "hierarchy_spec.json"
     spec_path.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
     theme_typ = compile_book_theme_typst(spec, palette, template, program, inferred_fonts=inferred_fonts)
     theme_path = out / "book_theme.typ"
     theme_path.write_text(theme_typ, encoding="utf-8")
 
-    # Persist reusable book design system to `book_spec_cache` if newly inferred
+    # Persist reusable book design system (including any master vector header logos!) to `book_spec_cache`
     if cache_dir is not None and not spec_cache_hit:
         cache_dir.mkdir(parents=True, exist_ok=True)
         (cache_dir / "hierarchy_spec.json").write_text(spec.model_dump_json(indent=2), encoding="utf-8")
         (cache_dir / "font_palette.json").write_text(inferred_fonts.model_dump_json(indent=2), encoding="utf-8")
         (cache_dir / "book_theme.typ").write_text(theme_typ, encoding="utf-8")
+        for logo_svg in asset_dir.glob("master_header_logo_*.svg"):
+            (cache_dir / "assets").mkdir(exist_ok=True)
+            shutil.copy2(logo_svg, cache_dir / "assets" / logo_svg.name)
         if census is not None:
             (cache_dir / "whole_book_census.json").write_text(census.model_dump_json(indent=2), encoding="utf-8")
+    elif cache_dir is not None and spec_cache_hit and (cache_dir / "assets").is_dir():
+        for logo_svg in (cache_dir / "assets").glob("master_header_logo_*.svg"):
+            if not (asset_dir / logo_svg.name).is_file():
+                shutil.copy2(logo_svg, asset_dir / logo_svg.name)
 
     bold_vec_hint = (
         "Use solid bold upright math letters (`bold(upright(R))`, `bold(upright(F))`, `bold(upright(C))`) — NOT blackboard `RR`/`CC`."
@@ -2225,6 +2293,7 @@ def run_hierarchical_vlm_harness(
                     "onnx_display_formulas": len(formula_refs),
                 },
             )
+        clean_hdr = header_assets.per_page_clean_header.get(pnum)
         line_fonts = classify_page_lines_onnx(prog_page, scan_g)
         manifest_txt, ref_cjk, ref_lines = _build_page_reference_manifest(
             prog_page,
@@ -2237,6 +2306,7 @@ def run_hierarchical_vlm_harness(
             body_script=inferred_fonts.body_script_class,
             layout_boxes=page_layout_boxes or None,
             formula_refs=formula_refs or None,
+            clean_header_title=clean_hdr,
         )
         par_indent_truth, has_quote_blocks = parse_manifest_paragraph_truth(manifest_txt)
         ref_formulas = [
@@ -2279,6 +2349,7 @@ def run_hierarchical_vlm_harness(
                 "hdr_asc": hdr_asc,
                 "ftr_desc": ftr_desc,
                 "is_odd": is_odd,
+                "clean_header_title": clean_hdr,
                 "manifest_txt": manifest_txt,
                 "par_indent_truth": par_indent_truth,
                 "has_quote_blocks": has_quote_blocks,
@@ -2322,6 +2393,17 @@ def run_hierarchical_vlm_harness(
             # Deterministic zero-token loop for Typst `unknown variable: px/ax/xOy` math adjacency errors
             for _det_try in range(6):
                 hdr_c, ftr_c, clean_body = _split_page_slots(cand_body)
+                # Enforce cross-page running-header consensus on matching/polluted headers (eliminates logo-prefix typos!)
+                c_hdr_target = st.get("clean_header_title")
+                if hdr_c and c_hdr_target:
+                    m_ph = re.match(r"^(#page-header\(\[)([^\]]+)(\].*)$", hdr_c.strip())
+                    if m_ph:
+                        emitted_hdr = m_ph.group(2).strip()
+                        ed_lim = max(3, int(0.30 * max(len(emitted_hdr), len(c_hdr_target))))
+                        if emitted_hdr != c_hdr_target and (
+                            c_hdr_target in emitted_hdr or _edit_distance(emitted_hdr, c_hdr_target) <= ed_lim
+                        ):
+                            hdr_c = f"{m_ph.group(1)}{c_hdr_target}{m_ph.group(3)}"
                 setup = _page_setup_block(
                     st["pw"],
                     st["ph"],
