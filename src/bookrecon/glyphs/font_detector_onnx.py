@@ -452,6 +452,48 @@ def classify_book_role_scripts_onnx(
                 if crop is not None:
                     role_crops["caption"].append(crop)
 
+    # Whole-book exemplar supplementation: when `layout_boxes_by_page` includes additional whole-book
+    # exemplar pages beyond `program.content["pages"]`, harvest their PP-DocLayoutV3 visual role crops
+    # (especially `title`, `header`, `footnote`, `source_note`, `caption`) so small or table/TOC-heavy
+    # target slices still vote heading/role fonts accurately across the whole book!
+    if layout_boxes_by_page:
+        prog_pnums = {int(pg["page_number"]) for pg in program.content.get("pages", [])}
+        ref_pw = float(
+            next((pg.get("width_bp", 420.0) for pg in program.content.get("pages", []) if pg.get("width_bp")), 420.0)
+        )
+        ref_ph = float(
+            next((pg.get("height_bp", 595.0) for pg in program.content.get("pages", []) if pg.get("height_bp")), 595.0)
+        )
+        _lay_to_font_role = {
+            "title": "heading",
+            "header": "header",
+            "footnote": "footnote",
+            "source_note": "source_note",
+            "caption": "caption",
+        }
+        for ex_pnum, lboxes in sorted(layout_boxes_by_page.items()):
+            if ex_pnum in prog_pnums:
+                continue
+            ex_g = scan_grays.get(ex_pnum)
+            if ex_g is None or ex_g.size == 0:
+                continue
+            for lb in lboxes:
+                f_role = _lay_to_font_role.get(str(lb.get("role") or ""))
+                if f_role is None or len(role_crops[f_role]) >= max_per_role:
+                    continue
+                bb = lb.get("bbox_bp")
+                if not bb or len(bb) != 4:
+                    continue
+                bw, bh = float(bb[2]) - float(bb[0]), float(bb[3]) - float(bb[1])
+                if bw < 32.0 or bh < 6.0 or bh > 44.0:
+                    continue
+                # For heading/header boxes, prefer clean single-line strips (`bh <= 28pt`) so ONNX sees crisp glyphs
+                if f_role in ("heading", "header") and bh > 28.0:
+                    continue
+                crop = _crop_bbox_bp(ex_g, ref_pw, ref_ph, bb, pad_bp=2.5)
+                if crop is not None:
+                    role_crops[f_role].append(crop)
+
     flat_roles: list[str] = []
     flat_crops: list[np.ndarray] = []
     for r_name, c_list in role_crops.items():

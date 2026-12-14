@@ -95,6 +95,7 @@ DOCLAYOUT_ROLE_MAP: dict[str, str] = {
     "image": "figure",
     "chart": "figure",
     "table": "table",
+    "content": "toc",
     "text": "text",
     "vertical_text": "vertical_text",
 }

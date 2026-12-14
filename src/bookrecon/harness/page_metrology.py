@@ -797,12 +797,22 @@ def _build_page_reference_manifest(
     if formula_refs:
         parts.append(
             "\n=== LOCAL ONNX DISPLAY FORMULA REFERENCE "
-            "(PP-FormulaNet+ LaTeX — cross-check with scan, translate to Typst math, & keep `\\\\` line breaks!) ==="
+            "(PP-FormulaNet+ LaTeX — cross-check with scan; you may pass LaTeX directly into `#mitex(...)` / `#mi(...)` or Typst `$ ... $`, keeping exact `\\\\` line breaks!) ==="
         )
         for fi, fref in enumerate(formula_refs, 1):
             fb = fref.bbox_bp if hasattr(fref, "bbox_bp") else fref["bbox_bp"]
             fl = fref.latex if hasattr(fref, "latex") else fref["latex"]
             parts.append(f"  [FORMULA #{fi}] (x={fb[0]:.0f}..{fb[2]:.0f}, y={fb[1]:.0f}..{fb[3]:.0f}) {fl}")
+
+    if layout_boxes:
+        role_counts: Counter[str] = Counter()
+        for lb in layout_boxes:
+            r_name = str(lb.get("role") or lb.get("label") or "")
+            if r_name in ("toc", "reference", "formula_number", "aside", "table", "title", "footnote", "source_note"):
+                role_counts[r_name] += 1
+        if role_counts:
+            summary_items = ", ".join(f"{k}={v}" for k, v in role_counts.most_common())
+            parts.append(f"\n=== VISUAL LAYOUT REGIONS (PP-DocLayoutV3): {summary_items} ===")
 
     def _layout_role_for_box(lx0: float, ly0: float, lx1: float, ly1: float) -> str | None:
         if not layout_boxes:
@@ -928,6 +938,10 @@ def _build_page_reference_manifest(
     # reaches the right edge MID-SENTENCE (not terminated by sentence-ending punctuation!) AND the very next
     # wrapped line STAYS shifted at `>= 1.25em` (excluding bold lead-in items that happen to be 1 line long!).
     is_quote_line = [False] * len(parsed_lines)
+    _non_quote_lay = frozenset(
+        {"toc", "reference", "table", "title", "caption", "footnote", "source_note", "formula_number"}
+    )
+    _line_lay_roles = [_layout_role_for_box(p["x0"], p["y0"], p["x1"], p["y1"]) for p in parsed_lines]
     _fn_starts = ("①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩")
     _sent_end = ("。", "．", ".", "！", "!", "？", "?", "：", ":")
     _re_leadin = re.compile(
@@ -941,6 +955,7 @@ def _build_page_reference_manifest(
         if (
             cur["is_margin"]
             or cur["is_formula"]
+            or _line_lay_roles[i] in _non_quote_lay
             or cur["txt"].startswith(_fn_starts)
             or (cur["x0"] - body_x0) < 1.25 * body_pt_est
         ):
@@ -952,6 +967,7 @@ def _build_page_reference_manifest(
             if (
                 not nxt["is_margin"]
                 and not nxt["is_formula"]
+                and _line_lay_roles[j + 1] not in _non_quote_lay
                 and not nxt["txt"].startswith(_fn_starts)
                 and (nxt["x0"] - body_x0) >= 1.25 * body_pt_est
                 and 0.0 < (nxt["y0"] - parsed_lines[j]["y0"]) <= 2.0 * pitch_est
@@ -1009,6 +1025,7 @@ def _build_page_reference_manifest(
                 not is_quote_line[k_run]
                 and not pl_k["is_margin"]
                 and not pl_k["is_formula"]
+                and _line_lay_roles[k_run] not in _non_quote_lay
                 and not pl_k["txt"].startswith(_fn_starts)
                 and not _re_source_cap.match(pl_k["txt"])
                 and pl_k["onnx_script"] in ("kaiti", "fangsong")
@@ -1021,6 +1038,7 @@ def _build_page_reference_manifest(
                     if (
                         not nxt_k["is_margin"]
                         and not nxt_k["is_formula"]
+                        and _line_lay_roles[k_end + 1] not in _non_quote_lay
                         and not nxt_k["txt"].startswith(_fn_starts)
                         and not _re_source_cap.match(nxt_k["txt"])
                         and nxt_k["onnx_script"] in ("kaiti", "fangsong")
@@ -1139,6 +1157,10 @@ def _build_page_reference_manifest(
             "caption": "[LAYOUT:Caption]",
             "aside": "[LAYOUT:Aside]",
             "display_formula": "[LAYOUT:Formula]",
+            "formula_number": "[LAYOUT:FormulaNumber]",
+            "toc": "[LAYOUT:TOC]",
+            "reference": "[LAYOUT:Reference]",
+            "table": "[LAYOUT:Table]",
         }
         lay_tag = f" {_lay_tag_map[lay_role]}" if lay_role in _lay_tag_map else ""
         sc_tag = ""
@@ -1158,23 +1180,33 @@ def _build_page_reference_manifest(
 
 
 def parse_manifest_paragraph_truth(manifest_txt: str) -> tuple[list[tuple[str, str]], bool]:
-    """Extract deterministic paragraph indentation truth `(cjk_prefix, 'indent_2em'|'flush_0em')` and `has_quote_blocks`."""
+    """Extract deterministic paragraph indentation truth `(cjk_prefix, 'indent_2em'|'flush_0em')` and `has_quote_blocks`.
+
+    Strictly inspects positioned transcript entries (`(x=..., y=...)`) so legend/banner text can never
+    trigger false positives, and exempts non-body functional regions (TOC, Reference, Table, Title,
+    Caption, Footnote, SourceNote, Aside, Formula, FormulaNumber) from body-prose indent enforcement.
+    """
     par_truth: list[tuple[str, str]] = []
     has_quote_blocks = False
+    _non_body_tags = (
+        "[LAYOUT:Footnote]",
+        "[LAYOUT:SourceNote]",
+        "[LAYOUT:Title]",
+        "[LAYOUT:Caption]",
+        "[LAYOUT:Formula]",
+        "[LAYOUT:FormulaNumber]",
+        "[LAYOUT:TOC]",
+        "[LAYOUT:Reference]",
+        "[LAYOUT:Table]",
+        "[LAYOUT:Aside]",
+    )
     for ln in manifest_txt.splitlines():
+        if not ln.lstrip().startswith("(x="):
+            continue
+        if any(skip_t in ln for skip_t in _non_body_tags):
+            continue
         if "[QUOTE-CONT]" in ln or "[QUOTE-NEW-PAR]" in ln:
             has_quote_blocks = True
-            continue
-        if any(
-            skip_t in ln
-            for skip_t in (
-                "[LAYOUT:Footnote]",
-                "[LAYOUT:SourceNote]",
-                "[LAYOUT:Title]",
-                "[LAYOUT:Caption]",
-                "[LAYOUT:Formula]",
-            )
-        ):
             continue
         m = re.search(r"\[(PAR-INDENT-2em|PAR-FLUSH-0em)\]\s+(.+)$", ln)
         if not m:
@@ -1188,6 +1220,130 @@ def parse_manifest_paragraph_truth(manifest_txt: str) -> tuple[list[tuple[str, s
         if len(cjk) >= 3:
             par_truth.append((cjk[:12], kind))
     return par_truth, has_quote_blocks
+
+
+def cluster_book_heading_tiers(
+    layout_boxes_by_page: dict[int, list[dict[str, Any]]],
+    scan_grays: dict[int, np.ndarray],
+    *,
+    default_pw_bp: float = 420.0,
+    default_ph_bp: float = 595.0,
+    body_size_pt: float = 10.0,
+) -> list[dict[str, Any]]:
+    """Unsupervised cross-page visual heading hierarchy clustering (relevel_titles-inspired).
+
+    Collects `doc_title` and `paragraph_title` boxes across all available whole-book exemplars & target
+    pages, measures ink-band line height (pt), horizontal alignment (`center` vs `left` vs `indent`),
+    and optional ONNX CJK font script/weight, then clusters into descending visual heading tiers.
+    """
+    from ..glyphs.font_detector_onnx import get_onnx_font_detector
+
+    samples: list[dict[str, Any]] = []
+    for pnum, boxes in sorted(layout_boxes_by_page.items()):
+        sg = scan_grays.get(pnum)
+        if sg is None or sg.size == 0:
+            continue
+        sh, sw = sg.shape[:2]
+        sx, sy = sw / max(default_pw_bp, 1.0), sh / max(default_ph_bp, 1.0)
+        for b in boxes:
+            lbl = str(b.get("label") or "")
+            if lbl not in ("doc_title", "paragraph_title"):
+                continue
+            bb = b.get("bbox_bp")
+            if not bb or len(bb) != 4:
+                continue
+            bx0, by0, bx1, by1 = (float(v) for v in bb)
+            bw, bh = bx1 - bx0, by1 - by0
+            if bw < 10.0 or bh < 6.0 or bh > 52.0:
+                continue
+            px0, py0 = max(0, int(bx0 * sx)), max(0, int(by0 * sy))
+            px1, py1 = min(sw, int(bx1 * sx)), min(sh, int(by1 * sy))
+            crop = sg[py0:py1, px0:px1]
+            if crop.size == 0 or crop.shape[0] < 8 or crop.shape[1] < 12:
+                continue
+            # Estimate single-line ink height in pt (handles occasional 2-line wrapped titles)
+            paper = float(np.percentile(crop, 92))
+            ink_rows = (crop.astype(np.float32) < max(50.0, paper - 25.0)).sum(axis=1) >= 2
+            ys = np.where(ink_rows)[0]
+            if len(ys) < 4:
+                continue
+            # Split ink rows into contiguous horizontal bands to avoid summing multi-line title boxes
+            bands: list[int] = []
+            run_s = int(ys[0])
+            prev_y = int(ys[0])
+            for y in ys[1:]:
+                yi = int(y)
+                if yi - prev_y > max(3, int(0.18 * sy * body_size_pt)):
+                    bands.append(prev_y - run_s + 1)
+                    run_s = yi
+                prev_y = yi
+            bands.append(prev_y - run_s + 1)
+            line_h_pt = float(np.median(bands)) / max(sy, 0.5)
+            # CJK em-box is ~1.08x ink cap height
+            est_pt = round(max(7.5, min(32.0, line_h_pt * 1.08)), 1)
+            mid_x = 0.5 * (bx0 + bx1)
+            if abs(mid_x - 0.5 * default_pw_bp) <= 0.08 * default_pw_bp and bw < 0.72 * default_pw_bp:
+                align = "center"
+            elif bx0 >= 0.14 * default_pw_bp:
+                align = "indent"
+            else:
+                align = "left"
+            samples.append(
+                {
+                    "page": pnum,
+                    "label": lbl,
+                    "est_pt": est_pt,
+                    "align": align,
+                    "script": None,
+                    "weight": None,
+                    "crop": crop,
+                }
+            )
+
+    if not samples:
+        return []
+
+    det = get_onnx_font_detector()
+    if det is not None:
+        preds = det.predict_batch([s["crop"] for s in samples])
+        for s, pred in zip(samples, preds, strict=False):
+            if pred is not None and pred.confidence >= 0.65:
+                s["script"] = pred.script_class
+                s["weight"] = pred.weight_class
+
+    # Descending greedy clustering by visual font size (within +/-13% or 1.4pt)
+    samples.sort(key=lambda s: -s["est_pt"])
+    clusters: list[list[dict[str, Any]]] = []
+    for s in samples:
+        placed = False
+        for cl in clusters:
+            ref_pt = float(np.median([x["est_pt"] for x in cl]))
+            if abs(s["est_pt"] - ref_pt) <= max(1.4, 0.13 * ref_pt):
+                cl.append(s)
+                placed = True
+                break
+        if not placed:
+            clusters.append([s])
+
+    clusters.sort(key=lambda cl: -float(np.median([x["est_pt"] for x in cl])))
+    tiers: list[dict[str, Any]] = []
+    for idx, cl in enumerate(clusters[:5], 1):
+        med_pt = round(float(np.median([x["est_pt"] for x in cl])), 1)
+        al_votes = Counter(x["align"] for x in cl)
+        sc_votes = Counter(x["script"] for x in cl if x["script"])
+        wt_votes = Counter(x["weight"] for x in cl if x["weight"])
+        tiers.append(
+            {
+                "tier": idx,
+                "count": len(cl),
+                "median_size_pt": med_pt,
+                "align": al_votes.most_common(1)[0][0],
+                "script": sc_votes.most_common(1)[0][0] if sc_votes else None,
+                "weight": wt_votes.most_common(1)[0][0] if wt_votes else None,
+                "has_doc_title": any(x["label"] == "doc_title" for x in cl),
+            }
+        )
+    return tiers
 
 
 def _cjk_bigrams(s: str) -> Counter[str]:

@@ -67,7 +67,12 @@ from ..spec.book_census import (
     scan_whole_book_census,
 )
 from ..spec.template import BookTemplate
-from ..typst_engine.compiler import TypstCompileResult, compile_book_typst
+from ..typst_engine.compiler import (
+    MITEX_PACKAGE_SPEC,
+    TypstCompileResult,
+    compile_book_typst,
+    mitex_available,
+)
 from ..typst_engine.palette import BookTypstPalette, build_typst_palette
 from ..vlm_client import call_mllm_vision, vlm_is_configured
 from .master_ornament import (
@@ -89,6 +94,7 @@ from .page_metrology import (
     _merge_inferred_fonts_into_palette,
     _split_page_slots,
     _strip_code_fence,
+    cluster_book_heading_tiers,
     parse_manifest_paragraph_truth,
 )
 from .prompts import (
@@ -291,12 +297,15 @@ class BookHierarchySpec(BaseModel):
     table_block: TableBlockSpec = Field(default_factory=TableBlockSpec)
     exercise_block: ExerciseBlockSpec = Field(default_factory=ExerciseBlockSpec)
     footnote: FootnoteSpec = Field(default_factory=FootnoteSpec)
+    custom_theme_typst: str = ""
+    custom_api_summary: str = ""
     notes: str = ""
 
 
 class RelationalPageTelemetry(BaseModel):
     page_number: int
     compiled: bool = False
+    compiled_via_fallback: bool = False
     page_count: int = 1
     image_xobjects: int = 0
     char_overlap_collisions: int = 0
@@ -436,8 +445,11 @@ def compile_book_theme_typst(
     template: BookTemplate,
     program: BookProgram,
     inferred_fonts: InferredFontPalette | None = None,
+    *,
+    use_mitex: bool | None = None,
 ) -> str:
     """Deterministically compile `BookHierarchySpec` into a locked, bug-free Typst 0.15 `book_theme.typ`."""
+    mitex_on = mitex_available() if use_mitex is None else bool(use_mitex)
     body_pt = round(template.body_size_pt, 2)
     raw_pitch = round(template.body_leading_pt, 2)
     # Typst 0.15 measured CJK line box height for FZShuSong/Songti is ~0.863 * body_pt.
@@ -639,11 +651,22 @@ def compile_book_theme_typst(
     fig_row_cap_expr = f"text(font: {fig_cap_fvar}, weight: {fig_cap_wt}, size: 8.8pt)[#it.caption]"
     fig_note_expr = f"text(font: {tbl_note_fvar}, size: 8.0pt)[#note]"
 
+    mitex_header_lines = (
+        [f'#import "{MITEX_PACKAGE_SPEC}": mitex, mi']
+        if mitex_on
+        else [
+            "// Offline fallback when `@preview/mitex` is unavailable",
+            "#let mi(s) = raw(if type(s) == content { s.text } else { str(s) })",
+            "#let mitex(s) = align(center)[#mi(s)]",
+        ]
+    )
+
     lines = [
         "// =============================================================================",
-        "// BookRecon v15.2 LOCKED Global Book Hierarchy Theme (`book_theme.typ`)",
+        "// BookRecon v16.0 LOCKED Global Book Hierarchy Theme (`book_theme.typ`)",
         "// Compiled deterministically from `BookHierarchySpec` — identical across ALL pages!",
         "// =============================================================================",
+        *mitex_header_lines,
         f'#let FONT_BODY = ((name: "{lat_primary}", covers: "latin-in-cjk"), "{body_cjk}", "FZShuSong-Z01", "Songti SC")',
         f'#let FONT_HEADING = ((name: "{palette.latin_sans_family}", covers: "latin-in-cjk"), "{head_cjk}", "Heiti SC")',
         f'#let FONT_SECONDARY = ((name: "{lat_primary}", covers: "latin-in-cjk"), "{sec_cjk}", "Kaiti SC")',
@@ -787,15 +810,15 @@ def compile_book_theme_typst(
         "  }",
         "}",
         "",
-        "#let table-block(caption: none, note: none, size: none, compact: false, body) = {",
+        "#let table-block(caption: none, caption-align: center, note: none, size: none, compact: false, body) = {",
         f"  let v_sp = if compact {{ 0.22em }} else {{ {tbl.space_v_em:.2f}em }}",
         f"  let t_sz = if size != none {{ size }} else if compact {{ {max(5.8, tbl.size_pt - 1.6):.2f}pt }} else {{ {tbl.size_pt:.2f}pt }}",
         f"  let cap_sz = if compact {{ {max(7.2, tbl.caption_size_pt - 1.0):.2f}pt }} else {{ {tbl.caption_size_pt:.2f}pt }}",
         f"  let nt_sz = if compact {{ {max(6.4, tbl.note_size_pt - 1.0):.2f}pt }} else {{ {tbl.note_size_pt:.2f}pt }}",
         "  v(v_sp)",
         "  block(width: 100%, breakable: true)[",
-        "    #set par(first-line-indent: 0pt)",
-        f"    #if caption != none {{ align(center)[#text(font: {_font_role_var(tbl.caption_font_role)}, weight: \"bold\", size: cap_sz)[#caption]]; v(if compact {{ 0.14em }} else {{ 0.28em }}) }}",
+        "    #set par(first-line-indent: 0pt, leading: if compact { 0.42em } else { 0.55em })",
+        f"    #if caption != none {{ align(caption-align)[#text(font: {_font_role_var(tbl.caption_font_role)}, weight: \"bold\", size: cap_sz)[#caption]]; v(if compact {{ 0.14em }} else {{ 0.28em }}) }}",
         f"    #set text(font: {_font_role_var(tbl.font_role)}, size: t_sz)",
         "    #align(center)[#body]",
         f"    #if note != none {{ v(if compact {{ 0.12em }} else {{ 0.25em }}); {tbl_note_expr} }}",
@@ -810,10 +833,33 @@ def compile_book_theme_typst(
         "  body",
         "}",
         "",
+        "// --- Orthogonal Universal Layout Primitives (Hanging Indent, Leader Row, Equation Tag) ---",
+        "#let hanging(indent: 2em, size: none, body) = {",
+        "  if size != none {",
+        "    set text(size: size)",
+        "    set par(first-line-indent: 0pt, hanging-indent: indent, justify: true)",
+        "    body",
+        "  } else {",
+        "    set par(first-line-indent: 0pt, hanging-indent: indent, justify: true)",
+        "    body",
+        "  }",
+        "}",
+        "",
+        "#let leader-row(indent: 0em, fill: \".\", size: none, bold: false, font-role: \"body\", left_part, right_part) = {",
+        "  let f = if font-role == \"heading\" { FONT_HEADING } else if font-role == \"secondary\" { FONT_SECONDARY } else if font-role == \"fangsong\" { FONT_FANGSONG } else { FONT_BODY }",
+        "  let wt = if bold { \"bold\" } else { \"regular\" }",
+        "  let sz = if size != none { size } else { BODY_SIZE }",
+        "  set par(first-line-indent: 0pt)",
+        "  set text(font: f, weight: wt, size: sz)",
+        "  let row_content = [#left_part#h(0.35em)#box(width: 1fr, repeat(gap: 0.18em)[#fill])#h(0.35em)#right_part]",
+        "  if indent != 0em and indent != 0pt { pad(left: indent)[#row_content] } else { row_content }",
+        "}",
+        "",
         "// --- 1:1 Mixed Text-Figure, Equation-Tag & Wrap-Around Primitives ---",
         "#let eq-tag(tag: none, body) = {",
         "  v(0.20em)",
-        "  grid(columns: (1fr, auto, 1fr), align: horizon, [], [#body], align(right)[#if tag != none { tag }])",
+        "  let inner = { set par(first-line-indent: 0pt); body }",
+        "  grid(columns: (3.6em, 1fr, 3.6em), align: horizon, [], align(center)[#inner], align(right)[#if tag != none { tag }])",
         "  v(0.20em)",
         "}",
         "",
@@ -930,7 +976,100 @@ def compile_book_theme_typst(
         f"#let _EX_LEAD_WT = {ex_wt}",
         "",
     ]
+    custom_code = (spec.custom_theme_typst or "").strip()
+    if custom_code:
+        lines.extend(
+            [
+                "// --- Book-Specific Locked Theme Extensions (Stage 1 VLM-Defined) ---",
+                custom_code,
+                "",
+            ]
+        )
     return "\n".join(lines)
+
+
+def _sanitize_and_validate_custom_theme(
+    base_theme_typ: str,
+    raw_custom_typ: str,
+    palette: BookTypstPalette,
+    work_dir: Path,
+) -> tuple[str, str | None]:
+    """Sanitize and compile-verify Stage 1 VLM-authored `custom_theme_typst` extensions.
+
+    Returns `(validated_code, rejection_reason)`. Any unsafe directive (`#set page`, `#import`,
+    `#read`, `image(...)`) or compile error rejects the extension cleanly without breaking the book.
+    """
+    code = _strip_code_fence(raw_custom_typ or "").strip()
+    if not code:
+        return "", None
+    for pat in (
+        r"#\s*set\s+page\b",
+        r"#\s*pagebreak\b",
+        r"#\s*import\b",
+        r"#\s*include\b",
+        r"#\s*read\b",
+        r"#\s*sys\b",
+        r"#\s*plugin\b",
+        r"\bimage\s*\(",
+    ):
+        if re.search(pat, code):
+            return "", f"forbidden directive matching `{pat}`"
+    probe_dir = work_dir / "_probe_custom_theme"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    probe_src = (
+        base_theme_typ
+        + "\n// --- Custom Theme Probe ---\n"
+        + code
+        + "\n#set page(width: PAGE_W, height: PAGE_H)\nOK\n"
+    )
+    try:
+        compile_book_typst(probe_src, palette, probe_dir, ppi=72.0)
+        return code, None
+    except Exception as exc:  # noqa: BLE001
+        return "", str(exc)[:220]
+
+
+def _format_typst_compile_error(err_msg: str, cand_body: str, header_line_offset: int) -> str:
+    """Format a Typst compile error with 1-based line numbers & ±4-line snippet inside `cand_body`."""
+    m = re.search(r":(\d+):(\d+)", err_msg)
+    body_lines = cand_body.splitlines()
+    if not m or not body_lines:
+        return err_msg
+    abs_line = int(m.group(1))
+    col = int(m.group(2))
+    rel_line = abs_line - header_line_offset
+    if 1 <= rel_line <= len(body_lines):
+        lo = max(1, rel_line - 4)
+        hi = min(len(body_lines), rel_line + 4)
+        ctx = []
+        for ln_no in range(lo, hi + 1):
+            marker = ">>>" if ln_no == rel_line else "   "
+            ctx.append(f"{marker} {ln_no:3d}: {body_lines[ln_no - 1]}")
+        return f"{err_msg}\n\nOffending region in your page body (line {rel_line}, col {col}):\n" + "\n".join(ctx)
+    return err_msg
+
+
+def _build_fallback_page_body(st: dict[str, Any], is_odd: bool) -> str:
+    """Deterministic last-resort guaranteed-valid Typst page body so NO page is ever silently dropped."""
+    def _esc(t: str) -> str:
+        out = t.strip()
+        for ch in ("\\", "#", "$", "*", "_", "[", "]", "<", ">", "@", "~", "`"):
+            out = out.replace(ch, f"\\{ch}")
+        return out
+
+    lines_out: list[str] = []
+    clean_hdr = st.get("clean_header_title")
+    if clean_hdr:
+        odd_s = "true" if is_odd else "false"
+        lines_out.append(f"#header-slot[#page-header([{_esc(str(clean_hdr))}], is_odd: {odd_s})]")
+    for rl in st.get("ref_lines", []) or []:
+        t = _esc(str(rl))
+        if t:
+            lines_out.append(f"#noindent[{t}]")
+            lines_out.append("")
+    if not lines_out:
+        lines_out.append("#noindent[(Page reconstruction fallback)]")
+    return "\n".join(lines_out)
 
 
 def _fix_math_and_bare_frac(src: str, *, slanted_ineq: bool = False) -> str:
@@ -1011,6 +1150,8 @@ def _fix_math_and_bare_frac(src: str, *, slanted_ineq: bool = False) -> str:
         inner = re.sub(r"\bdiff\b", "dif", inner)
         inner = re.sub(r"\\(?:widehat|overparen|wideparen)\s*\{([^{}]+)\}", r"arc(\1)", inner)
         inner = re.sub(r"\bbar\s*\(\s*([A-Za-z\\]+)\s*\)", r"overline(\1)", inner)
+        # Pure Typst 0.15 grammar fix: `sqrt(n, x)` takes only 1 arg -> `root(n, x)` for nth roots!
+        inner = re.sub(r"\bsqrt\s*\(\s*([^,()]+?)\s*,", r"root(\1,", inner)
         if slanted_ineq:
             inner = inner.replace("<=", "⩽").replace(">=", "⩾").replace("≤", "⩽").replace("≥", "⩾")
         # Upgrade baseline `dots` between binary operators (`+ dots +`, `- dots -`, `times dots times`, `plus.o dots plus.o`) to centered `dots.c`
@@ -1354,7 +1495,18 @@ def enforce_page_hierarchy_constraints(
         s,
     )
 
-    # 3. Convert LaTeX math delimiters and fix Typst math slips
+    # 3. Convert LaTeX math delimiters, fix `#mi("\frac...")` unescaped double-quoted strings -> raw backticks,
+    #    and repair Typst math slips
+    def _fix_mitex_quoted(m: re.Match[str]) -> str:
+        fn_name, inner = m.group(1), m.group(2)
+        if "`" not in inner and "\\" in inner:
+            # Convert single-escaped LaTeX inside `"..."` (which fails Typst string parsing) into raw backticks
+            cleaned_inner = inner.replace("\\\\", "\x00DBL\x00")
+            if "\\" in cleaned_inner:
+                return f"#{fn_name}(`{inner}`)"
+        return m.group(0)
+
+    s = re.sub(r"#(mi|mitex)\(\"([^\n\"]+)\"\)", _fix_mitex_quoted, s)
     s = re.sub(r"\\\((.+?)\\\)", r"$\1$", s)
     s = re.sub(r"\\\[(.+?)\\\]", r"$ \1 $", s, flags=re.DOTALL)
     s = _fix_math_and_bare_frac(s, slanted_ineq=slanted_ineq)
@@ -1377,13 +1529,19 @@ def enforce_page_hierarchy_constraints(
     if par_indent_truth:
         s, _n_ind_fix = _enforce_paragraph_indentation(s, par_indent_truth)
 
-    # 4. Enforce locked book-wide period glyph (`．` vs `。`) on prose lines
+    # 4. Enforce locked book-wide period glyph (`．` vs `。`) on prose lines (never inside raw backtick LaTeX)
     if period_char in ("。", "．"):
         p_lines: list[str] = []
         for ln in s.splitlines():
             st = ln.strip()
             if st.startswith(("//", "#let ", "#set ", "#show ")):
                 p_lines.append(ln)
+            elif "`" in ln:
+                # Split on raw backticks so LaTeX inside `#mi(\`...\`)` / `#mitex(\`...\`)` is never altered
+                segs = ln.split("`")
+                for si in range(0, len(segs), 2):
+                    segs[si] = normalize_text_period_style(segs[si], period_char)
+                p_lines.append("`".join(segs))
             else:
                 p_lines.append(normalize_text_period_style(ln, period_char))
         s = "\n".join(p_lines)
@@ -1607,6 +1765,7 @@ def infer_book_hierarchy_spec(
     whole_book_census: WholeBookCensus | None = None,
     exemplar_grays: dict[int, np.ndarray] | None = None,
     boards_output_dir: Path | None = None,
+    heading_tiers: list[dict[str, Any]] | None = None,
 ) -> BookHierarchySpec:
     """Stage 1: Whole-Book Cross-Page VLM Hierarchy Inversion -> Locked `BookHierarchySpec`."""
     period_style, period_char, period_votes = infer_book_period_style(program, scan_grays)
@@ -1739,8 +1898,9 @@ def infer_book_hierarchy_spec(
         ftr_present_default=ftr_present_default,
         ftr_dec_default=ftr_dec_default,
         has_body_dividers=has_body_dividers,
+        heading_tiers=heading_tiers,
     )
-    raw = call_mllm_vision(prompt, imgs, vlm_config, max_tokens=1800, temperature=0.0)
+    raw = call_mllm_vision(prompt, imgs, vlm_config, max_tokens=2600, temperature=0.0)
     if not raw:
         return default_spec
     m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
@@ -1900,8 +2060,8 @@ def _verify_page_structural(
     missing_formulas: list[str] = []
     formula_recall = 1.0
     if ref_formulas:
-        disp_blocks = re.findall(r"\$\s+[^$]+?\s+\$", composed_typst)
-        all_math = re.findall(r"\$[^$]+\$", composed_typst)
+        disp_blocks = re.findall(r"\$\s+[^$]+?\s+\$", composed_typst) + re.findall(r"#mitex\s*\(", composed_typst)
+        all_math = re.findall(r"\$[^$]+\$", composed_typst) + re.findall(r"#(?:mi|mitex)\s*\(", composed_typst)
         if len(ref_formulas) >= 2 and len(all_math) < max(1, len(ref_formulas) - 1):
             formula_recall = round(min(1.0, len(all_math) / max(len(ref_formulas), 1)), 4)
             missing_formulas = [rf[:95] for rf in ref_formulas[:5]]
@@ -2138,12 +2298,34 @@ def run_hierarchical_vlm_harness(
     if not spec_cache_hit and census is not None and source_pdf is not None and Path(source_pdf).is_file():
         exemplar_grays = render_whole_book_exemplars(source_pdf, census, dpi=240.0)
 
+    # Curvature-gated UVDoc ONNX dewarping (0ms skip on flat flatbed scans; rectifies curved spine pages!)
+    from ..measure.dewarp import dewarp_page_if_curved
+
+    dewarped_pages: list[dict[str, Any]] = []
+    scan_grays = dict(scan_grays)
+    for pnum_dw, sg_dw in list(scan_grays.items()):
+        if sg_dw is None or sg_dw.size == 0:
+            continue
+        dw_g, dw_res = dewarp_page_if_curved(sg_dw)
+        if dw_res.applied:
+            scan_grays[pnum_dw] = dw_g
+            dewarped_pages.append({"page": pnum_dw, **dw_res.model_dump()})
+    for ex_pnum_dw, ex_dw in list(exemplar_grays.items()):
+        if ex_dw is None or ex_dw.size == 0:
+            continue
+        dw_g, dw_res = dewarp_page_if_curved(ex_dw)
+        if dw_res.applied:
+            exemplar_grays[ex_pnum_dw] = dw_g
+            dewarped_pages.append({"page": ex_pnum_dw, "exemplar": True, **dw_res.model_dump()})
+    if dewarped_pages:
+        _append_trace(trace_file, {"stage": "uvdoc_dewarped", "pages": dewarped_pages})
+
     pw_def = float(template.trim_width_bp)
     ph_def = float(template.trim_height_bp)
 
-    # Stage 0A.5: Run 25-class PP-DocLayoutV3 once per target page (0.28s/page CPU) so BOTH Stage 0B font-role
-    # voting AND Stage 2 manifest/formula extraction use visual layout labels (titles, footnotes, source notes,
-    # display formulas, captions, asides, decorative stamps/seals)!
+    # Stage 0A.5: Run 25-class PP-DocLayoutV3 once per target page AND whole-book exemplars (0.28s/page CPU)
+    # so font-role voting, master vector logo discovery, unsupervised visual heading clustering, and Stage 2
+    # manifests all share whole-book visual layout coverage!
     layout_boxes_by_page: dict[int, list[dict[str, Any]]] = {}
     for prog_page in program.content.get("pages", []):
         pnum_l = int(prog_page["page_number"])
@@ -2153,9 +2335,13 @@ def run_hierarchical_vlm_harness(
         pw_l = float(prog_page.get("width_bp", pw_def))
         ph_l = float(prog_page.get("height_bp", ph_def))
         layout_boxes_by_page[pnum_l] = run_doclayout_bp(sg_l, pw_l, ph_l, min_score=0.35)
+    for ex_pnum, ex_g in exemplar_grays.items():
+        if ex_pnum not in layout_boxes_by_page and ex_g is not None and ex_g.size > 0:
+            layout_boxes_by_page[ex_pnum] = run_doclayout_bp(ex_g, pw_def, ph_def, min_score=0.35)
 
     # Stage 0B: Multi-Script Font Catalog + S4/Visual/ONNX Font Arbitration (grounded across whole-book exemplars!)
     base_palette = build_typst_palette(template)
+    font_scan_pool = {**exemplar_grays, **scan_grays} if exemplar_grays else scan_grays
     if cached_fonts is not None:
         inferred_fonts = cached_fonts
         catalog = discover_multiscript_catalog()
@@ -2164,7 +2350,6 @@ def run_hierarchical_vlm_harness(
             "family": base_palette.songti_family,
             "tracking_em": float(program.spec.styles["body"].tracking_em) if "body" in program.spec.styles else 0.0,
         }
-        font_scan_pool = {**exemplar_grays, **scan_grays} if exemplar_grays else scan_grays
         inferred_fonts, catalog = infer_book_font_palette_mllm(
             program,
             font_scan_pool,
@@ -2179,8 +2364,11 @@ def run_hierarchical_vlm_harness(
     # Objective book-wide printed parity & header/footer/divider geometry metrology!
     local_parities = _infer_book_printed_parities(program, ph_def)
     if census is not None:
-        all_target_pnums = set(scan_grays.keys()) | {int(pg["page_number"]) for pg in program.content.get("pages", [])}
-        printed_parities = {pnum: census.is_printed_odd(pnum) for pnum in all_target_pnums}
+        all_known_pnums = (
+            set(font_scan_pool.keys())
+            | {int(pg["page_number"]) for pg in program.content.get("pages", [])}
+        )
+        printed_parities = {pnum: census.is_printed_odd(pnum) for pnum in all_known_pnums}
     else:
         printed_parities = local_parities
 
@@ -2194,10 +2382,11 @@ def run_hierarchical_vlm_harness(
     else:
         rule_geom = local_rule_geom
 
-    # Stage 0A.7: Discover recurring master header logos (pure-vector SVG) & cross-page running-header consensus!
+    # Stage 0A.7: Discover recurring master header logos (pure-vector SVG) & cross-page running-header consensus
+    # across BOTH whole-book exemplars and target pages (so small target slices always retain full parity coverage!)
     header_assets: HeaderMasterAssets = extract_book_header_master_assets(
         program,
-        scan_grays,
+        font_scan_pool,
         layout_boxes_by_page,
         printed_parities,
         asset_dir,
@@ -2217,6 +2406,19 @@ def run_hierarchical_vlm_harness(
             },
         )
 
+    # Stage 0A.8: Unsupervised cross-page visual heading tier clustering (relevel_titles-inspired)
+    heading_tiers = cluster_book_heading_tiers(
+        layout_boxes_by_page,
+        font_scan_pool,
+        default_pw_bp=pw_def,
+        default_ph_bp=ph_def,
+        body_size_pt=float(template.body_size_pt),
+    )
+    if heading_tiers:
+        _append_trace(trace_file, {"stage": "visual_heading_tiers", "tiers": heading_tiers})
+
+    use_mitex = mitex_available()
+
     # Stage 1: Whole-Book Cross-Page Hierarchy Inversion -> Locked `BookHierarchySpec` + `book_theme.typ`
     if cached_spec is not None:
         spec = cached_spec
@@ -2233,6 +2435,7 @@ def run_hierarchical_vlm_harness(
             whole_book_census=census,
             exemplar_grays=exemplar_grays or None,
             boards_output_dir=out,
+            heading_tiers=heading_tiers or None,
         )
     # Bind discovered cross-page master vector header logos & pixel-measured quote line-grid onto locked `spec`!
     q_lead_meas, q_track_meas = _measure_indent_quote_line_grid(program, float(template.body_size_pt))
@@ -2253,9 +2456,32 @@ def run_hierarchical_vlm_harness(
         )
     if spec_updates:
         spec = spec.model_copy(update=spec_updates)
+
+    # Validate any open Stage 1 VLM-authored `custom_theme_typst` extensions against Typst before locking!
+    if (spec.custom_theme_typst or "").strip():
+        base_only_theme = compile_book_theme_typst(
+            spec.model_copy(update={"custom_theme_typst": ""}),
+            palette,
+            template,
+            program,
+            inferred_fonts=inferred_fonts,
+            use_mitex=use_mitex,
+        )
+        valid_custom, rej_reason = _sanitize_and_validate_custom_theme(
+            base_only_theme, spec.custom_theme_typst, palette, out
+        )
+        if rej_reason:
+            _append_trace(trace_file, {"stage": "custom_theme_rejected", "reason": rej_reason})
+            spec = spec.model_copy(update={"custom_theme_typst": "", "custom_api_summary": ""})
+        else:
+            spec = spec.model_copy(update={"custom_theme_typst": valid_custom})
+            _append_trace(trace_file, {"stage": "custom_theme_locked", "chars": len(valid_custom)})
+
     spec_path = out / "hierarchy_spec.json"
     spec_path.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
-    theme_typ = compile_book_theme_typst(spec, palette, template, program, inferred_fonts=inferred_fonts)
+    theme_typ = compile_book_theme_typst(
+        spec, palette, template, program, inferred_fonts=inferred_fonts, use_mitex=use_mitex
+    )
     theme_path = out / "book_theme.typ"
     theme_path.write_text(theme_typ, encoding="utf-8")
 
@@ -2340,6 +2566,8 @@ def run_hierarchical_vlm_harness(
                             tbl_spec,
                             n_tables_on_page=n_tbls_on_page,
                             box_height_bp=max(0.0, by1 - by0),
+                            box_width_bp=max(0.0, bx1 - bx0),
+                            use_mitex=use_mitex,
                         )
                         prebuilt_tables[nt_idx] = (snippet, plain_txts)
                         tables_subinspected += 1
@@ -2582,11 +2810,19 @@ def run_hierarchical_vlm_harness(
                     )
                     if c_try == 2:
                         return None, None, None, violations
+                    hdr_offset = len((cur_theme_typ + "\n" + setup + "\n").splitlines())
+                    detailed_err = _format_typst_compile_error(err_msg, clean_body, hdr_offset)
+                    mitex_tip = (
+                        " For tricky LaTeX math (nth roots `\\sqrt[3]{...}`, `\\begin{cases}...`, fractions), "
+                        "wrap verbatim LaTeX in `#mi(`...`)` or `#mitex(`...`)`."
+                        if use_mitex
+                        else ""
+                    )
                     fix_p = (
-                        f"Your constrained Typst 0.15 page code for PDF page {st['pnum']} failed to compile:\n```\n{err_msg}\n```\n\n"
-                        f"Code:\n```typst\n{cand_body}\n```\n\n"
-                        f"{build_theme_api_doc(include_blockquote=bool(st.get('has_quote_blocks', True)))}\n\n"
-                        "Fix ONLY the Typst syntax error cleanly while preserving all text, math, figures, and hierarchy calls. "
+                        f"Your Typst 0.15 page code for PDF page {st['pnum']} failed to compile:\n```\n{detailed_err}\n```\n\n"
+                        f"Full Page Code:\n```typst\n{cand_body}\n```\n\n"
+                        f"{build_theme_api_doc(include_blockquote=bool(st.get('has_quote_blocks', False)), use_mitex=use_mitex, custom_api_summary=spec.custom_api_summary)}\n\n"
+                        f"Fix ONLY the Typst syntax error cleanly while preserving all text, math, figures, and layout.{mitex_tip} "
                         "Return ONLY the fixed ```typst ... ``` block."
                     )
                     fixed = call_mllm_vision(fix_p, [], vlm_config, max_tokens=4096, temperature=0.0)
@@ -2705,13 +2941,31 @@ def run_hierarchical_vlm_harness(
             tbl_note=tbl_note,
             include_blockquote=bool(st.get("has_quote_blocks", False)),
             manifest_txt=st["manifest_txt"],
+            use_mitex=use_mitex,
+            custom_api_summary=spec.custom_api_summary,
         )
         raw = call_mllm_vision(prompt_r1, [st["scan_clean_bgr"]], vlm_config, max_tokens=4096, temperature=0.0)
-        if not raw:
-            continue
-        cb, setup, cres, viol = _compile_page_candidate(st, raw, theme_typ, rnd=1, allow_micro_fit=(max_rounds <= 1))
+        cb, setup, cres, viol = (
+            _compile_page_candidate(st, raw, theme_typ, rnd=1, allow_micro_fit=(max_rounds <= 1))
+            if raw
+            else (None, None, None, 0)
+        )
         if cb and setup and cres and cres.page_images:
             _evaluate_and_update_state(st, cb, setup, cres, viol, rnd=1)
+        else:
+            # Zero-silent-drop guarantee: synthesize a clean guaranteed-valid fallback page so book.pdf
+            # NEVER drops a page and Stage 3B visual QA still has a baseline to repair!
+            fb_body = _build_fallback_page_body(st, st["is_odd"])
+            fb_cb, fb_setup, fb_res, fb_viol = _compile_page_candidate(
+                st, fb_body, theme_typ, rnd=1, allow_micro_fit=True
+            )
+            if fb_cb and fb_setup and fb_res and fb_res.page_images:
+                _evaluate_and_update_state(st, fb_cb, fb_setup, fb_res, fb_viol, rnd=1)
+                if st["cur_tel"] is not None:
+                    st["cur_tel"].compiled_via_fallback = True
+                if st["best_tel"] is not None:
+                    st["best_tel"].compiled_via_fallback = True
+                _append_trace(trace_file, {"stage": "page_compiled_via_fallback", "page": st["pnum"]})
 
     # === TIER A: Cross-Page Global Book Theme Calibration (ONCE for entire book — skipped when locked cache hit!) ===
     r1_panels = [(st["pnum"], st["cur_panel"]) for st in page_states if st["cur_panel"] is not None]
@@ -2728,7 +2982,9 @@ def run_hierarchical_vlm_harness(
         if new_spec.model_dump() != spec.model_dump():
             spec = new_spec
             spec_path.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
-            theme_typ = compile_book_theme_typst(spec, palette, template, program, inferred_fonts=inferred_fonts)
+            theme_typ = compile_book_theme_typst(
+                spec, palette, template, program, inferred_fonts=inferred_fonts, use_mitex=use_mitex
+            )
             theme_path.write_text(theme_typ, encoding="utf-8")
             if cache_dir is not None:
                 (cache_dir / "hierarchy_spec.json").write_text(spec.model_dump_json(indent=2), encoding="utf-8")
@@ -2790,6 +3046,8 @@ def run_hierarchical_vlm_harness(
                 hard_issues=hard_issues,
                 cur_body=st["cur_body"],
                 include_blockquote=bool(st.get("has_quote_blocks", False)),
+                use_mitex=use_mitex,
+                custom_api_summary=spec.custom_api_summary,
             )
             raw_qa = call_mllm_vision(qa_prompt, [st["cur_panel"]], vlm_config, max_tokens=4096, temperature=0.0)
             if not raw_qa:

@@ -35,6 +35,8 @@ def doctor(config: ConfigOption = None) -> None:
     from .glyphs.font_detector_onnx import get_onnx_font_detector
     from .glyphs.retrieve import discover_cjk_fonts
     from .local_vl import default_vl_model_dir
+    from .measure.dewarp import get_onnx_uvdoc_dewarper
+    from .typst_engine.compiler import mitex_available
     from .util import executable
     from .vlm_client import vlm_is_configured
 
@@ -61,6 +63,8 @@ def doctor(config: ConfigOption = None) -> None:
             "local_paddle_vl_ready": vl_weights.is_file(),
             "onnx_font_detector_ready": get_onnx_font_detector() is not None,
             "onnx_formula_recognizer_ready": get_onnx_formula_recognizer() is not None,
+            "uvdoc_dewarper_ready": get_onnx_uvdoc_dewarper() is not None,
+            "mitex_ready": mitex_available(),
             "cjk_book_fonts_discovered": len(fonts),
             "vlm_configured": vlm_is_configured(cfg.vlm),
             "vlm_model": cfg.vlm.model or None,

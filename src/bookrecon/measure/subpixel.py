@@ -21,6 +21,7 @@ from ..program import (
     StyleClusterObs,
 )
 from ..util import file_hash
+from .dewarp import dewarp_page_if_curved
 
 
 @dataclass
@@ -507,6 +508,7 @@ def iter_native_pages(
     excluded: set[int] | None = None,
     max_pages: int | None = None,
     fallback_dpi: float = 300.0,
+    auto_dewarp: bool = True,
 ) -> Iterator[tuple[int, np.ndarray, float, float]]:
     """Yield (page_number_1based, gray_uint8, pdf_width_pt, pdf_height_pt) at native scan dpi.
 
@@ -556,6 +558,9 @@ def iter_native_pages(
                         bmp.close()
                 finally:
                     p.close()
+
+            if auto_dewarp and gray is not None:
+                gray, _dw = dewarp_page_if_curved(gray)
 
             yield num, gray, pdf_w, pdf_h
             yielded += 1

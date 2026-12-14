@@ -18,7 +18,12 @@ import json
 from typing import Any
 
 
-def build_theme_api_doc(*, include_blockquote: bool = True) -> str:
+def build_theme_api_doc(
+    *,
+    include_blockquote: bool = True,
+    use_mitex: bool = False,
+    custom_api_summary: str = "",
+) -> str:
     """Return the locked `book_theme.typ` macro API exposed to per-page VLM composition."""
     bq_line = (
         "   - `#blockquote[...]` — Unbordered secondary-font (e.g. Kaiti/Fangsong) block quotation "
@@ -27,9 +32,31 @@ def build_theme_api_doc(*, include_blockquote: bool = True) -> str:
         if include_blockquote
         else ""
     )
+    mitex_section = (
+        "4. Math Essentials — DEFAULT PRIMARY CHANNEL: Native LaTeX via MiTeX (ZERO translation drift!):\n"
+        "   - ALWAYS write inline math as `#mi(`...`)` and centered display equations as `#mitex(`...`)` using standard LaTeX "
+        "(use RAW BACKTICKS `` `...` `` so backslashes like `\\frac`, `\\sqrt[3]{...}`, `\\int_a^b`, `\\begin{cases}...\\end{cases}`, "
+        "`\\begin{aligned}...\\end{aligned}`, `\\\\`, `\\mathbf{Q}`, `\\widehat{AB}` work verbatim with ZERO escaping!).\n"
+        "   - Copy verified `PP-FormulaNet+` LaTeX drafts straight into `#mitex(`...`)` (or `#eq-tag(tag: [(<Tag>)])[#mitex(`...`)]` when numbered).\n"
+        "   - Never split a math expression across two separate macro calls; escape literal leading `*` only if printed on scan (`\\*`).\n"
+        if use_mitex
+        else "4. Math Essentials (Typst 0.15 Offline Fallback):\n"
+        "   - Inline math `$...$`, display math `$ ... $` (spaces inside `$`). Never split `$...$` across two macro blocks!\n"
+        "   - Fractions `frac(a, b)`, square root `sqrt(x)`, nth root `root(n, x)` (NEVER `sqrt(n, x)`!), "
+        "centered dots `dots.c`, baseline dots `dots`, conjugate `overline(x)`, arc accent `arc(A B)`, upright differentials `dif x`.\n"
+        "   - Always put spaces around binary/relation operators (`0 in U`, `a <= x <= b`).\n"
+        "   - Matrices: `mat(delim: \"(\", a, b; c, d)` | Piecewise: `cases(expr1 \",\" & cond1, expr2 \",\" & cond2)`.\n"
+        "   - Escape literal leading `*` only if visibly printed on the scan (`\\*`); use ASCII `,` inside `(...)`.\n"
+    )
+    custom_block = (
+        f"\n5. Book-Specific Locked Theme Extensions (defined in Stage 1 for THIS book):\n{custom_api_summary.strip()}\n"
+        if custom_api_summary.strip()
+        else ""
+    )
     return (
-        "LOCKED BOOK THEME API (`book_theme.typ`) — USE ONLY THESE SEMANTIC MACROS!\n"
-        "(Per-page `#set page/par/text`, negative `#v(-...)`, and ad-hoc box styles are forbidden.)\n\n"
+        "LOCKED BOOK THEME API (`book_theme.typ`) — USE THESE MACROS & ORTHOGONAL PRIMITIVES!\n"
+        "(Per-page `#set page/par/text`, `#pagebreak`, and negative `#v(-...)` are forbidden; "
+        "safe local layout primitives `grid`, `columns`, `pad`, `block`, `table`, `strong`, `emph` are allowed.)\n\n"
         "1. Page Master Slots (place at the very top of the page, never inside body flow):\n"
         "   - `#header-slot[#page-header([<Running Header>], folio: [<N>], is_odd: IS_ODD_PAGE)]` "
         "(omit `folio:` when folios sit in the footer; omit `#header-slot` on headerless openers)\n"
@@ -41,25 +68,28 @@ def build_theme_api_doc(*, include_blockquote: bool = True) -> str:
         "   - `#h3(align: center | left, indent: 0em | 2em)[<Subsection Heading>]`\n"
         "   - `#center-line[...]` / `#right-line[...]` — Centered or flush-right standalone line\n"
         "   - `#theorem-box(title: [<Title>])[<Body>]` — Bordered theorem / definition box\n"
-        "   - `#theorem-inline[<Body>]` — Unboxed theorem / corollary paragraph\n"
+        "   - `#theorem-inline[<Body>]` — Unboxed theorem / definition / corollary paragraph\n"
         "   - `#example-block(top-rule: true|false, bottom-rule: true|false)[<Body>]` — Example container\n"
         "   - `#lead[<Label>]` — Bold/heading-font inline lead-in (e.g. proof / solution / example label)\n"
         "   - `#qed` — Flush-right end-of-proof marker\n"
         f"{bq_line}"
         "   - `#quote-box[...]` — Bordered secondary-font callout / quotation box\n"
         "   - `#callout-box(title: [<Title>])[...]` — Shaded or accent-bar callout / algorithm box\n"
-        "   - `#table-block(caption: [<Caption>], note: [<Source Note>])[#table(...)]` — Table container "
-        "(reuse prebuilt `#table-block(...)` verbatim; `#vcell(\"...\")` renders vertical CJK headers)\n"
-        "   - `#exercise-block[...]` — Numbered problem / exercise list container\n"
+        "   - `#table-block(caption: [<Caption>], caption-align: center|left, note: [<Source Note>])[#table(...)]` — "
+        "Table container (reuse prebuilt `#table-block(...)` verbatim; `#vcell(\"...\")` renders vertical CJK headers)\n"
+        "   - `#exercise-block[...]` — Compact numbered problem / answer / exercise container\n"
         "   - `#uwave[<Term>]` — Pure-vector baseline wavy underline\n"
         "   - `#fn[<Footnote text>]` — Inline footnote placed INSIDE the prose exactly where the marker appears "
         "(replaces the literal marker; NEVER leave the marker in prose and dump `#fn[...]` at the bottom of the page; "
         "NEVER repeat the marker inside `#fn[...]`)\n"
         "   - `#noindent[<Paragraph>]` — Flush-left (0pt) paragraph for `[PAR-FLUSH-0em]` starts only "
         "(normal `[PAR-INDENT-2em]` paragraphs are written as plain text without `#noindent`)\n\n"
-        "3. Spatial & Multi-Column Primitives:\n"
-        "   - `#eq-tag(tag: [(<Tag>)])[$ ... $]` — Centered display equation with flush-right tag "
-        "(use only when an explicit tag appears on the scan)\n"
+        "3. Orthogonal Spatial, Alignment & Multi-Column Primitives:\n"
+        "   - `#hanging(indent: 2em, size: none)[<Item>]` — Universal hanging-indent block (first line flush-left, "
+        "wrapped continuation lines indented by `indent`; ideal for bibliographies, references, glossary entries)\n"
+        "   - `#leader-row(indent: 0em, fill: \".\", size: none, bold: false, font-role: \"body\")[<Left>][<Right>]` — "
+        "Universal left + flexible dot/gap leader + right-aligned row (ideal for TOC entries or tabular lists)\n"
+        "   - `#eq-tag(tag: [(<Tag>)])[#mitex(`...`)]` — Centered display equation with same-line flush-right tag\n"
         "   - `#wrap-box(side: left|right, width: <pct>, note: [...], beside: [...], below: [...])` — "
         "Boxed sidebar with text flowing beside it and wrapping full-width underneath\n"
         "   - `#side-figure(side: left|right, width: <bw>pt, fig: \"assets/<file>\", caption: [...], below: [...])[<Beside prose>]` — "
@@ -69,14 +99,8 @@ def build_theme_api_doc(*, include_blockquote: bool = True) -> str:
         "   - `#block-figure(fig: \"assets/<file>\", width: <bw>pt, caption: [...], note: [...])` — "
         "Centered standalone figure with exact manifest width and optional source note\n"
         "   - `#two-col[...][...]` | `#three-col[...][...][...]` | `#multi-col(cols: 2)[...]`\n\n"
-        "4. Typst 0.15 Math Essentials:\n"
-        "   - Inline math `$...$`, display math `$ ... $` (spaces inside `$`). Wrap all formulas in `$...$`.\n"
-        "   - Fractions `frac(a, b)`, roots `sqrt(x)`, centered dots `dots.c`, baseline dots `dots`, "
-        "conjugate `overline(x)`, arc accent `arc(A B)`, upright differentials `dif x` (never `diff` or italic `d x`).\n"
-        "   - Always put spaces around binary/relation operators (`0 in U`, `a <= x <= b`).\n"
-        "   - Matrices: `mat(delim: \"(\", a, b; c, d)` | Determinants: `mat(delim: \"|\", a, b; c, d)` | "
-        "Piecewise: `cases(expr1 \",\" & cond1, expr2 \",\" & cond2)`.\n"
-        "   - Escape literal leading `*` only if visibly printed on the scan (`\\*`); use ASCII `,` inside `(...)`.\n"
+        f"{mitex_section}"
+        f"{custom_block}"
     )
 
 
@@ -151,13 +175,24 @@ def build_stage1_hierarchy_prompt(
     ftr_present_default: bool,
     ftr_dec_default: str,
     has_body_dividers: bool,
+    heading_tiers: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Prompt for Stage 1 whole-book locked `BookHierarchySpec` inference."""
+    """Prompt for Stage 1 whole-book locked `BookHierarchySpec` inference (with open theme extension support)."""
     detail_clause = (
         ", and Image 3 (native-res detail crops of tables, footnotes, blockquotes, openers & theorems).\n"
         if has_detail_sheet
         else ".\n"
     )
+    tiers_line = ""
+    if heading_tiers:
+        t_parts = [
+            f"Tier{t['tier']}: ~{t['median_size_pt']}pt ({t['align']}"
+            + (f", {t['script']}" if t.get("script") else "")
+            + (f"/{t['weight']}" if t.get("weight") else "")
+            + f", n={t['count']})"
+            for t in heading_tiers
+        ]
+        tiers_line = f"- Unsupervised visual heading tiers (cross-page title height clustering): {'; '.join(t_parts)}\n"
     return (
         "You are a Book Typographic Architect.\n"
         "Inspect Image 1 (stratified exemplar pages sampled across the entire book, labeled with printed "
@@ -167,6 +202,7 @@ def build_stage1_hierarchy_prompt(
         + census_banner
         + f"Measured Objective Facts (pixel-verified across {geom.get('pages_analyzed')} pages — do not contradict):\n"
         f"- Trim size: {trim_w_bp:.1f}pt x {trim_h_bp:.1f}pt | Body size: {body_size_pt:.1f}pt, pitch: {body_leading_pt:.1f}pt\n"
+        f"{tiers_line}"
         f"- Mirrored margin reference: inner(gutter)={default_pg.margin_inner_pt:.1f}pt, "
         f"outer(fore-edge)={default_pg.margin_outer_pt:.1f}pt, "
         f"top={default_pg.margin_top_pt:.1f}pt, bottom={default_pg.margin_bottom_pt:.1f}pt\n"
@@ -218,13 +254,18 @@ def build_stage1_hierarchy_prompt(
         '  "table_block": {"font_role": "body", "size_pt": 8.4, "caption_font_role": "heading|body", "caption_size_pt": 9.0, "note_font_role": "body|fangsong|secondary", "note_size_pt": 8.0, "note_align": "left|center", "note_indent_em": 2.0, "space_v_em": 0.5},\n'
         '  "exercise_block": {"font_role": "body", "size_pt": 9.2, "indent_em": 2.0, "leading_scale": 0.92, "spacing_em": 0.45},\n'
         '  "footnote": {"separator_pct": 30.0, "font_role": "body|fangsong|secondary", "size_pt": 8.2, "indent_em": 2.0, "marker_style": "circled|arabic"},\n'
+        '  "custom_theme_typst": "",\n'
+        '  "custom_api_summary": "",\n'
         '  "notes": "<1-2 concise sentences summarizing key cross-page layout patterns>"\n'
         "}\n"
         "RULES:\n"
         "- Keep `body_leading_scale` at `1.0` (exact line pitch is already optically measured).\n"
         "- Keep `page_geometry` close to the measured mirrored margin reference so headers and folios align.\n"
-        "- Match `h1`/`h2`/`h3` alignment & indent, `ineq_style` (`slanted` for slanted `⩽/⩾`, `flat` for `≤/≥`), "
-        "example rules, and QED square style directly from the visual boards."
+        "- Align `h1`/`h2`/`h3` sizes & alignments with the measured visual heading tiers above.\n"
+        "- OPEN THEME EXTENSION: If this book has recurring specialized layouts not fully covered by base macros, "
+        "you MAY define clean reusable Typst `#let ...` helpers in `custom_theme_typst` (using only locked vars "
+        "`FONT_BODY`, `FONT_HEADING`, `FONT_SECONDARY`, `FONT_FANGSONG`, `BODY_SIZE`, `BODY_LEADING`; NO `#set page`, "
+        "`#import`, `#read`, or `image(...)`) and document them in `custom_api_summary`. Otherwise leave both empty `\"\"`."
     )
 
 
@@ -240,9 +281,15 @@ def build_stage2_compose_prompt(
     tbl_note: str,
     include_blockquote: bool,
     manifest_txt: str,
+    use_mitex: bool = False,
+    custom_api_summary: str = "",
 ) -> str:
     """Concise, zero-overfit prompt for Stage 2 per-page semantic & spatial composition."""
-    api_doc = build_theme_api_doc(include_blockquote=include_blockquote)
+    api_doc = build_theme_api_doc(
+        include_blockquote=include_blockquote,
+        use_mitex=use_mitex,
+        custom_api_summary=custom_api_summary,
+    )
     quote_rule = (
         "  - Blockquotes (`[QUOTE-CONT]` / `[QUOTE-NEW-PAR]`): wrap the quoted paragraphs in `#blockquote[...]`, "
         "using `#noindent[...]` on the first paragraph ONLY if tagged `[QUOTE-CONT]`.\n"
@@ -252,27 +299,35 @@ def build_stage2_compose_prompt(
     return (
         f"You are a Book Typesetter reconstructing PDF page {pnum} "
         f"(printed parity: {'ODD' if is_odd else 'EVEN'}) under a locked `book_theme.typ` contract.\n"
-        "Typography (fonts, margins, leading, tracking) is already locked by code. Focus strictly on:\n"
-        "1. Semantic Classification: map every block to the matching locked macro (`#h1`, `#h2`, `#h3`, "
-        "`#theorem-box`, `#theorem-inline`, `#example-block`, `#lead`, `#quote-box`, `#callout-box`, "
-        "`#table-block`, `#exercise-block`, `#qed`, `#fn`, `#uwave`).\n"
+        "Base typography (fonts, margins, leading, tracking) is locked by code. Focus on:\n"
+        "1. Open-World Layout & Semantic Fidelity: match the scan's actual visual structure faithfully using the "
+        "book theme macros (`#h1`–`#h3`, `#theorem-box`, `#theorem-inline`, `#example-block`, `#lead`, `#quote-box`, "
+        "`#callout-box`, `#table-block`, `#exercise-block`, `#qed`, `#fn`, `#uwave`) AND orthogonal layout primitives "
+        "(`#leader-row` for dotted/aligned rows such as TOCs, `#hanging` for hanging-indent lists such as references, "
+        "`#eq-tag` for same-line right-aligned equation numbers, `#two-col`/`#multi-col`/`grid` for multi-column rows).\n"
         f"{quote_rule}"
-        "2. Paragraph Structure & Alignment (follow the measured manifest tags; untagged lines are wrapped continuations to merge seamlessly):\n"
-        "  - `[PAR-INDENT-2em]`: write as a normal plain paragraph (blank-line separated, NO `#noindent`). "
-        "For indented headings, pass `align: left, indent: 2em`.\n"
+        "2. Paragraph Structure & Alignment (follow measured manifest tags on body prose; untagged lines are wrapped continuations):\n"
+        "  - `[PAR-INDENT-2em]`: normal plain paragraph (blank-line separated, NO `#noindent`).\n"
         "  - `[PAR-FLUSH-0em]`: wrap the continuous paragraph (including post-equation continuations) in ONE `#noindent[...]`.\n"
         "  - `[CENTER]` / `[RIGHT]`: pass `align: center` on centered headings, or use `#center-line[...]` / `#right-line[...]`.\n"
-        "  - `[LAYOUT:...]` / `[SCRIPT:...]`: deterministic visual-layout & pixel font-class hints (titles, captions, source notes, footnotes, asides, bold leads vs secondary quotes).\n"
-        "  - `LOCAL ONNX DISPLAY FORMULA REFERENCE` (when present): high-accuracy LaTeX drafts for display equations — verify against the scan, translate into Typst `$ ... $`, and preserve exact multi-line `\\\\` breaks shown in the scan.\n"
-        "3. Exact Spatial Topology: place every prebuilt vector figure with its exact manifest `width: <bw>pt` "
-        "using `#side-figure`, `#figure-row`, or `#block-figure`; embed prebuilt `#table-block` snippets verbatim.\n"
-        "4. Content & Math Fidelity: transcribe 100% of text, formulas, subscripts, matrices, footnotes, and exact "
-        "folio digits (preserving leading zeros); correct OCR typos visible on the scan; omit decorative header stamps/logos.\n\n"
+        "  - `[LAYOUT:...]` / `[SCRIPT:...]`: deterministic visual-layout & pixel font-class hints (TOC, Reference, FormulaNumber, Title, Caption, SourceNote, Footnote, Aside, bold leads/definitions vs secondary quotes).\n"
+        "  - `LOCAL ONNX DISPLAY FORMULA REFERENCE` (when present): high-accuracy LaTeX drafts — verify against the scan, "
+        + (
+            "embed verbatim via `#mitex(`...`)` (or `#eq-tag(tag: [...])[#mitex(`...`)]` when numbered), and preserve exact `\\\\` line breaks.\n"
+            if use_mitex
+            else "translate into Typst `$ ... $`, and preserve exact multi-line `\\\\` breaks shown in the scan.\n"
+        )
+        + "3. Exact Spatial Topology: place every prebuilt vector figure with its exact manifest `width: <bw>pt` "
+        "using `#side-figure`, `#figure-row`, or `#block-figure`; embed prebuilt `#table-block` snippets verbatim "
+        "(do NOT duplicate any caption/note already inside a prebuilt `#table-block`).\n"
+        "4. Content & Math Fidelity: transcribe 100% of text, formulas, wavy underlines (`#uwave[...]`), bold lead-ins/definitions, "
+        "subscripts, matrices, footnotes, and exact folio digits (preserving leading zeros); correct OCR typos visible on the scan; "
+        "omit decorative header stamps/logos.\n\n"
         f"{spec_summary}\n"
         f"{bold_vec_hint}\n{period_hint}\n{hdr_presence_note}{fig_note}{tbl_note}\n"
         f"{api_doc}\n\n"
         f"{manifest_txt}\n\n"
-        "Return ONLY the clean constrained Typst body inside a ```typst ... ``` block."
+        "Return ONLY the clean Typst page body inside a ```typst ... ``` block."
     )
 
 
@@ -299,9 +354,15 @@ def build_stage3b_relational_qa_prompt(
     hard_issues: list[str],
     cur_body: str,
     include_blockquote: bool,
+    use_mitex: bool = False,
+    custom_api_summary: str = "",
 ) -> str:
     """Balanced, zero-overfit prompt for Stage 3B per-page side-by-side visual QA."""
-    api_doc = build_theme_api_doc(include_blockquote=include_blockquote)
+    api_doc = build_theme_api_doc(
+        include_blockquote=include_blockquote,
+        use_mitex=use_mitex,
+        custom_api_summary=custom_api_summary,
+    )
     mech_block = (
         "MANDATORY MECHANICAL FIXES:\n" + "\n".join(f"  - {x}" for x in hard_issues) + "\n\n"
         if hard_issues
@@ -352,12 +413,18 @@ def build_table_extract_prompt(
         "Header rowspans must never spill into the first data row.\n"
         "3. When a narrow column header stacks CJK characters vertically top-to-bottom, transcribe it top-to-bottom "
         "as a normal string and set `\"vertical\": true`.\n"
-        "4. Preserve exact numbers, decimals, `%`, blank cells (`\"\"`), and summary/total rows strictly aligned under columns `1..N`.\n"
-        "5. Leave `\"note\"` as `\"\"` unless a complete short source note sits cleanly inside this crop.\n"
-        "6. Classify outer borders (`full_grid`, `open_sides`, `booktabs`) and `body_h_rules`.\n\n"
+        "4. Preserve exact numbers, decimals, `%`, blank cells (`\"\"`), inline math wrapped in `$...$` (LaTeX), "
+        "and summary/total rows strictly aligned under columns `1..N`.\n"
+        "5. COMPACT JSON FORMAT (critical for large tables): for ordinary unmerged centered non-bold horizontal cells, "
+        "emit a plain JSON string `\"1441\"` instead of an object; use an object `{\"text\":..., \"colspan\":..., \"rowspan\":..., \"vertical\":..., \"align\":\"l|c|r\"}` ONLY when a cell has merging, vertical text, left/right align, or bold.\n"
+        "6. Set `\"caption\"` ONLY for an actual table title/continuation label (NEVER a preceding body prose sentence ending in `:`/`：`). "
+        "Set `\"caption_align\": \"left\"` if the caption sits flush-left above col 1, else `\"center\"`. "
+        "Leave `\"note\"` as `\"\"` unless a complete short source note sits cleanly inside this crop.\n"
+        "7. Classify outer borders (`full_grid`, `open_sides`, `booktabs`) and `body_h_rules`.\n\n"
         "Return ONLY ONE strict JSON object:\n"
         "{\n"
-        '  "caption": "<Table Caption>",\n'
+        '  "caption": "<Table Caption or empty>",\n'
+        '  "caption_align": "center",\n'
         '  "note": "",\n'
         f'  "n_cols": {cv_n_cols or 6},\n'
         '  "n_header_rows": 1,\n'
@@ -365,7 +432,7 @@ def build_table_extract_prompt(
         '  "body_h_rules": true,\n'
         '  "col_weights": [1.0, ...],\n'
         '  "rows": [\n'
-        '    [{"text": "", "colspan": 1, "rowspan": 1, "vertical": false, "align": "c"}, ...]\n'
+        '    [{"text": "Group", "colspan": 2}, "Val1", "Val2"]\n'
         "  ]\n"
         "}\n"
         "Return ONLY valid JSON."

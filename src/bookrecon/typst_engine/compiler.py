@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
+import tempfile
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +21,25 @@ from .palette import BookTypstPalette, RichFrame, TypefaceClass
 _CIRCLED_SET = frozenset("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳")
 _RE_RICH_TOKEN = re.compile(r"\\uwave\{([^{}]+)\}|\$\$([^$]+)\$\$|\$([^$]+)\$")
 _RE_CJK_PAREN = re.compile(r"\(([\u4e00-\u9fff][^()$]{0,18})\)")
+MITEX_PACKAGE_SPEC = "@preview/mitex:0.2.6"
+
+
+@lru_cache(maxsize=1)
+def mitex_available() -> bool:
+    """Return True if Typst `@preview/mitex` compiles locally (cached once; disable via `BOOKRECON_DISABLE_MITEX=1`)."""
+    if os.environ.get("BOOKRECON_DISABLE_MITEX", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            probe = Path(td) / "mitex_probe.typ"
+            probe.write_text(
+                f'#import "{MITEX_PACKAGE_SPEC}": mi\n#set page(width: 80pt, height: 40pt)\n#mi(`x^2`)\n',
+                encoding="utf-8",
+            )
+            typst.compile(str(probe))
+            return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _normalize_cjk_parens(text: str) -> str:

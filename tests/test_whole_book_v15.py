@@ -993,6 +993,256 @@ def test_quote_line_grid_measurement_weak_spacing_and_symmetric_blockquote_gate(
     assert _structural_score(t_ok) - _structural_score(t_cheated) >= 135.0
 
 
+def test_v16_manifest_legend_not_quote_and_non_body_exempt() -> None:
+    """Manifest legend `[QUOTE-CONT]` must NEVER trigger has_quote_blocks; TOC/Reference exempt from indent truth."""
+    from bookrecon.harness.page_metrology import parse_manifest_paragraph_truth
+
+    manifest = (
+        "=== HIGH-RECALL OCR / PADDLE-VL REFERENCE TRANSCRIPT "
+        "(`[QUOTE-CONT]`/`[QUOTE-NEW-PAR]`=indented blockquote lines) ===\n"
+        "  (x=56..390, y=100) [body] [PAR-INDENT-2em] 普通正文第一段开头测试。\n"
+        "  (x=56..380, y=130) [body] [PAR-FLUSH-0em] [LAYOUT:Reference] [1] 参考文献条目悬挂缩进示例。\n"
+        "  (x=76..380, y=160) [body] [PAR-INDENT-2em] [LAYOUT:TOC] 第一节 目录条目示例 12"
+    )
+    par_truth, has_quotes = parse_manifest_paragraph_truth(manifest)
+    assert has_quotes is False
+    assert len(par_truth) == 1
+    assert par_truth[0][1] == "indent_2em"
+
+
+def test_v16_table_single_divider_measured_weights_and_mitex(tmp_path: Path) -> None:
+    """2-col single-divider open-sides table must be detected with exact 1:3 col_weights & inline math support."""
+    from bookrecon.harness.table_builder import (
+        StructuredTableSpec,
+        TableCellSpec,
+        _detect_table_grid_and_annotate,
+        emit_complex_table_typst,
+    )
+
+    # Draw a clean synthetic 2-column open-sides table (top/header/bottom h-rules + 1 internal v-rule at 25%)
+    img = np.full((260, 440), 255, dtype=np.uint8)
+    img[30:33, 20:420] = 20  # top rule
+    img[75:77, 20:420] = 20  # header rule
+    img[220:223, 20:420] = 20  # bottom rule
+    img[30:223, 120:122] = 20  # 1 internal vertical divider at x=120 -> col1=100px, col2=300px (1:3)
+
+    _, cv_cols, cv_rows, cv_style, cv_weights = _detect_table_grid_and_annotate(img, 24, 230)
+    assert cv_style == "open_sides"
+    assert cv_cols == 2
+    assert cv_rows == 2
+    assert cv_weights is not None and len(cv_weights) == 2
+    assert 2.6 <= cv_weights[1] / cv_weights[0] <= 3.4
+
+    spec = StructuredTableSpec(
+        caption="续表",
+        caption_align="left",
+        n_cols=2,
+        n_header_rows=1,
+        table_style="open_sides",
+        col_weights=cv_weights,
+        rows=[
+            [TableCellSpec(text="类别"), TableCellSpec(text="对应公式")],
+            [TableCellSpec(text="单实根 $r$"), TableCellSpec(text="给出一项 $C e^{r x}$")],
+        ],
+    )
+    snippet, _ = emit_complex_table_typst(spec, box_height_bp=120.0, box_width_bp=360.0, use_mitex=True)
+    assert "caption-align: left" in snippet
+    assert '#mi("C e^{r x}")' in snippet
+    assert "1.00fr, 3.00fr" in snippet or "1.00fr, 2.9" in snippet or "1.00fr, 3.0" in snippet
+
+
+def test_v16_math_nth_root_custom_theme_and_compile_error_context(tmp_path: Path) -> None:
+    """Verify sqrt(n, x)->root(n, x), backtick period protection, open theme validation, and error context."""
+    from bookrecon.harness.hierarchical_vlm import (
+        BookHierarchySpec,
+        _format_typst_compile_error,
+        _sanitize_and_validate_custom_theme,
+        compile_book_theme_typst,
+        enforce_page_hierarchy_constraints,
+    )
+    from bookrecon.typst_engine.compiler import compile_book_typst
+    from bookrecon.typst_engine.palette import build_typst_palette
+
+    cleaned, _, err = enforce_page_hierarchy_constraints(
+        "计算 $sqrt(3, 360) approx 7.11$ 与 #mi(`x + 1.`).",
+        period_char="。",
+    )
+    assert err is None
+    assert "root(3, 360)" in cleaned
+    assert "#mi(`x + 1.`)" in cleaned
+
+    prog, tmpl = _make_minimal_book_context()
+    pal = build_typst_palette(tmpl)
+    base_theme = compile_book_theme_typst(BookHierarchySpec(), pal, tmpl, prog, use_mitex=False)
+
+    # Safe open theme extension compiles cleanly; unsafe `#set page` is rejected
+    ok_code, ok_rej = _sanitize_and_validate_custom_theme(
+        base_theme,
+        "#let custom-tag(body) = text(font: FONT_HEADING, weight: \"bold\")[#body]",
+        pal,
+        tmp_path,
+    )
+    assert ok_rej is None and "#let custom-tag" in ok_code
+    bad_code, bad_rej = _sanitize_and_validate_custom_theme(
+        base_theme,
+        "#set page(margin: 10pt)",
+        pal,
+        tmp_path,
+    )
+    assert bad_code == "" and bad_rej is not None
+
+    # Orthogonal primitives (`#hanging`, `#leader-row`, `#eq-tag`) compile cleanly in Typst 0.15
+    full_theme = compile_book_theme_typst(
+        BookHierarchySpec(custom_theme_typst=ok_code), pal, tmpl, prog, use_mitex=False
+    )
+    doc = (
+        full_theme
+        + "\n#set page(width: 420pt, height: 300pt, margin: 40pt)\n"
+        + '#leader-row(indent: 1em, fill: ".")[第一章 绪论][(1)]\n'
+        + "#hanging(indent: 2em)[[1] 作者：《书名》，出版社，2020 年版。]\n"
+        + "#eq-tag(tag: [(1-1)])[$ a^2 + b^2 = c^2 $]\n"
+        + "#custom-tag[标签]\n"
+    )
+    comp = compile_book_typst(doc, pal, tmp_path / "v16_prims", ppi=144.0)
+    assert comp.page_count == 1
+
+    # Exact relative line-number error formatting
+    formatted = _format_typst_compile_error("book.typ:103:5: error: unexpected argument", "a\nb\nc\nd\ne", 100)
+    assert "line 3, col 5" in formatted
+    assert ">>>   3: c" in formatted
+
+
+def test_v16_unsupervised_heading_tier_clustering() -> None:
+    """Unsupervised visual heading tier clustering separates distinct title heights cleanly."""
+    from bookrecon.harness.page_metrology import cluster_book_heading_tiers
+
+    # Synthetic 400x600 scan (1px = 1pt) with one 20pt centered title and two 11pt left titles
+    scan = np.full((600, 400), 255, dtype=np.uint8)
+    scan[80:99, 130:270] = 20  # ~19px ink band centered -> ~20.5pt
+    scan[180:190, 50:180] = 20  # ~10px ink band left -> ~10.8pt
+    scan[300:310, 50:190] = 20  # ~10px ink band left -> ~10.8pt
+
+    layout_boxes = {
+        1: [
+            {"label": "doc_title", "bbox_bp": [125.0, 76.0, 275.0, 102.0]},
+            {"label": "paragraph_title", "bbox_bp": [46.0, 177.0, 185.0, 193.0]},
+            {"label": "paragraph_title", "bbox_bp": [46.0, 297.0, 195.0, 313.0]},
+        ]
+    }
+    tiers = cluster_book_heading_tiers(layout_boxes, {1: scan}, default_pw_bp=400.0, default_ph_bp=600.0)
+    assert len(tiers) == 2
+    assert tiers[0]["median_size_pt"] > tiers[1]["median_size_pt"] + 5.0
+    assert tiers[0]["align"] == "center" and tiers[0]["count"] == 1
+    assert tiers[1]["align"] == "left" and tiers[1]["count"] == 2
+
+
+def test_v16_mitex_quoted_latex_sanitizer() -> None:
+    """Single-escaped LaTeX inside double-quoted `#mi("...")` converts cleanly to raw backticks."""
+    from bookrecon.harness.hierarchical_vlm import enforce_page_hierarchy_constraints
+
+    cleaned, _, err = enforce_page_hierarchy_constraints(
+        '计算 #mi("\\frac{1}{2} + \\sqrt[3]{360}") 与 #mitex("\\begin{cases} 1 \\\\ 0 \\end{cases}")。',
+        period_char="。",
+    )
+    assert err is None
+    assert "#mi(`\\frac{1}{2} + \\sqrt[3]{360}`)" in cleaned
+    assert "#mitex(`\\begin{cases} 1 \\\\ 0 \\end{cases}`)" in cleaned
+
+
+def test_v16_uvdoc_curvature_gate_and_offline_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Curvature gate skips flat pages (0ms), detects curved baselines, and degrades gracefully offline."""
+    import cv2
+
+    from bookrecon.measure.dewarp import (
+        dewarp_page_if_curved,
+        estimate_page_baseline_curvature,
+        get_onnx_uvdoc_dewarper,
+    )
+
+    # 1. Synthetic flat page with 10 clean horizontal text bars
+    h, w = 800, 600
+    flat = np.full((h, w), 250, dtype=np.uint8)
+    for y in range(100, 700, 56):
+        cv2.rectangle(flat, (80, y), (520, y + 12), 20, -1)
+
+    c_flat, n_flat = estimate_page_baseline_curvature(flat)
+    assert n_flat >= 6
+    assert c_flat < 0.001
+    out_flat, res_flat = dewarp_page_if_curved(flat)
+    assert res_flat.applied is False
+    assert res_flat.reason == "flat_skip"
+    assert out_flat is flat
+
+    # 2. Synthetic curved thick-spine page (36px smooth parabolic bow across page width)
+    yy, xx = np.meshgrid(np.arange(h, dtype=np.float32), np.arange(w, dtype=np.float32), indexing="ij")
+    dx_n = (xx - w * 0.5) / (w * 0.5)
+    curved = cv2.remap(flat, xx, yy + 36.0 * (1.0 - dx_n**2), interpolation=cv2.INTER_LINEAR, borderValue=250)
+    c_curv, n_curv = estimate_page_baseline_curvature(curved)
+    assert n_curv >= 6
+    assert c_curv >= 0.01
+
+    # 3. Graceful offline fallback when env var points to nonexistent path
+    get_onnx_uvdoc_dewarper.cache_clear()
+    monkeypatch.setenv("BOOKRECON_UVDOC_ONNX_DIR", "/nonexistent/bookrecon_uvdoc_dir")
+    assert get_onnx_uvdoc_dewarper() is None
+    out_off, res_off = dewarp_page_if_curved(curved)
+    assert res_off.applied is False
+    assert res_off.reason == "model_unavailable"
+    assert out_off is curved
+
+    # 4. Conditional live UVDoc ONNX smoke test when local weights are staged in models/uvdoc/
+    monkeypatch.delenv("BOOKRECON_UVDOC_ONNX_DIR", raising=False)
+    get_onnx_uvdoc_dewarper.cache_clear()
+    dewarper = get_onnx_uvdoc_dewarper()
+    if dewarper is not None:
+        rect = dewarper.dewarp_gray(curved)
+        assert rect.shape == curved.shape
+        assert rect.dtype == np.uint8
+
+
+def test_v16_exemplar_heading_font_supplementation(tmp_path: Path) -> None:
+    """Whole-book exemplar `title` boxes supplement ONNX heading voting even when target slice has no headings."""
+    from bookrecon.glyphs.font_detector_onnx import (
+        classify_book_role_scripts_onnx,
+        get_onnx_font_detector,
+    )
+
+    det = get_onnx_font_detector()
+    if det is None:
+        pytest.skip("Optional local ONNX font detector weights not staged")
+
+    import pypdfium2 as pdfium
+
+    from bookrecon.typst_engine.compiler import compile_book_typst
+    from bookrecon.typst_engine.palette import build_typst_palette
+
+    prog, tmpl = _make_minimal_book_context()
+    pal = build_typst_palette(tmpl)
+    # Target page 10 has ONLY an empty/table-like page (0 heading lines!)
+    prog.content["pages"] = [
+        {"page_number": 10, "width_bp": 420.0, "height_bp": 595.0, "lines": [], "nontext_blocks": []}
+    ]
+    # Whole-book exemplar page 99 has a bold Heiti heading strip
+    src = '#set page(width: 420pt, height: 120pt, margin: 24pt)\n#text(font: "FandolHei", weight: "bold", size: 14pt)[第三章 历史结构与方法分析]\n'
+    comp = compile_book_typst(src, pal, tmp_path / "ex_heading", ppi=240.0)
+    pdoc = pdfium.PdfDocument(str(comp.pdf_path))
+    ex_gray = np.asarray(pdoc[0].render(scale=240.0 / 72.0).to_pil().convert("L"))
+    pdoc.close()
+
+    votes = classify_book_role_scripts_onnx(
+        prog,
+        {10: np.full((595, 420), 250, dtype=np.uint8), 99: ex_gray},
+        layout_boxes_by_page={
+            10: [],
+            99: [{"label": "paragraph_title", "role": "title", "bbox_bp": [20.0, 18.0, 260.0, 42.0]}],
+        },
+    )
+    assert "heading" in votes
+    assert votes["heading"].script_class == "heiti"
+
+
+
+
 
 
 

@@ -184,14 +184,25 @@ def run_v2_book_pipeline(
     write_json(out / "book.program.json", program.model_dump())
 
     decoded_pnums = [int(p["page_number"]) for p in program.content["pages"]]
-    needed_scans = set(decoded_pnums)
+    needed_scans = sorted(set(decoded_pnums))
     scan_cache: dict[int, Any] = {}
     if needed_scans:
-        for pnum, g, _pw, _ph in iter_native_pages(src):
-            if pnum in needed_scans:
-                scan_cache[pnum] = g
-                if len(scan_cache) == len(needed_scans):
-                    break
+        import cv2
+        import numpy as np
+        import pypdfium2 as pdfium
+
+        from .measure.dewarp import dewarp_page_if_curved
+
+        pdf_doc = pdfium.PdfDocument(str(src))
+        try:
+            render_scale = 300.0 / 72.0
+            for pnum in needed_scans:
+                if 1 <= pnum <= len(pdf_doc):
+                    arr = np.array(pdf_doc[pnum - 1].render(scale=render_scale).to_pil())
+                    raw_g = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY) if arr.ndim == 3 else arr
+                    scan_cache[pnum], _dw = dewarp_page_if_curved(raw_g)
+        finally:
+            pdf_doc.close()
 
     tmpl = infer_book_template_from_program(
         program, active_font, hierarchy=hierarchy, vlm_config=vlm_config

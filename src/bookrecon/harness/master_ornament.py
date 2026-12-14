@@ -286,15 +286,18 @@ def extract_book_header_master_assets(
         if ht is not None and hi is not None:
             hdr_text = _ocr_isolated_header_box(scan_g, pw, ph, ht["bbox_bp"], hi["bbox_bp"])
         if not hdr_text and pg:
-            # Fall back to clean OCR header line from program (strictly outside any header_image/stamp box)
+            # Fall back to clean OCR header line from program (strictly inside `header` vertical band & outside stamps)
+            ht_y0 = float(ht["bbox_bp"][1]) - 3.0 if ht is not None else 0.0
+            ht_y1 = float(ht["bbox_bp"][3]) + 3.0 if ht is not None else 0.095 * ph
             cand_lines: list[tuple[float, str]] = []
             for ln in pg.get("lines", []) or []:
                 sb = ln.get("source_bbox_bp")
                 t = str(ln.get("text", "")).strip()
                 if not t or not sb or len(sb) != 4:
                     continue
-                lx0, ly0, lx1, _ly1 = (float(v) for v in sb)
-                if ly0 >= 0.095 * ph:
+                lx0, ly0, lx1, ly1 = (float(v) for v in sb)
+                l_mid_y = 0.5 * (ly0 + ly1)
+                if l_mid_y < ht_y0 or l_mid_y > ht_y1:
                     continue
                 if hi is not None and lx0 < float(hi["bbox_bp"][2]) - 2.0 and lx1 > float(hi["bbox_bp"][0]) + 2.0:
                     continue
