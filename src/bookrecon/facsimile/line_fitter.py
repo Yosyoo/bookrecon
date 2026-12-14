@@ -613,7 +613,7 @@ def _apply_pixel_physics_typefaces(
     Directly measures CJK stroke fill, V/H stroke-width contrast, and Sobel oblique angle from `scan_gray`:
       - Monospace code lines -> `font_role = "mono"`
       - Whole-line Bold/Heiti headings, theorem statements, box headers -> `font_role = "heading", bold = True`
-      - Inline Bold/Heiti lead-ins (`例 1`, `解`, `证明`, `摘要：`, `【要点提示】`, `使用注意：`) -> bold inline span
+      - Inline Bold/Heiti lead-ins (e.g. theorem/proof/example/callout labels) -> bold inline span
       - Visual-block pooled Kaiti commentary/quotes/sidebars/notes -> `font_role = "secondary"`
     """
     _sh, sw = scan_gray.shape[:2]

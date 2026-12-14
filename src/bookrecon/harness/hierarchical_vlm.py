@@ -71,6 +71,7 @@ from ..typst_engine.compiler import (
     MITEX_PACKAGE_SPEC,
     TypstCompileResult,
     compile_book_typst,
+    measure_typst_linebox_ratio,
     mitex_available,
 )
 from ..typst_engine.palette import BookTypstPalette, build_typst_palette
@@ -377,9 +378,27 @@ def _detect_circled_footnotes(program: BookProgram) -> bool:
     return hits >= 1
 
 
+def _detect_book_language(program: BookProgram) -> Literal["zh", "en"]:
+    """Detect primary book script/language (`zh` vs `en`) from decoded page lines."""
+    cjk_n = 0
+    lat_n = 0
+    for pg in program.content.get("pages", []):
+        for ln in pg.get("lines", []) or []:
+            t = str(ln.get("text", ""))
+            cjk_n += len(_RE_CJK.findall(t))
+            lat_n += len(re.findall(r"[A-Za-z]", t))
+    if cjk_n == 0 and lat_n >= 20:
+        return "en"
+    if (cjk_n + lat_n) > 0 and (cjk_n / (cjk_n + lat_n)) < 0.12 and lat_n >= 40:
+        return "en"
+    return "zh"
+
+
 def _measure_indent_quote_line_grid(
     program: BookProgram,
     body_pt: float,
+    *,
+    quote_linebox_ratio: float = 0.86,
 ) -> tuple[float | None, float | None]:
     """Measure exact pixel-verified `(leading_pt, tracking_em)` for blockquote lines across the book."""
     q_dys: list[float] = []
@@ -419,7 +438,7 @@ def _measure_indent_quote_line_grid(
     q_leading: float | None = None
     if len(q_dys) >= 4:
         med_dy = float(np.median(q_dys))
-        q_leading = max(2.0, round(med_dy - 0.863 * body_pt, 2))
+        q_leading = max(2.0, round(med_dy - quote_linebox_ratio * body_pt, 2))
     q_tracking: float | None = None
     if len(q_char_pitches) >= 4:
         med_cp = float(np.median(q_char_pitches))
@@ -452,14 +471,8 @@ def compile_book_theme_typst(
     mitex_on = mitex_available() if use_mitex is None else bool(use_mitex)
     body_pt = round(template.body_size_pt, 2)
     raw_pitch = round(template.body_leading_pt, 2)
-    # Typst 0.15 measured CJK line box height for FZShuSong/Songti is ~0.863 * body_pt.
-    # Clamp `body_leading_scale` tightly around 1.0 because `raw_pitch` is ALREADY exact S2 optical pitch!
-    base_lead = max(2.2, round((raw_pitch - 0.863 * body_pt) * max(0.92, min(1.06, spec.body_leading_scale)), 2))
-    par_spacing = round(max(base_lead, base_lead + max(0.0, spec.paragraph_gap_em) * body_pt), 2)
-    body_tracking = round(
-        max(0.0, min(0.18, float(program.spec.styles["body"].tracking_em) if "body" in program.spec.styles else 0.0)),
-        4,
-    )
+    book_lang = _detect_book_language(program)
+    is_cjk_book = book_lang == "zh"
     pw = round(template.trim_width_bp, 2)
     ph = round(template.trim_height_bp, 2)
 
@@ -472,6 +485,17 @@ def compile_book_theme_typst(
     head_cjk = inferred_fonts.heading_cjk_family if inferred_fonts is not None else palette.heiti_family
     sec_cjk = inferred_fonts.secondary_cjk_family if inferred_fonts is not None else palette.kaiti_family
     fang_cjk = inferred_fonts.fangsong_family if inferred_fonts is not None else palette.fangsong_family
+    # Measure exact Typst 0.15 zero-leading line-box height ratio for the active body font (~30ms cached).
+    # Clamp `body_leading_scale` tightly around 1.0 because `raw_pitch` is ALREADY exact S2 optical pitch!
+    probe_font = body_cjk if is_cjk_book else lat_primary
+    font_dirs_t = tuple(getattr(palette, "font_dirs", ()) or ())
+    linebox_ratio = measure_typst_linebox_ratio(probe_font, font_dirs_t, is_cjk=is_cjk_book)
+    base_lead = max(2.2, round((raw_pitch - linebox_ratio * body_pt) * max(0.92, min(1.06, spec.body_leading_scale)), 2))
+    par_spacing = round(max(base_lead, base_lead + max(0.0, spec.paragraph_gap_em) * body_pt), 2)
+    body_tracking = round(
+        max(0.0, min(0.18, float(program.spec.styles["body"].tracking_em) if "body" in program.spec.styles else 0.0)),
+        4,
+    )
     body_wt = palette.body_weight or "regular"
     justify_str = "true" if spec.body_justify else "false"
 
@@ -699,7 +723,11 @@ def compile_book_theme_typst(
         "  )))",
         "}",
         "",
-        f'#set text(font: FONT_BODY, size: BODY_SIZE, weight: "{body_wt}", tracking: BODY_TRACKING, lang: "zh", region: "cn", cjk-latin-spacing: auto)',
+        (
+            f'#set text(font: FONT_BODY, size: BODY_SIZE, weight: "{body_wt}", tracking: BODY_TRACKING, lang: "zh", region: "cn", cjk-latin-spacing: auto)'
+            if is_cjk_book
+            else f'#set text(font: FONT_BODY, size: BODY_SIZE, weight: "{body_wt}", tracking: BODY_TRACKING, lang: "en")'
+        ),
         f"#set par(leading: BODY_LEADING, spacing: PAR_SPACING, justify: {justify_str}, first-line-indent: (amount: {spec.body_indent_em:.2f}em, all: true))",
         "#show math.equation: set text(font: FONT_MATH)",
         *slanted_ineq_rules,
@@ -1282,13 +1310,26 @@ def _enforce_paragraph_indentation(
         "#indent-quote",
         "#exercise-block",
         "#eq-tag",
+        "#hanging",
+        "#leader-row",
         "#two-col",
         "#three-col",
         "#multi-col",
         "#v(",
         "//",
     )
-    _opaque_open = ("#blockquote[", "#indent-quote[", "#table-block(", "#table(", "#quote-box[", "#theorem-box(", "#callout-box(")
+    _opaque_open = (
+        "#blockquote[",
+        "#indent-quote[",
+        "#table-block(",
+        "#table(",
+        "#quote-box[",
+        "#theorem-box(",
+        "#callout-box(",
+        "#hanging(",
+        "#hanging[",
+        "#leader-row(",
+    )
     fixes = 0
     lines = src.splitlines()
     out_lines: list[str] = []
@@ -2026,14 +2067,28 @@ def _verify_page_structural(
     literal_dollars = ext_all.count("$")
     bare_math_leaks = len(re.findall(r"\b(?:quad|qquad|frac\(|overline\(|limits\(|plus\.o|noindent)\b", ext_all))
 
-    # CJK & bigram recall
-    if ref_cjk:
+    # CJK & bigram recall (with automatic Latin word-token recall on non-CJK / English pages!)
+    if len(ref_cjk) >= 12:
         rc, ec = _cjk_bigrams(ref_cjk), _cjk_bigrams(ext_cjk_stream)
         bigram_recall = round(sum(min(v, ec[k]) for k, v in rc.items()) / max(sum(rc.values()), 1), 4)
         c_ref = {ch: ref_cjk.count(ch) for ch in set(ref_cjk)}
         cjk_recall = round(sum(min(v, ext_cjk_stream.count(ch)) for ch, v in c_ref.items()) / max(len(ref_cjk), 1), 4)
     else:
-        cjk_recall = bigram_recall = 1.0
+        from collections import Counter
+
+        ref_words = re.findall(r"[A-Za-z]{2,}", " ".join(ref_lines).lower())
+        if ref_words:
+            ext_words = Counter(re.findall(r"[A-Za-z]{2,}", ext_all.lower()))
+            ref_wc = Counter(ref_words)
+            w_rec = round(sum(min(v, ext_words[k]) for k, v in ref_wc.items()) / max(len(ref_words), 1), 4)
+            cjk_recall = bigram_recall = w_rec
+        elif ref_cjk:
+            c_ref = {ch: ref_cjk.count(ch) for ch in set(ref_cjk)}
+            cjk_recall = bigram_recall = round(
+                sum(min(v, ext_cjk_stream.count(ch)) for ch, v in c_ref.items()) / max(len(ref_cjk), 1), 4
+            )
+        else:
+            cjk_recall = bigram_recall = 1.0
 
     missing_lines: list[str] = []
     ref_num_tags: list[str] = []
@@ -2438,7 +2493,17 @@ def run_hierarchical_vlm_harness(
             heading_tiers=heading_tiers or None,
         )
     # Bind discovered cross-page master vector header logos & pixel-measured quote line-grid onto locked `spec`!
-    q_lead_meas, q_track_meas = _measure_indent_quote_line_grid(program, float(template.body_size_pt))
+    q_font_fam = (
+        palette.fangsong_family
+        if spec.indent_quote.font_role == "fangsong"
+        else (palette.songti_family if spec.indent_quote.font_role == "body" else palette.kaiti_family)
+    )
+    q_lb_ratio = measure_typst_linebox_ratio(
+        q_font_fam, tuple(getattr(palette, "font_dirs", ()) or ()), is_cjk=(_detect_book_language(program) == "zh")
+    )
+    q_lead_meas, q_track_meas = _measure_indent_quote_line_grid(
+        program, float(template.body_size_pt), quote_linebox_ratio=q_lb_ratio
+    )
     spec_updates: dict[str, Any] = {}
     if header_assets.odd_logo is not None or header_assets.even_logo is not None:
         spec_updates["header"] = spec.header.model_copy(
@@ -2736,22 +2801,13 @@ def run_hierarchical_vlm_harness(
                         except Exception:  # noqa: BLE001
                             gentle_spilled_ok = False
                     if res.page_count > 1 and (allow_micro_fit or gentle_spilled_ok):
+                        # Leading-only gentle line-grid calibration: NEVER silently shrink font size or vector
+                        # figure dimensions to fake `ov=0` — keep `text_scale=1.0` & `fig_scale=1.0` strictly locked!
                         fit_schedule = (
-                            (
-                                (0.93, 1.0, 1.0),
-                                (0.86, 1.0, 0.92),
-                                (0.80, 1.0, 0.85),
-                                (0.80, 0.96, 0.78),
-                                (0.75, 0.93, 0.68),
-                                (0.70, 0.90, 0.56),
-                            )
-                            if allow_micro_fit
-                            else (
-                                (0.97, 1.0, 1.0),
-                                (0.94, 1.0, 1.0),
-                                (0.91, 1.0, 1.0),
-                                (0.88, 1.0, 1.0),
-                            )
+                            (0.97, 1.0, 1.0),
+                            (0.94, 1.0, 1.0),
+                            (0.91, 1.0, 1.0),
+                            (0.88, 1.0, 1.0),
                         )
                         for m_sc, t_sc, f_sc in fit_schedule:
                             setup_f = _page_setup_block(

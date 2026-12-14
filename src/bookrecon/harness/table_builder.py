@@ -45,6 +45,7 @@ class StructuredTableSpec(BaseModel):
     n_header_rows: int = 1
     table_style: Literal["full_grid", "open_sides", "booktabs"] = "full_grid"
     body_h_rules: bool = True
+    measured_font_pt: float | None = None
     col_weights: list[float] = Field(default_factory=list)
     rows: list[list[TableCellSpec]] = Field(default_factory=list)
 
@@ -245,9 +246,19 @@ def emit_complex_table_typst(
     n_hdr = clean.n_header_rows
     weights = _estimate_col_weights(clean)
 
-    # Adaptive font size & tight padding strictly derived from column density & multi-table crowding
+    # Prefer pixel-measured table glyph font size when available; fall back to grid-density heuristic only when absent
     compact = n_cols >= 10 or n_tables_on_page >= 2 or n_rows >= 14
-    if n_cols >= 14:
+    if clean.measured_font_pt is not None and 5.4 <= clean.measured_font_pt <= 10.0:
+        size_pt = round(float(clean.measured_font_pt), 1)
+        if n_cols >= 14:
+            inset_x, inset_y = 1.2, 1.8
+        elif n_cols >= 10:
+            inset_x, inset_y = 1.6, 2.0
+        elif n_cols >= 7:
+            inset_x, inset_y = 2.4, 2.4
+        else:
+            inset_x, inset_y = 3.2, 2.4
+    elif n_cols >= 14:
         size_pt = 5.8 if n_tables_on_page >= 2 else 6.4
         inset_x, inset_y = 1.2, 1.8
     elif n_cols >= 10:
@@ -562,6 +573,58 @@ def _detect_table_grid_and_annotate(
     return canvas, cv_n_cols, cv_n_rows, cv_style, cv_col_weights
 
 
+def _measure_table_cell_font_pt(
+    crop_gray: np.ndarray,
+    tbl_top_px: int,
+    tbl_bot_px: int,
+    px_per_pt: float,
+) -> float | None:
+    """Measure median glyph/em font size (pt) directly from cell-interior ink inside a table crop.
+
+    Strips long horizontal/vertical table gridlines morphologically so only interior text glyphs
+    contribute, then converts the 75th-percentile glyph height (robust to punctuation/radicals)
+    to points.
+    """
+    if crop_gray is None or crop_gray.size == 0 or px_per_pt < 0.8:
+        return None
+    ch, _cw = crop_gray.shape[:2]
+    y0 = max(0, min(ch - 10, tbl_top_px))
+    y1 = max(y0 + 10, min(ch, tbl_bot_px))
+    sub = crop_gray[y0:y1, :]
+    sh_s, sw_s = sub.shape[:2]
+    if sh_s < 20 or sw_s < 30:
+        return None
+
+    paper = float(np.percentile(sub, 92))
+    ink = (sub.astype(np.float32) < max(60.0, paper - 24.0)).astype(np.uint8)
+    # Strip horizontal & vertical rules before measuring glyph components
+    h_rules = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(18, int(0.10 * sw_s)), 1)))
+    v_rules = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(12, int(0.10 * sh_s)))))
+    rule_mask = cv2.dilate(cv2.bitwise_or(h_rules, v_rules), cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+    glyph_ink = cv2.bitwise_and(ink, cv2.bitwise_not(rule_mask))
+    # Lightly merge split CJK strokes into character-sized boxes
+    k_merge = max(2, min(5, round(0.16 * px_per_pt)))
+    merged = cv2.dilate(glyph_ink, cv2.getStructuringElement(cv2.MORPH_RECT, (k_merge, k_merge)))
+    n_lbl, _labels, stats, _ = cv2.connectedComponentsWithStats(merged, connectivity=8)
+
+    min_h_px = max(4.0, 3.8 * px_per_pt)
+    max_h_px = 13.0 * px_per_pt
+    heights_pt: list[float] = []
+    for i in range(1, n_lbl):
+        bw_c = float(stats[i, cv2.CC_STAT_WIDTH])
+        bh_c = float(stats[i, cv2.CC_STAT_HEIGHT])
+        if min_h_px <= bh_c <= max_h_px and (0.25 * bh_c) <= bw_c <= (3.8 * bh_c):
+            # Subtract dilation padding `(k_merge - 1)` to recover true ink glyph height
+            true_h = max(3.0, bh_c - float(k_merge - 1))
+            heights_pt.append(true_h / px_per_pt)
+
+    if len(heights_pt) < 8:
+        return None
+    # 75th percentile suppresses tiny commas/dots/periods; 1.08 maps ink cap-height to CJK em-box
+    est_pt = float(np.percentile(heights_pt, 75)) * 1.08
+    return round(max(5.6, min(9.6, est_pt)), 1)
+
+
 def extract_complex_table_from_scan(
     scan_gray: np.ndarray,
     bbox_bp: tuple[float, float, float, float],
@@ -607,6 +670,7 @@ def extract_complex_table_from_scan(
     crop_bgr, cv_n_cols, cv_n_rows, cv_style, cv_col_weights = _detect_table_grid_and_annotate(
         crop_rs, tbl_top_rel, tbl_bot_rel
     )
+    measured_font_pt = _measure_table_cell_font_pt(crop_rs, tbl_top_rel, tbl_bot_rel, px_per_pt=sy * scale)
 
     hint_lines: list[str] = []
     if caption_hint or note_hint:
@@ -652,6 +716,8 @@ def extract_complex_table_from_scan(
         updates["table_style"] = cv_style
     if cv_col_weights and len(cv_col_weights) == spec.n_cols:
         updates["col_weights"] = cv_col_weights
+    if measured_font_pt is not None:
+        updates["measured_font_pt"] = measured_font_pt
     spec = spec.model_copy(update=updates)
 
     ok, errs = validate_table_grid(spec)
@@ -690,6 +756,8 @@ def extract_complex_table_from_scan(
                 fix_updates["table_style"] = cv_style
             if cv_col_weights and len(cv_col_weights) == fixed.n_cols:
                 fix_updates["col_weights"] = cv_col_weights
+            if measured_font_pt is not None:
+                fix_updates["measured_font_pt"] = measured_font_pt
             fixed = fixed.model_copy(update=fix_updates)
             if cv_style in ("full_grid", "open_sides", "booktabs"):
                 fixed = fixed.model_copy(update={"table_style": cv_style})  # type: ignore[arg-type]

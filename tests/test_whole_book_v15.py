@@ -463,8 +463,11 @@ def test_v15_2_cjk_punctuation_slanted_ineq_arc_and_gray_vector_shading(tmp_path
     assert "#show sym.gt.eq: sym.gt.eq.slant" in theme
     assert "math.attach(math.limits($#body$)" in theme
     assert "size: 0.62em" in theme
-    # Leading must be clamped (<= 1.06x exact S2 leading, NOT 1.25x bloated)
-    raw_lead = tmpl.body_leading_pt - 0.863 * tmpl.body_size_pt
+    # Leading must be clamped (<= 1.06x exact S2 leading measured against active font's Typst linebox, NOT 1.25x)
+    from bookrecon.typst_engine.compiler import measure_typst_linebox_ratio
+
+    lb_ratio = measure_typst_linebox_ratio(pal.songti_family, tuple(pal.font_dirs), is_cjk=True)
+    raw_lead = tmpl.body_leading_pt - lb_ratio * tmpl.body_size_pt
     assert f"#let BODY_LEADING = {round(raw_lead * 1.06, 2):.2f}pt" in theme
 
     doc = (
@@ -1239,6 +1242,110 @@ def test_v16_exemplar_heading_font_supplementation(tmp_path: Path) -> None:
     )
     assert "heading" in votes
     assert votes["heading"].script_class == "heiti"
+
+
+def test_v16_dynamic_linebox_language_detection_and_latin_recall(tmp_path: Path) -> None:
+    """Verify dynamic Typst font linebox probing, auto zh/en lang detection, Latin recall, and hanging/leader protection."""
+    from bookrecon.harness.hierarchical_vlm import (
+        BookHierarchySpec,
+        _detect_book_language,
+        _enforce_paragraph_indentation,
+        _verify_page_structural,
+        compile_book_theme_typst,
+    )
+    from bookrecon.typst_engine.compiler import compile_book_typst, measure_typst_linebox_ratio
+    from bookrecon.typst_engine.palette import build_typst_palette
+
+    # 1. Exact Typst zero-leading linebox ratio varies cleanly by font (Latin serif vs CJK Songti)
+    r_lat = measure_typst_linebox_ratio("TeX Gyre Termes", is_cjk=False)
+    assert 0.58 <= r_lat <= 0.78
+
+    # 2. English book auto-detects `en` and does NOT lock `lang: "zh", region: "cn"`
+    prog, tmpl = _make_minimal_book_context()
+    pal = build_typst_palette(tmpl)
+    prog.content["pages"] = [
+        {
+            "page_number": 1,
+            "width_bp": 420.0,
+            "height_bp": 595.0,
+            "lines": [
+                {"text": "Chapter One: Vector Spaces and Linear Maps over Arbitrary Fields.", "source_bbox_bp": [56.0, 100.0, 360.0, 112.0]},
+                {"text": "Every finite-dimensional vector space admits a basis of linearly independent vectors.", "source_bbox_bp": [56.0, 120.0, 360.0, 132.0]},
+            ],
+        }
+    ]
+    assert _detect_book_language(prog) == "en"
+    en_theme = compile_book_theme_typst(BookHierarchySpec(), pal, tmpl, prog, use_mitex=False)
+    assert 'lang: "en"' in en_theme
+    assert 'region: "cn"' not in en_theme
+
+    # 3. Non-CJK page recall genuinely measures Latin word retention (catches dropped English text!)
+    en_doc = '#set page(width: 300pt, height: 120pt, margin: 20pt)\nVector spaces admit basis.\n'
+    comp = compile_book_typst(en_doc, pal, tmp_path / "en_rec", ppi=144.0)
+    tel_drop = _verify_page_structural(
+        Path(comp.pdf_path),
+        1,
+        "",
+        ["Vector spaces admit a basis of linearly independent orthogonal vectors."],
+        [],
+        [],
+        en_doc,
+        1,
+        0,
+        0,
+    )
+    assert tel_drop.cjk_recall < 0.75
+
+    # 4. Orthogonal `#hanging` and `#leader-row` macros are never altered by body indent enforcement
+    src = '#hanging(indent: 2em)[[1] 参考条目测试文本示例。]\n#leader-row(fill: ".")[第一章 绪论][(1)]'
+    fixed, n_fix = _enforce_paragraph_indentation(src, [("参考条目测试文本", "indent_2em"), ("第一章绪论", "flush_0em")])
+    assert n_fix == 0
+    assert fixed == src
+
+
+def test_v16_table_pixel_font_size_measurement() -> None:
+    """Table cell glyph heights are measured directly in points from interior pixels after stripping rules."""
+    import cv2
+
+    from bookrecon.harness.table_builder import (
+        StructuredTableSpec,
+        TableCellSpec,
+        _measure_table_cell_font_pt,
+        emit_complex_table_typst,
+    )
+
+    # Synthetic 300-DPI (4.167 px/pt) ruled table with ~6.8pt tall glyph blocks inside cells
+    px_per_pt = 4.0
+    img = np.full((320, 480), 250, dtype=np.uint8)
+    # Draw outer & inner gridlines
+    img[20:23, 20:460] = 20
+    img[290:293, 20:460] = 20
+    img[20:293, 20:23] = 20
+    img[20:293, 457:460] = 20
+    img[20:293, 240:242] = 20
+    # Draw 18 glyph squares of height 25px (= 6.25pt -> *1.08 ~= 6.8pt) inside cells
+    for r in range(3):
+        for c in range(6):
+            gx = 45 + c * 62
+            gy = 55 + r * 72
+            cv2.rectangle(img, (gx, gy), (gx + 22, gy + 24), 25, -1)
+
+    est = _measure_table_cell_font_pt(img, 16, 298, px_per_pt=px_per_pt)
+    assert est is not None
+    assert 6.0 <= est <= 7.8
+
+    spec = StructuredTableSpec(
+        n_cols=2,
+        n_header_rows=1,
+        measured_font_pt=est,
+        rows=[
+            [TableCellSpec(text="列一"), TableCellSpec(text="列二")],
+            [TableCellSpec(text="数值甲"), TableCellSpec(text="数值乙")],
+        ],
+    )
+    snippet, _ = emit_complex_table_typst(spec)
+    assert f"size: {est:.1f}pt" in snippet
+
 
 
 

@@ -9,8 +9,7 @@ page's continuous ink density field:
      `heading_bold`, `secondary`/Kaiti, `fangsong`) using combined shape-cosine + mass-calibrated Dice.
   3. Solves a clean multi-state Font-Switching Viterbi DP along every line (with reduced switch
      cost across spaces/colons/punctuation), automatically recovering BOTH whole-line typefaces
-     AND arbitrary inline bold/Heiti/Kaiti lead-ins (`证明`, `例1`, `解`, `定义 4.3`, `使用注意：`,
-     or ANY unseen publisher style) with ZERO hardcoded keywords!
+     AND arbitrary inline bold/Heiti/Kaiti lead-ins for any unseen publisher style with ZERO hardcoded keywords!
 """
 
 from __future__ import annotations
