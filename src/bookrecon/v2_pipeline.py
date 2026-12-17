@@ -19,7 +19,6 @@ import pdfplumber
 
 from .config import VLMConfig
 from .content import decode_book_to_program
-from .facsimile import run_facsimile_reconstruction
 from .forward import estimate_degradation
 from .glyphs import (
     CandidateFont,
@@ -346,6 +345,8 @@ def run_v2_book_pipeline(
             "compare_images": hier_res.compare_images,
         }
     else:
+        from .facsimile import run_facsimile_reconstruction
+
         fac_dir = out / "facsimile"
         fac_dir.mkdir(exist_ok=True)
         write_json(fac_dir / "template.json", tmpl.model_dump())

@@ -345,15 +345,6 @@ def _estimate_table_row_heights(
     return None
 
 
-def _estimate_table_col_widths(
-    table_gray: np.ndarray,
-    n_cols: int,
-) -> list[float] | None:
-    """Estimate proportional table column widths from vertical dividers in the table crop."""
-    widths, _aligns = _estimate_table_col_geometry(table_gray, n_cols)
-    return widths
-
-
 def render_table_latex(
     grid: list[list[TableCell]],
     table_style: Literal["full_grid", "open_sides", "booktabs"] = "booktabs",

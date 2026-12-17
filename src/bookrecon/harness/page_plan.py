@@ -8,9 +8,10 @@ import re
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, ValidationInfo, field_validator
 
-from .table_builder import _escape_plain_segment
+from ..formula_markup import MATH_CALL, math_call, raw_latex
+from ..typst_engine.literals import escape_plain_segment
 from .text_regions import TextRegion
 
 PlanErrorCategory = Literal[
@@ -72,7 +73,7 @@ def classify_plan_error(
     if isinstance(exc, ValidationError):
         return PlanFailureFeedback(
             category="format_or_role",
-            code="invalid_block_role",
+            code="invalid_equation_latex" if "Expected raw LaTeX" in str(exc) else "invalid_block_role",
             stage=stage,
             round=round_num,
             available_figures=figs,
@@ -197,7 +198,7 @@ class Figure(BaseModel):
     @property
     def args(self) -> str:
         width = self.box[2] - self.box[0]
-        caption = f", caption: [{_escape_plain_segment(self.caption)}]" if self.caption else ""
+        caption = f", caption: [{escape_plain_segment(self.caption)}]" if self.caption else ""
         return f'fig: "{self.path}", width: {width:.2f}pt{caption}'
 
 
@@ -241,6 +242,19 @@ class Block(BaseModel):
     ]
     refs: list[str] = Field(default_factory=list)
     text: str = ""
+
+    @field_validator("text")
+    @classmethod
+    def _normalize_equation(cls, value: str, info: ValidationInfo) -> str:
+        return raw_latex(value) if info.data.get("role") == "equation" else value
+
+    def formulas(self) -> list[tuple[bool, str]]:
+        """Read logical formula slots without invoking the legacy page compiler."""
+        if self.role == "equation":
+            return [(True, raw_latex(self.text))]
+        if self.role in {"code", "blank", "figure", "row"}:
+            return []
+        return [(m[1] == "mitex", m[2]) for m in MATH_CALL.finditer(self.text)]
 
     def region_ref(self, regions: dict[str, TextRegion] | None = None) -> str | None:
         if self.role in {"row", "figure", "side-left", "side-right"}:
@@ -342,15 +356,12 @@ class Block(BaseModel):
             paired_arg = ", paired: true" if (has_kv_pairs and n_cols % 2 == 0) else ""
             return f"#kv-grid(cols: {n_cols}{paired_arg}, ({', '.join(flat)},))"
         if self.role == "equation":
-            if "`" in self.text:
-                raise ValueError("Expected raw LaTeX")
-            return f"#mitex(`{self.text}`)"
+            return math_call(self.text, display=True)
         return self.text
 
 
 _PAGE_TYPE = re.compile(r"^@@page-type[ \t]+([a-z-]+)[ \t]*\n?", re.MULTILINE)
 _MARK = re.compile(r"^@@(?:(B\d+) )?([a-z-]+)((?: (?:[FR]\d+|unbind))*)[ \t]*$", re.MULTILINE)
-_MATH = re.compile(r"#(mi|mitex)\(\s*`([^`]+)`\s*\)")
 
 
 def _extract_page_type(raw: str) -> tuple[PageType | None, str]:
@@ -491,12 +502,12 @@ class PagePlan(BaseModel):
             if i >= len(self.blocks):
                 raise ValueError("Unknown formula block")
             block = self.blocks[i]
-            matches = list(_MATH.finditer(block.compile(self.figures, self.regions)))
+            matches = block.formulas()
             if j >= len(matches) or not single[3].strip():
                 raise ValueError("Unknown formula")
-            updated = single[3].strip()
+            updated = raw_latex(single[3])
             if block.role != "equation":
-                original = list(_MATH.finditer(block.text))
+                original = list(MATH_CALL.finditer(block.text))
                 if len(original) != len(matches):
                     raise ValueError("Ambiguous formula placement")
                 a, b = original[j].span(2)
@@ -583,8 +594,8 @@ class PagePlan(BaseModel):
             active_blocks = []
 
         for i, b in enumerate(self.blocks, 1):
-            for j, m in enumerate(_MATH.finditer(b.compile(self.figures, self.regions)), 1):
-                formulas.append({"id": f"B{i}.M{j}", "display": m[1] == "mitex", "latex": m[2]})
+            for j, (display, latex) in enumerate(b.formulas(), 1):
+                formulas.append({"id": f"B{i}.M{j}", "display": display, "latex": latex})
             rid = b.region_ref(self.regions)
             if rid is not None:
                 if rid == active_rid:

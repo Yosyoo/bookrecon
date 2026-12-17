@@ -1,4 +1,4 @@
-"""BookRecon v14 Global Book-Hierarchy Constrained VLM Engine (`hierarchical_vlm.py`).
+"""BookRecon Global Book-Hierarchy Constrained VLM Engine (`hierarchical_vlm.py`).
 
 Replaces Red/Blue pixel-diff local fitting (which induces per-page spacing reward hacking)
 with a principled 3-stage publishing architecture:
@@ -91,7 +91,6 @@ from ..evidence import (
     PageReconstructionStatus,
 )
 from ..evidence.watermarks import mark_watermark_artifact_lines
-from ..facsimile.stylesheet import infer_book_period_style, normalize_text_period_style
 from ..glyphs.font_catalog import (
     InferredFontPalette,
     discover_multiscript_catalog,
@@ -107,6 +106,7 @@ from ..glyphs.role_font_matcher import (
 from ..ir import PageIR, page_plan_to_ir
 from ..nontext.layout import run_doclayout_bp
 from ..program import BookProgram
+from ..punctuation import infer_book_period_style, normalize_text_period_style
 from ..quality import assess_report
 from ..solver import (
     SolverParameterBounds,
@@ -130,6 +130,7 @@ from ..typst_engine.compiler import (
     mitex_available,
 )
 from ..typst_engine.ir_compiler import compile_page_ir
+from ..typst_engine.literals import escape_plain_segment
 from ..typst_engine.palette import BookTypstPalette, build_typst_palette
 from ..util import file_hash, write_json
 from ..verification import (
@@ -445,8 +446,12 @@ class RelationalPageTelemetry(BaseModel):
     verification_dimensions: dict[str, Any] | None = None
 
 
+_IR_ENGINE_VERSION = "17.0"
+_VERIFICATION_SCHEMA_VERSION = "18.0"
+
+
 class HierarchicalVLMResult(BaseModel):
-    engine_version: str = "17.0"
+    engine_version: str = _IR_ENGINE_VERSION
     v17_active: bool = True
     figure_policy: str = "strict-vector"
     book_typ_path: str
@@ -828,7 +833,7 @@ def compile_book_theme_typst(
 
     lines = [
         "// =============================================================================",
-        "// BookRecon v16.0 LOCKED Global Book Hierarchy Theme (`book_theme.typ`)",
+        "// BookRecon LOCKED Global Book Hierarchy Theme (`book_theme.typ`)",
         "// Compiled deterministically from `BookHierarchySpec` — identical across ALL pages!",
         "// =============================================================================",
         *mitex_header_lines,
@@ -1347,20 +1352,14 @@ def _format_typst_compile_error(err_msg: str, cand_body: str, header_line_offset
 
 
 def _build_fallback_page_body(st: dict[str, Any], is_odd: bool) -> str:
-    """Deterministic last-resort guaranteed-valid Typst page body so NO page is ever silently dropped."""
-    def _esc(t: str) -> str:
-        out = t.strip()
-        for ch in ("\\", "#", "$", "*", "_", "[", "]", "<", ">", "@", "~", "`"):
-            out = out.replace(ch, f"\\{ch}")
-        return out
-
+    """Build a diagnostic OCR transcript. Compilation and verification are still required."""
     lines_out: list[str] = []
     clean_hdr = st.get("clean_header_title")
     if clean_hdr:
         odd_s = "true" if is_odd else "false"
-        lines_out.append(f"#header-slot[#page-header([{_esc(str(clean_hdr))}], is_odd: {odd_s})]")
+        lines_out.append(f"#header-slot[#page-header([{escape_plain_segment(str(clean_hdr).strip())}], is_odd: {odd_s})]")
     for rl in st.get("ref_lines", []) or []:
-        t = _esc(str(rl))
+        t = escape_plain_segment(str(rl).strip())
         if t:
             lines_out.append(f"#noindent[{t}]")
             lines_out.append("")
@@ -2856,6 +2855,95 @@ def _classify_page_status(tel: RelationalPageTelemetry) -> PageReconstructionSta
     if has_review:
         return "review_required"
     return "reconstructed"
+
+
+def _fit_legacy_overflow(
+    st: dict[str, Any], res: TypstCompileResult, setup: str, *,
+    allow_micro_fit: bool, hdr_c: str, ftr_c: str, cur_theme_typ: str, clean_body: str,
+    full_doc: str, palette: BookTypstPalette, ppi: float, trace_file: Path,
+) -> tuple[str, TypstCompileResult]:
+    """Limit the old leading-only retry to the explicit hierarchy_v16 comparison path."""
+    gentle_spilled_ok = False
+    if res.page_count == 2 and not allow_micro_fit:
+        try:
+            with pdfplumber.open(res.pdf_path) as _pchk:
+                p2_lines = _pchk.pages[1].extract_text_lines() if len(_pchk.pages) >= 2 else []
+            gentle_spilled_ok = len(p2_lines) <= 3
+        except Exception:  # noqa: BLE001
+            gentle_spilled_ok = False
+    if res.page_count > 1 and (allow_micro_fit or gentle_spilled_ok):
+        for m_sc in (0.97, 0.94, 0.91, 0.88):
+            setup_f = _page_setup_block(
+                st["pw"],
+                st["ph"],
+                st["m_l"],
+                st["m_r"],
+                st["m_top"],
+                st["m_bot"],
+                is_odd=st["is_odd"],
+                header_content=hdr_c,
+                footer_content=ftr_c,
+                header_ascent=st["hdr_asc"],
+                footer_descent=st["ftr_desc"],
+                micro_scale=m_sc,
+                text_scale=1.0,
+                fig_scale=1.0,
+            )
+            try:
+                res_f = compile_book_typst(
+                    cur_theme_typ + "\n" + setup_f + "\n" + clean_body + "\n",
+                    palette,
+                    st["p_work"],
+                    ppi=ppi,
+                )
+                if res_f.page_count == 1:
+                    res = res_f
+                    setup = setup_f
+                    _append_trace(
+                        trace_file,
+                        {
+                            "stage": "micro_leading_fit",
+                            "page": st["pnum"],
+                            "scale": m_sc,
+                            "text_scale": 1.0,
+                            "fig_scale": 1.0,
+                        },
+                    )
+                    break
+            except Exception:  # noqa: BLE001, S112
+                continue
+        else:
+            res = compile_book_typst(full_doc, palette, st["p_work"], ppi=ppi)
+    return setup, res
+
+
+def _assemble_selected_pages(
+    page_states: list[dict[str, Any]], theme_typ: str, palette: BookTypstPalette, out: Path, ppi: float,
+) -> tuple[Path, TypstCompileResult, list[RelationalPageTelemetry]]:
+    """Compile the selected candidates together and check pagination before measuring them."""
+    book_parts: list[str] = [theme_typ, "\n// === Constrained Semantic Pages ===\n"]
+    page_tels: list[RelationalPageTelemetry] = []
+
+    for idx, st in enumerate(page_states):
+        if st["best_body"] is None or st["best_setup"] is None or st["best_tel"] is None:
+            raise RuntimeError(f"No compilable candidate including fallback for page {st['pnum']}")
+        if idx > 0:
+            book_parts.append("\n#pagebreak(weak: true)\n")
+        _hdr, _ftr, clean_b = _split_page_slots(st["best_body"])
+        book_parts.append(_scoped_page(st["pnum"], st["best_setup"], clean_b))
+        page_tels.append(st["best_tel"])
+
+    if not page_tels:
+        raise ValueError("No source pages to assemble")
+    book_typ_path = out / "book.typ"
+    source = "\n".join(book_parts)
+    book_typ_path.write_text(source, encoding="utf-8")
+    final_compile = compile_book_typst(source, palette, out, ppi=ppi)
+
+    expected_pages = sum(t.page_count for t in page_tels)
+    if final_compile.page_count != expected_pages or len(final_compile.page_images) != expected_pages:
+        raise RuntimeError(f"Assembly changed pagination: expected {expected_pages}, got {final_compile.page_count}")
+    return book_typ_path, final_compile, page_tels
 
 
 def run_hierarchical_vlm_harness(
@@ -4442,64 +4530,11 @@ def run_hierarchical_vlm_harness(
                             # Restore original base compile in work dir if solver kept baseline
                             res = compile_book_typst(full_doc, palette, st["p_work"], ppi=ppi)
                     elif not v17_mode:
-                        # Legacy v16 leading-only micro-fit fallback (retained only for explicit `hierarchy_v16` baseline)
-                        gentle_spilled_ok = False
-                        if res.page_count == 2 and not allow_micro_fit:
-                            try:
-                                with pdfplumber.open(res.pdf_path) as _pchk:
-                                    p2_lines = _pchk.pages[1].extract_text_lines() if len(_pchk.pages) >= 2 else []
-                                gentle_spilled_ok = len(p2_lines) <= 3
-                            except Exception:  # noqa: BLE001
-                                gentle_spilled_ok = False
-                        if res.page_count > 1 and (allow_micro_fit or gentle_spilled_ok):
-                            fit_schedule = (
-                                (0.97, 1.0, 1.0),
-                                (0.94, 1.0, 1.0),
-                                (0.91, 1.0, 1.0),
-                                (0.88, 1.0, 1.0),
-                            )
-                            for m_sc, t_sc, f_sc in fit_schedule:
-                                setup_f = _page_setup_block(
-                                    st["pw"],
-                                    st["ph"],
-                                    st["m_l"],
-                                    st["m_r"],
-                                    st["m_top"],
-                                    st["m_bot"],
-                                    is_odd=st["is_odd"],
-                                    header_content=hdr_c,
-                                    footer_content=ftr_c,
-                                    header_ascent=st["hdr_asc"],
-                                    footer_descent=st["ftr_desc"],
-                                    micro_scale=m_sc,
-                                    text_scale=t_sc,
-                                    fig_scale=f_sc,
-                                )
-                                try:
-                                    res_f = compile_book_typst(
-                                        cur_theme_typ + "\n" + setup_f + "\n" + clean_body + "\n",
-                                        palette,
-                                        st["p_work"],
-                                        ppi=ppi,
-                                    )
-                                    if res_f.page_count == 1:
-                                        res = res_f
-                                        setup = setup_f
-                                        _append_trace(
-                                            trace_file,
-                                            {
-                                                "stage": "micro_leading_fit",
-                                                "page": st["pnum"],
-                                                "scale": m_sc,
-                                                "text_scale": t_sc,
-                                                "fig_scale": f_sc,
-                                            },
-                                        )
-                                        break
-                                except Exception:  # noqa: BLE001, S112
-                                    continue
-                            else:
-                                res = compile_book_typst(full_doc, palette, st["p_work"], ppi=ppi)
+                        setup, res = _fit_legacy_overflow(
+                            st, res, setup, allow_micro_fit=allow_micro_fit, hdr_c=hdr_c,
+                            ftr_c=ftr_c, cur_theme_typ=cur_theme_typ, clean_body=clean_body,
+                            full_doc=full_doc, palette=palette, ppi=ppi, trace_file=trace_file,
+                        )
                     return cand_body, setup, res, violations
                 except Exception as exc:  # noqa: BLE001
                     err_msg = typst_error(exc)
@@ -5454,28 +5489,8 @@ def run_hierarchical_vlm_harness(
                 break
 
     # === FINAL ASSEMBLY: Single Book PDF under ONE Locked `book_theme.typ` ===
-    book_parts: list[str] = [theme_typ, "\n// === Constrained Semantic Pages (BookRecon v14) ===\n"]
+    book_typ_path, final_compile, page_tels = _assemble_selected_pages(page_states, theme_typ, palette, out, ppi)
     compare_images: list[str] = []
-    page_tels: list[RelationalPageTelemetry] = []
-
-    for idx, st in enumerate(page_states):
-        if st["best_body"] is None or st["best_setup"] is None or st["best_tel"] is None:
-            raise RuntimeError(f"No compilable candidate including fallback for page {st['pnum']}")
-        if idx > 0:
-            book_parts.append("\n#pagebreak(weak: true)\n")
-        _hdr, _ftr, clean_b = _split_page_slots(st["best_body"])
-        book_parts.append(_scoped_page(st["pnum"], st["best_setup"], clean_b))
-        page_tels.append(st["best_tel"])
-
-    if not page_tels:
-        raise ValueError("No source pages to assemble")
-    book_typ_path = out / "book.typ"
-    book_typ_path.write_text("\n".join(book_parts), encoding="utf-8")
-    final_compile = compile_book_typst(book_typ_path.read_text(encoding="utf-8"), palette, out, ppi=ppi)
-
-    expected_pages = sum(t.page_count for t in page_tels)
-    if final_compile.page_count != expected_pages or len(final_compile.page_images) != expected_pages:
-        raise RuntimeError(f"Assembly changed pagination: expected {expected_pages}, got {final_compile.page_count}")
     # Always inspect the assembled result. A preview is not proof of final geometry.
     offset = 0
     has_pdf_figs = any(
@@ -5691,7 +5706,10 @@ def run_hierarchical_vlm_harness(
         verification_path = evidence_store.save_run_artifact(
             "verification.json",
             {
-                "engine_version": "18.0",
+                # Preserve the historical key for readers that use it to decode this file.
+                "engine_version": _VERIFICATION_SCHEMA_VERSION,
+                "verification_schema_version": _VERIFICATION_SCHEMA_VERSION,
+                "reconstruction_engine_version": _IR_ENGINE_VERSION,
                 "figure_policy": figure_policy,
                 "book_attribution": final_book_attr.model_dump(),
                 "feedback_actions": [r.model_dump() for r in feedback_router.history],
@@ -5791,7 +5809,7 @@ def run_hierarchical_vlm_harness(
         evidence_store.save_run_artifact(
             "execution_manifest.json",
             {
-                "engine_version": "17.0",
+                "engine_version": _IR_ENGINE_VERSION,
                 "v17_active": True,
                 "source_sha256": program.source_sha256,
                 "physical_pages": [t.page_number for t in page_tels],
@@ -5807,7 +5825,7 @@ def run_hierarchical_vlm_harness(
 
     n_ok = len(page_tels)
     result = HierarchicalVLMResult(
-        engine_version="17.0" if v17_mode else "16.0",
+        engine_version=_IR_ENGINE_VERSION if v17_mode else "16.0",
         v17_active=v17_mode,
         figure_policy=figure_policy,
         book_typ_path=str(book_typ_path),

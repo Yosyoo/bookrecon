@@ -15,7 +15,6 @@ import numpy as np
 
 from ..glyphs.font_catalog import InferredFontPalette, MultiScriptFontCatalog
 from ..program import BookProgram
-from ..spec.template import BookTemplate
 from ..typst_engine.compiler import _emit_table_typst
 from ..typst_engine.palette import BookTypstPalette, RichFrame, TableGridData
 from .text_regions import TextRegion, format_text_regions_manifest
@@ -150,116 +149,6 @@ def _infer_book_printed_parities(
         else:
             out[pnum] = ((pnum - consensus_parity_flip) % 2) == 1
     return out
-
-
-def _measure_page_horizontal_margins(
-    prog_page: dict[str, Any],
-    program: BookProgram,
-    template: BookTemplate,
-    pw: float,
-    pnum: int,
-) -> tuple[float, float]:
-    """Measure full-page `(margin_left_bp, margin_right_bp)` safely across 1-column and 2-column pages."""
-    max_hm = max(56.0, 0.18 * pw)
-    margins = program.spec.margins_odd_pt if (pnum % 2 == 1) else program.spec.margins_even_pt
-    if margins is None:
-        margins = program.spec.margins_odd_pt or program.spec.margins_even_pt
-    m_l = float(margins[0]) if margins else float(template.margin_inner_bp)
-    m_r = max(18.0, pw - float(margins[1])) if margins else float(template.margin_outer_bp)
-
-    xs0: list[float] = []
-    xs1: list[float] = []
-    for ln in prog_page.get("lines", []) or []:
-        sb = ln.get("source_bbox_bp")
-        if sb and len(sb) == 4 and (float(sb[2]) - float(sb[0])) >= 20.0:
-            xs0.append(float(sb[0]))
-            xs1.append(float(sb[2]))
-    for nt in prog_page.get("nontext_blocks", []) or []:
-        bb = nt.get("bbox_bp")
-        if bb and len(bb) == 4:
-            xs0.append(float(bb[0]))
-            xs1.append(float(bb[2]))
-
-    if xs0 and xs1:
-        obs_l = max(18.0, min(xs0) - 2.0)
-        obs_r = max(18.0, pw - max(xs1) - 2.0)
-        if m_l > max_hm and obs_l <= max_hm:
-            m_l = obs_l
-        if m_r > max_hm and obs_r <= max_hm:
-            m_r = obs_r
-        if obs_r < m_r - 12.0 and obs_r >= 18.0:
-            m_r = obs_r
-        if obs_l < m_l - 12.0 and obs_l >= 18.0:
-            m_l = obs_l
-
-    return round(min(max(18.0, m_l), max_hm), 2), round(min(max(18.0, m_r), max_hm), 2)
-
-
-def _measure_page_vertical_bands(
-    prog_page: dict[str, Any],
-    template: BookTemplate,
-    ph: float,
-) -> tuple[float, float, float, float]:
-    """Measure per-page `(margin_top_bp, margin_bottom_bp, header_ascent_bp, footer_descent_bp)`."""
-    max_margin = max(64.0, 0.16 * ph)
-    m_top = min(max(22.0, float(template.margin_top_bp)), max_margin)
-    m_bot = min(max(22.0, float(template.margin_bottom_bp)), max_margin)
-    hdr_ascent = 10.0
-    ftr_descent = 10.0
-
-    body_tops: list[float] = []
-    body_bots: list[float] = []
-    hdr_bots: list[float] = []
-    ftr_tops: list[float] = []
-
-    for ln in prog_page.get("lines", []) or []:
-        sb = ln.get("source_bbox_bp")
-        if not sb or len(sb) != 4:
-            continue
-        y0, y1 = float(sb[1]), float(sb[3])
-        role = str(ln.get("style_id", "body"))
-        if role == "header" or y1 < 0.085 * ph:
-            hdr_bots.append(y1)
-        elif role == "folio" or y0 > 0.90 * ph:
-            ftr_tops.append(y0)
-        else:
-            body_tops.append(y0)
-            body_bots.append(y1)
-
-    for nt in prog_page.get("nontext_blocks", []) or []:
-        bb = nt.get("bbox_bp")
-        if bb and len(bb) == 4:
-            body_tops.append(float(bb[1]))
-            body_bots.append(float(bb[3]))
-
-    if body_tops:
-        obs_top = min(body_tops)
-        if 22.0 <= obs_top <= max_margin:
-            m_top = max(22.0, obs_top - 2.0)
-    if body_bots:
-        obs_bot = ph - max(body_bots)
-        if 22.0 <= obs_bot <= max_margin:
-            m_bot = max(22.0, min(m_bot, obs_bot - 2.0))
-        elif obs_bot > max_margin:
-            m_bot = min(m_bot, 52.0)
-
-    if hdr_bots:
-        m_top = max(m_top, max(hdr_bots) + 6.0)
-        m_top = min(m_top, max_margin)
-        gap = m_top - max(hdr_bots)
-        hdr_ascent = max(4.0, min(gap, m_top - 12.0))
-    if ftr_tops:
-        ftr_space = ph - min(ftr_tops)
-        m_bot = max(m_bot, min(max_margin, ftr_space + 12.0))
-        gap = min(ftr_tops) - (ph - m_bot)
-        ftr_descent = max(4.0, min(gap, m_bot - 12.0))
-
-    return (
-        round(min(max(22.0, m_top), max_margin), 2),
-        round(min(max(22.0, m_bot), max_margin), 2),
-        round(max(4.0, hdr_ascent), 2),
-        round(max(4.0, ftr_descent), 2),
-    )
 
 
 def _build_contact_sheet(

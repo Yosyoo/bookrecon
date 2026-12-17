@@ -13,7 +13,7 @@ import typst
 
 from ..glyphs.role_font_matcher import _family_matches_embedded
 from ..ir.nodes import CodeBlockNode
-from ..typst_engine.ir_compiler import encode_typst_string_literal
+from ..typst_engine.literals import encode_typst_string_literal
 
 
 @lru_cache(maxsize=32)

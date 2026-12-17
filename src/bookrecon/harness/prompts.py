@@ -47,10 +47,10 @@ def build_theme_api_doc(
     )
     mitex_section = (
         "4. Math Essentials — DEFAULT PRIMARY CHANNEL: Native LaTeX via MiTeX (ZERO translation drift!):\n"
-        "   - ALWAYS write inline math as `#mi(`...`)` and centered display equations as `#mitex(`...`)` using standard LaTeX "
+        "   - In markup roles only, write inline math as `#mi(`...`)` and centered display equations as `#mitex(`...`)` using standard LaTeX "
         "(use RAW BACKTICKS `` `...` `` so backslashes like `\\frac`, `\\sqrt[3]{...}`, `\\int_a^b`, `\\begin{cases}...\\end{cases}`, "
         "`\\begin{aligned}...\\end{aligned}`, `\\\\`, `\\mathbf{Q}`, `\\widehat{AB}` work verbatim with ZERO escaping!).\n"
-        "   - Copy verified `PP-FormulaNet+` LaTeX drafts straight into `#mitex(`...`)` (or `#eq-tag(tag: [(<Tag>)])[#mitex(`...`)]` when numbered).\n"
+        "   - Use raw LaTeX alone in equation blocks. In markup roles put verified LaTeX drafts into `#mitex(`...`)` (or `#eq-tag(tag: [(<Tag>)])[#mitex(`...`)]` when numbered).\n"
         "   - Never split a math expression across two separate macro calls; escape literal leading `*` only if printed on scan (`\\*`).\n"
         if use_mitex
         else "4. Math Essentials (Typst 0.15 Offline Fallback):\n"
@@ -535,7 +535,7 @@ def build_stage2_compose_prompt(
         "  - `[LAYOUT:...]` / `[SCRIPT:...]`: deterministic visual-layout & pixel font-class hints (TOC, Reference, FormulaNumber, Title, Caption, SourceNote, Footnote, Aside, bold leads/definitions vs secondary quotes).\n"
         "  - `LOCAL ONNX DISPLAY FORMULA REFERENCE` (when present): high-accuracy LaTeX drafts — verify against the scan, "
         + (
-            "embed verbatim via `#mitex(`...`)` (or `#eq-tag(tag: [...])[#mitex(`...`)]` when numbered), and preserve exact `\\\\` line breaks.\n"
+            "use raw LaTeX alone in equation blocks. In markup roles embed via `#mitex(`...`)` (or `#eq-tag(tag: [...])[#mitex(`...`)]` when numbered), and preserve exact `\\\\` line breaks.\n"
             if use_mitex
             else "translate into Typst `$ ... $`, and preserve exact multi-line `\\\\` breaks shown in the scan.\n"
         )

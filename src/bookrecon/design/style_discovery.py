@@ -39,7 +39,7 @@ from ..glyphs.role_font_matcher import (
     _family_matches_embedded,
     match_role_font_with_real_typst,
 )
-from ..typst_engine.ir_compiler import encode_typst_string_literal
+from ..typst_engine.literals import encode_typst_string_literal
 
 StyleStatus = Literal["confirmed", "provisional", "unknown", "inherited"]
 StyleAlign = Literal["left", "center", "right", "justify"]

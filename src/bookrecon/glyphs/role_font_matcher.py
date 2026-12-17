@@ -29,7 +29,7 @@ from pydantic import BaseModel, Field
 
 from ..config import VLMConfig
 from ..typst_engine.compiler import compile_book_typst
-from ..typst_engine.ir_compiler import encode_typst_string_literal
+from ..typst_engine.literals import encode_typst_string_literal
 from ..typst_engine.palette import BookTypstPalette
 from .font_catalog import MultiScriptFontCatalog, discover_multiscript_catalog, typst_family_name
 
@@ -277,7 +277,7 @@ def _build_candidate_typst_doc(
         if i > 0:
             lines.append("#pagebreak()")
         # Render raw literal string safely via Typst text expression
-        lines.append(f"#text[{encode_typst_string_literal(s.text)}]" if False else f"#{encode_typst_string_literal(s.text)}")
+        lines.append(f"#{encode_typst_string_literal(s.text)}")
     return "\n".join(lines) + "\n"
 
 

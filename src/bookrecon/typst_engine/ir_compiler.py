@@ -16,6 +16,7 @@ import itertools
 import math
 from typing import TYPE_CHECKING
 
+from ..formula_markup import math_call, raw_latex
 from ..ir.nodes import (
     AnchoredGroupNode,
     BlankPageNode,
@@ -36,6 +37,7 @@ from ..ir.nodes import (
     TableNode,
     TOCEntryNode,
 )
+from .literals import encode_typst_string_literal, escape_plain_segment
 
 if TYPE_CHECKING:
     from ..design.specs import PageTemplate
@@ -44,27 +46,8 @@ if TYPE_CHECKING:
     from ..solver.typography_fit import TypographyParams
 
 
-def _escape_plain_segment(t: str) -> str:
-    """Escape Typst content metacharacters in plain text segments."""
-    for ch in ("\\", "#", "$", "*", "_", "[", "]", "<", ">", "@", "~", "`"):
-        t = t.replace(ch, f"\\{ch}")
-    return t
-
-
-def encode_typst_string_literal(text: str) -> str:
-    """Encode arbitrary text into a guaranteed-safe Typst string literal using `\\u{...}` escapes."""
-    out: list[str] = []
-    for ch in text:
-        code = ord(ch)
-        if ch in ('"', "\\") or code < 0x20:
-            out.append(f"\\u{{{code:x}}}")
-        else:
-            out.append(ch)
-    return '"' + "".join(out) + '"'
-
-
 def _safe_content(text: str, *, is_typst_markup: bool) -> str:
-    return text if is_typst_markup else _escape_plain_segment(text)
+    return text if is_typst_markup else escape_plain_segment(text)
 
 
 def _has_keep_together(node: IRNode) -> bool:
@@ -87,7 +70,7 @@ def _compile_figure_group(
     def _fig_args(fig: Figure, override_caption: str = "") -> str:
         width = fig.box[2] - fig.box[0]
         cap = override_caption or fig.caption
-        cap_arg = f", caption: [{_escape_plain_segment(cap)}]" if cap else ""
+        cap_arg = f", caption: [{escape_plain_segment(cap)}]" if cap else ""
         return f'fig: "{fig.path}", width: {width:.2f}pt{cap_arg}'
 
     if node.arrangement == "row":
@@ -122,7 +105,7 @@ def _compile_figure_group(
         snippet = f"#block-figure({_fig_args(group[0], node.caption)}{cap_gap_arg})"
 
     if node.source_note:
-        note_txt = _escape_plain_segment(node.source_note)
+        note_txt = escape_plain_segment(node.source_note)
         snippet = f"#block(breakable: false)[\n{snippet}\n#v(2pt)\n#text(size: 0.85em)[{note_txt}]\n]"
     elif _has_keep_together(node):
         snippet = f"#block(breakable: false)[{snippet}]"
@@ -222,20 +205,15 @@ def _compile_node(
         )
 
     if isinstance(node, EquationNode):
-        latex = node.latex.strip()
         if use_mitex:
-            if "`" not in latex:
-                expr = f"#mitex(`{latex}`)" if node.display else f"#mi(`{latex}`)"
-            else:
-                lit = encode_typst_string_literal(latex)
-                expr = f"#mitex({lit})" if node.display else f"#mi({lit})"
+            expr = math_call(node.latex, display=node.display)
         else:
             from .math_conv import latex_to_typst_math
 
-            conv = latex_to_typst_math(latex)
+            conv = latex_to_typst_math(raw_latex(node.latex))
             expr = f"$ {conv} $" if node.display else f"${conv}$"
         if node.tag:
-            return f"#eq-tag(tag: [{_escape_plain_segment(node.tag)}])[{expr}]"
+            return f"#eq-tag(tag: [{escape_plain_segment(node.tag)}])[{expr}]"
         return expr
 
     if isinstance(node, FigureGroupNode):
@@ -251,10 +229,10 @@ def _compile_node(
         cells = []
         for r in node.rows:
             padded = r + [""] * (n_cols - len(r))
-            cells.extend(f"[{_escape_plain_segment(c)}]" for c in padded)
+            cells.extend(f"[{escape_plain_segment(c)}]" for c in padded)
         tbl = f"#table(columns: {n_cols}, {', '.join(cells)})"
-        cap_arg = f"caption: [{_escape_plain_segment(node.caption)}]" if node.caption else ""
-        note_arg = f"note: [{_escape_plain_segment(node.note)}]" if node.note else ""
+        cap_arg = f"caption: [{escape_plain_segment(node.caption)}]" if node.caption else ""
+        note_arg = f"note: [{escape_plain_segment(node.note)}]" if node.note else ""
         args = ", ".join(a for a in (cap_arg, note_arg) if a)
         return f"#table-block({args})[{tbl}]" if args else f"#table-block[{tbl}]"
 

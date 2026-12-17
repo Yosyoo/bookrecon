@@ -67,12 +67,6 @@ def _extract_metrics_snapshot(tel: Any) -> dict[str, Any]:
     }
 
 
-def _is_line_art_vectorizable(img_path: Path) -> bool:
-    """Objective physics check: True only for clean bimodal diagrams, False for shaded illustrations/photos/UI."""
-    fig_class, _ = classify_figure_asset(img_path, run_ocr=False)
-    return is_figure_class_vectorizable(fig_class)
-
-
 def attempt_revectorize_page_rasters(
     figures: dict[str, Figure],
     *,

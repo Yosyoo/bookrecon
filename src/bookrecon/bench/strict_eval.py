@@ -37,7 +37,7 @@ import numpy as np
 import pdfplumber
 import pypdfium2 as pdfium
 
-from ..facsimile.native_renderer import count_pdf_image_xobjects
+from ..pdf_inspection import count_pdf_image_xobjects
 
 _RE_RAW_LATEX_LEAK = re.compile(
     r"\\(?:frac|sqrt|sum|int|lim|leq|geq|neq|approx|infty|cdot|times|pm|mp|alpha|beta|gamma|delta|"
