@@ -11,7 +11,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pypdfium2 as pdfium
-from pypdf import PdfReader
+from pypdf import PageObject, PdfReader
 
 from ..program import (
     BookMeasurement,
@@ -502,18 +502,61 @@ def _subpixel_leadings_from_lines(lines: list[_LineSample], pitch_ref: float) ->
     return leadings
 
 
+def _simple_jpx_size(page: PageObject) -> tuple[int, int] | None:
+    """Restrict native extraction to a single plain JPEG 2000 scan."""
+    try:
+        objects = page["/Resources"]["/XObject"]
+        if len(objects) != 1:
+            return None
+        obj = next(iter(objects.values())).get_object()
+        filters = obj.get("/Filter", [])
+        if isinstance(filters, str):
+            filters = [filters]
+        if (
+            obj.get("/Subtype") != "/Image"
+            or not filters
+            or filters[-1] != "/JPXDecode"
+            or obj.get("/ColorSpace") not in ("/DeviceRGB", "/DeviceGray")
+            or obj.get("/BitsPerComponent") != 8
+            or any(
+                key in obj for key in ("/Decode", "/SMask", "/Mask", "/ImageMask", "/SMaskInData")
+            )
+        ):
+            return None
+        w, h = int(obj["/Width"]), int(obj["/Height"])
+        return (w, h) if w >= 600 and h >= 800 else None
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def _native_jpx_gray(doc: pdfium.PdfDocument, idx: int, size: tuple[int, int]) -> np.ndarray | None:
+    page = doc[idx]
+    try:
+        images = list(page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE]))
+        if len(images) != 1:
+            return None
+        bitmap = images[0].get_bitmap(render=False)
+        if (bitmap.width, bitmap.height) != size:
+            return None
+        # Copy before releasing the PDFium-owned bitmap.
+        return np.array(bitmap.to_pil().convert("L"), dtype=np.uint8)
+    finally:
+        page.close()
+
+
 def iter_native_pages(
     pdf_path: str | Path,
     *,
     excluded: set[int] | None = None,
+    page_numbers: Sequence[int] | None = None,
     max_pages: int | None = None,
     fallback_dpi: float = 300.0,
     auto_dewarp: bool = True,
 ) -> Iterator[tuple[int, np.ndarray, float, float]]:
     """Yield (page_number_1based, gray_uint8, pdf_width_pt, pdf_height_pt) at native scan dpi.
 
-    Reads embedded full-page scan images directly via pypdf when available (zero resampling,
-    ~15 ms/page). Falls back to pypdfium2 rendering at `fallback_dpi` for vector/composite pages.
+    Filter before raster decoding. Extract plain JPEG 2000 bitmaps via PDFium without
+    resampling, other scans via pypdf, and render composite pages at fallback_dpi.
     """
     logging.getLogger("pypdf").setLevel(logging.ERROR)
     path = Path(pdf_path)
@@ -523,18 +566,31 @@ def iter_native_pages(
     yielded = 0
 
     try:
-        for idx, page in enumerate(reader.pages):
-            num = idx + 1
-            if num in excl:
+        count = len(reader.pages)
+        numbers = range(1, count + 1) if page_numbers is None else sorted(set(page_numbers))
+        for num in numbers:
+            if max_pages is not None and yielded >= max_pages:
+                break
+            if num in excl or not 1 <= num <= count:
                 continue
+            idx = num - 1
+            page = reader.pages[idx]
             pdf_w = float(page.mediabox.width)
             pdf_h = float(page.mediabox.height)
             if min(pdf_w, pdf_h) < 50 or max(pdf_w, pdf_h) > 1500:
                 continue
 
             gray: np.ndarray | None = None
+            size = _simple_jpx_size(page)
+            if size is not None:
+                try:
+                    if pdfium_doc is None:
+                        pdfium_doc = pdfium.PdfDocument(path)
+                    gray = _native_jpx_gray(pdfium_doc, idx, size)
+                except (pdfium.PdfiumError, OSError, ValueError, IndexError, RuntimeError):
+                    gray = None
             try:
-                imgs = list(page.images)
+                imgs = list(page.images) if gray is None else []
                 if len(imgs) == 1:
                     pil_img = imgs[0].image
                     iw, ih = pil_img.size
@@ -551,7 +607,7 @@ def iter_native_pages(
                 try:
                     bmp = p.render(scale=fallback_dpi / 72.0, grayscale=True)
                     try:
-                        gray = np.asarray(bmp.to_numpy(), dtype=np.uint8)
+                        gray = np.array(bmp.to_numpy(), dtype=np.uint8)
                         if gray.ndim == 3:
                             gray = gray[:, :, 0]
                     finally:
@@ -564,8 +620,6 @@ def iter_native_pages(
 
             yield num, gray, pdf_w, pdf_h
             yielded += 1
-            if max_pages is not None and yielded >= max_pages:
-                break
     finally:
         if pdfium_doc is not None:
             pdfium_doc.close()

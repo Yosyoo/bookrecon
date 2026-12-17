@@ -20,7 +20,7 @@ with an honest, multi-dimensional L4 audit against the actual generated PDF and 
      - `chars_extracted`, `embedded_fonts`, `image_xobjects`.
      - `char_overlap_collisions`: distinct non-space char pairs with bbox IoU >= 0.35 (catches garbled overlap!).
      - `raw_latex_leaks`: raw LaTeX command strings leaked into PDF text.
-     - `garbled_math_hits`: un-formatted OCR math corruption patterns (`U1++Um`, `x属于U`, etc.).
+     - `garbled_math_hits`: repeated operators for review, also possible in valid source code.
      - `period_counts` & `cjk_sentence_period_counts`: exact counts of `。` vs `．` vs `.`.
 """
 

@@ -1,5 +1,7 @@
 # 实验记录 · 2026-11-17
 
+> 历史版本记录。当前工作台、重建入口和评测分组见 [多模态重建与验收](./SEMANTIC_RECONSTRUCTION.md)。
+
 ## 本次实际执行的范围
 
 本机为 Apple Silicon / macOS，Python 3.12，TeX Live 2026；依赖版本固定于 `uv.lock`。测试覆盖实际 XeLaTeX 编译、Poppler 渲染、pypdf/pdfplumber 重新读取，协议层测试使用显式网络边界替身，线上调用独立记账。

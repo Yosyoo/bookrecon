@@ -6,15 +6,13 @@ driver — with ZERO book-specific hardcoding:
 
   1. **Closed-Box & Vertical-Rule Topological Partitioning**:
      Finds closed rectangular frames and vertical rule barriers from Layer 1 so cropped lines
-     for self-healing NEVER bleed across sidebar/card/column walls (mathematically eliminating
-     sidebar-to-prose scrambling like `linalg p030` or 2-col card mixing like `arch_d`).
+     for self-healing stay within the detected sidebar, card, or column.
   2. **Hunter A — Residual Wavy Underline Detector (`detect_residual_wavy_underlines`)**:
      Finds thin oscillating Red ink strips directly beneath rendered text baselines and emits
      crisp native PDF sinusoidal vector wavy underlines (`_build_native_uwave_path`).
   3. **Hunter B — High-Residual Line/Formula Healer (`heal_page_via_residuals`)**:
      Measures dilated pixel IoU & Red/Blue mismatch on EVERY rendered line. Any line failing
-     the pixel gate (e.g. RapidOCR garbling math `H'3 = u`, `U1++Um`, dropped left half of a
-     formula line, or raw LaTeX leaks) has its horizontal span expanded across adjacent
+     the pixel gate due to corrupted or incomplete text has its horizontal span expanded across adjacent
      unexplained Red ink (clipped strictly to its column/box partition!), cropped cleanly, and
      re-transcribed via local `PaddleOCR-VL-1.6` (SHA-256 cached, zero API cost) or Cloud MLLM!
   4. **Hunter C — Dropped Red-Band Recovery**:

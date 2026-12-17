@@ -220,16 +220,9 @@ def query_mllm_hierarchy_priors(
     p = Path(swatch_path)
     if not vlm_config.base_url or not vlm_config.model or not api_key or not p.is_file():
         return None
-    prompt = (
-        "You are a book typography expert. The image shows real scanned line samples for each "
-        f"discovered typographic level of a scanned book: {level_ids}.\n"
-        "For EACH level_id, classify its primary CJK typeface class into ONE of:\n"
-        '  "songti" (serif/Ming, thin horizontal + thick vertical strokes with triangular serifs),\n'
-        '  "heiti" (sans-serif/Gothic, uniform strokes without serifs),\n'
-        '  "kaiti" (regular calligraphic script),\n'
-        '  "fangsong" (slanted thin-stroke imitation Song).\n'
-        "Return ONLY a valid JSON object mapping each level_id to one of those 4 strings."
-    )
+    from ..harness.prompts import build_hierarchy_priors_prompt
+
+    prompt = build_hierarchy_priors_prompt(level_ids)
     b64 = base64.b64encode(p.read_bytes()).decode("ascii")
     payload: dict[str, Any] = {
         "model": vlm_config.model,
@@ -541,7 +534,6 @@ def invert_book_hierarchy(
     body_pitch_px = body_pt * (1.0 + spec.styles["body"].tracking_em) / s
 
     all_cands = list(candidates) if candidates is not None else discover_cjk_fonts()
-    wanted = set(page_numbers) if page_numbers is not None else None
     excl = set(excluded)
 
     # Per-level accumulators across the sampled pages
@@ -565,11 +557,9 @@ def invert_book_hierarchy(
     frame_footskip_bps: list[float] = []
 
     pages_scanned = 0
-    for pnum, gray, _pw, _ph in iter_native_pages(src, excluded=excl):
-        if wanted is not None and pnum not in wanted:
-            continue
-        if pages_scanned >= max_pages:
-            break
+    for pnum, gray, _pw, _ph in iter_native_pages(
+        src, excluded=excl, page_numbers=page_numbers, max_pages=max_pages
+    ):
         pages_scanned += 1
 
         skew = _estimate_skew_deg(gray)

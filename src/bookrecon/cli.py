@@ -1,4 +1,4 @@
-"""BookRecon CLI: scanned book layout inversion, v14 global-hierarchy VLM & v12 offline facsimile."""
+"""BookRecon CLI: scanned book layout inversion, global-hierarchy VLM & v12 offline facsimile."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from .config import DEFAULT_RUN_DIR, ReconstructionConfig
 
 app = typer.Typer(
     no_args_is_help=True,
-    help="BookRecon: scanned book layout inversion, v14 global-hierarchy Typst reconstruction & strict 300-DPI evaluation.",
+    help="BookRecon: scanned book layout inversion, global-hierarchy Typst reconstruction & strict 300-DPI evaluation.",
 )
 ConfigOption = Annotated[Path | None, typer.Option("--config", "-c", help="YAML config path")]
 
@@ -249,6 +249,8 @@ def _run_pipeline_impl(
     config: Path | None,
     dpi: int,
     spec_cache: Path | None = None,
+    frozen_manifest: str | None = None,
+    figure_policy: str = "strict-vector",
 ) -> None:
     from .util import parse_pages
     from .v2_pipeline import run_v2_book_pipeline
@@ -270,6 +272,8 @@ def _run_pipeline_impl(
         engine=engine,
         dpi=dpi,
         book_spec_cache=spec_cache,
+        frozen_manifest=frozen_manifest,
+        figure_policy=figure_policy,
     )
     emit(summary)
 
@@ -281,7 +285,7 @@ def cmd_census(
     max_samples: int = 44,
     exemplars: int = 6,
 ) -> None:
-    """[v15 全书普查] 3秒扫描整本书版式共识（奇偶页眉页脚、装饰符、脚注、原型分布与视觉代表页展板）。"""
+    """[全书普查] 扫描整本书版式共识（奇偶页眉页脚、装饰符、脚注、原型分布与视觉代表页展板）。"""
     import cv2
 
     from .spec import (
@@ -349,7 +353,7 @@ def cmd_run(
         str,
         typer.Option(
             "--engine",
-            help="Reconstruction engine: hierarchy (v15 whole-book VLM default) or facsimile (v12 offline baseline)",
+            help="Reconstruction engine: hierarchy (default), hierarchy_v16 (legacy VLM), or facsimile (offline baseline)",
         ),
     ] = "hierarchy",
     rounds: int = 3,
@@ -359,8 +363,19 @@ def cmd_run(
         Path | None,
         typer.Option("--spec-cache", help="Reusable whole-book design-system cache directory across chapter runs"),
     ] = None,
+    frozen_manifest: Annotated[
+        str | None,
+        typer.Option("--frozen-manifest", help="Require a matching cached theme manifest SHA-256 for evaluation"),
+    ] = None,
+    figure_policy: Annotated[
+        str,
+        typer.Option(
+            "--figure-policy",
+            help="Figure asset acceptance policy: strict-vector (default, pure-vector goal) or fidelity (allows audited non-vectorizable rasters)",
+        ),
+    ] = "strict-vector",
 ) -> None:
-    """[全流程重建] 全书版式普查 + 物理测绘与字库检索 + v15 全书层级约束 VLM 重建（默认）或 v12 离线基线。"""
+    """[全流程重建] 全书版式普查 + 物理测绘与字库检索 + 全书层级约束 VLM 重建（默认），支持历史对照引擎。"""
     _run_pipeline_impl(
         pdf,
         output,
@@ -373,6 +388,8 @@ def cmd_run(
         config,
         dpi,
         spec_cache=spec_cache,
+        frozen_manifest=frozen_manifest,
+        figure_policy=figure_policy,
     )
 
 
@@ -388,7 +405,7 @@ def cmd_v2_run_alias(
         str,
         typer.Option(
             "--engine",
-            help="Reconstruction engine: hierarchy (v14 default) or facsimile (v12 offline baseline)",
+            help="Reconstruction engine: hierarchy (default), hierarchy_v16 (legacy VLM), or facsimile (offline baseline)",
         ),
     ] = "hierarchy",
     rounds: int = 3,
@@ -399,6 +416,26 @@ def cmd_v2_run_alias(
     _run_pipeline_impl(
         pdf, output, pages, exclude, atlas_pages, reconstruct_font, engine, rounds, config, dpi
     )
+
+
+@app.command("layout-audit")
+def cmd_layout_audit(
+    scan_pdf: Annotated[Path, typer.Argument(exists=True)],
+    rebuilt_pdf: Annotated[Path, typer.Argument(exists=True)],
+    program: Annotated[Path, typer.Option("--program", exists=True)],
+    output: Path | None = None,
+) -> None:
+    """离线核验合订 PDF 的区域几何、中文正文断行与行距，按 book.program.json 对齐。"""
+    from .bench.layout import audit_book
+    from .util import write_json
+
+    try:
+        report = audit_book(scan_pdf, rebuilt_pdf, program)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if output is not None:
+        write_json(output, report)
+    emit(report)
 
 
 @app.command("eval")
@@ -419,7 +456,7 @@ def cmd_eval(
     pnums = parse_pages(pages)
     needed = set(pnums)
     scans: dict[int, object] = {}
-    for pnum, g, _pw, _ph in iter_native_pages(scan_pdf):
+    for pnum, g, _pw, _ph in iter_native_pages(scan_pdf, page_numbers=pnums):
         if pnum in needed:
             scans[pnum] = g
             if len(scans) == len(needed):
@@ -435,6 +472,113 @@ def cmd_eval(
     if output is not None:
         write_json(output, report.model_dump())
     emit(report.model_dump())
+
+
+@app.command("discover")
+def cmd_discover(
+    pdf: Annotated[Path, typer.Argument(exists=True)],
+    output: Path | None = None,
+    project_dir: Path | None = None,
+    max_pages: int = 120,
+    max_clusters: int = 8,
+    dpi: float = 96.0,
+) -> None:
+    """[V17.1] 全书低成本版式特征提取、无监督页型聚类与多页型设计草案发现。"""
+    from .design import build_design_spec_from_discovery
+    from .discovery import discover_book_page_types
+    from .evidence import BookEvidenceStore
+    from .util import file_hash, write_json
+
+    result = discover_book_page_types(
+        pdf,
+        max_pages=max_pages,
+        max_clusters=max_clusters,
+        dpi=dpi,
+    )
+    w_bp = result.features[0].width_bp if result.features else 524.0
+    h_bp = result.features[0].height_bp if result.features else 737.0
+    design_draft = build_design_spec_from_discovery(
+        result,
+        trim_width_pt=w_bp,
+        trim_height_pt=h_bp,
+        source_sha256=file_hash(pdf),
+    )
+
+    if project_dir is not None:
+        store = BookEvidenceStore(
+            project_dir,
+            source_pdf=pdf,
+            total_pages=result.total_pages,
+        )
+        store.save_json_artifact("clustering", result.model_dump(), module_version="17.1")
+        store.save_json_artifact("verified_book_design", design_draft.model_dump(), module_version="17.1")
+
+    summary = {
+        "source_pdf": str(pdf),
+        "total_pages": result.total_pages,
+        "pages_analyzed": result.pages_analyzed,
+        "elapsed_seconds": result.elapsed_seconds,
+        "silhouette_score": result.silhouette_score,
+        "cluster_count": len(result.clusters),
+        "outlier_pages": result.outlier_pages,
+        "clusters": [
+            {
+                "cluster_id": c.cluster_id,
+                "hint": c.hint,
+                "page_count": c.page_count,
+                "representatives": c.representative_pages(),
+                "sample_pages": c.page_numbers[:12],
+                "summary": c.summary,
+            }
+            for c in result.clusters
+        ],
+        "templates": [
+            {
+                "template_id": t.template_id,
+                "semantic_role": t.semantic_role,
+                "cluster_id": t.cluster_id,
+                "layout_mode": t.layout_mode,
+                "show_header": t.show_header,
+                "exemplar_pages": t.exemplar_pages,
+            }
+            for t in design_draft.templates.values()
+        ],
+    }
+    if output is not None:
+        write_json(output, {"discovery": result.model_dump(), "design_draft": design_draft.model_dump()})
+    emit(summary)
+
+
+@app.command("audit-errors")
+def cmd_audit_errors(
+    report_json: Annotated[Path, typer.Argument(exists=True)],
+    output: Path | None = None,
+) -> None:
+    """[V17.4] 对 hierarchy_report.json 执行全书/页型/页面/区域多尺度误差归因审计。"""
+    from .util import write_json
+    from .verification import attribute_book_errors
+
+    data = json.loads(report_json.read_text(encoding="utf-8"))
+    tels = data.get("page_telemetry") or []
+    p2t = {
+        int(t["page_number"]): str(t["template_id"])
+        for t in tels
+        if isinstance(t, dict) and t.get("template_id")
+    }
+    report = attribute_book_errors(tels, page_to_template=p2t or None)
+    payload = report.model_dump()
+    if output is not None:
+        write_json(output, payload)
+    emit(payload)
+
+
+@app.command()
+def studio(port: int = 8765) -> None:
+    """启动本地书籍重建工作台。"""
+    from .studio.server import serve
+
+    serve(port)
+
 
 
 def main() -> None:

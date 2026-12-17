@@ -119,6 +119,7 @@ def _classify_graphic_kind(
     bbox: tuple[float, float, float, float],
     *,
     work_rgb: np.ndarray | None = None,
+    px_per_pt: float = 2.0,
 ) -> tuple[Literal["vector_diagram", "photo"], float, float, bool, bool, float]:
     """Physics-based vectorizability gate: clean bimodal line-art vs non-vectorizable scalar figure.
 
@@ -153,25 +154,33 @@ def _classify_graphic_kind(
         color_frac = float(np.mean((chroma >= 30.0) & (luma_wb < 238.0)))
         has_color = color_frac >= 0.020
 
-    # Halftone / stipple screening dot-density check on binary ink mask
+    # Halftone / stipple screening dot-density check on binary ink mask (DPI-normalized to physical pt^2)
+    scale_ratio = max(0.35, min(4.0, float(px_per_pt) / 2.0))
+    dot_area_min = max(1, round(2.0 * (scale_ratio**2)))
+    dot_area_max = max(8, round(42.0 * (scale_ratio**2)))
+    dot_max_dim = max(4, round(10.0 * scale_ratio))
     n_cc, _lbl_c, st_c, _ = cv2.connectedComponentsWithStats(b_roi, connectivity=8)
     small_dots = 0
     for cid in range(1, n_cc):
         area_c = int(st_c[cid, cv2.CC_STAT_AREA])
         cw_c = int(st_c[cid, cv2.CC_STAT_WIDTH])
         ch_c = int(st_c[cid, cv2.CC_STAT_HEIGHT])
-        if 2 <= area_c <= 42 and max(cw_c, ch_c) <= 10:
+        if dot_area_min <= area_c <= dot_area_max and max(cw_c, ch_c) <= dot_max_dim:
             asp = max(cw_c, ch_c) / max(min(cw_c, ch_c), 1)
             if asp <= 3.5:
                 small_dots += 1
-    area_kpix = max(float(g_roi.size) / 1000.0, 1.0)
+    area_kpix = max(float(g_roi.size) / (1000.0 * (scale_ratio**2)), 1.0)
     dot_density = small_dots / area_kpix
     is_halftone = small_dots >= 120 and dot_density >= 1.8 and ink_fill >= 0.10
 
-    # Continuous-tone midtone check (erode 1-px anti-aliasing edges first)
-    eroded = cv2.erode(b_roi, np.ones((3, 3), np.uint8))
+    # Continuous-tone midtone check (erode physical ~1.5pt anti-aliasing edges first)
+    k_er_sz = max(3, round(3.0 * scale_ratio))
+    if k_er_sz % 2 == 0:
+        k_er_sz += 1
+    eroded = cv2.erode(b_roi, np.ones((k_er_sz, k_er_sz), np.uint8))
+    min_eroded_px = max(20, round(80.0 * (scale_ratio**2)))
     midtone_ratio = 0.0
-    if int(np.sum(eroded > 0)) >= 80:
+    if int(np.sum(eroded > 0)) >= min_eroded_px:
         paper = float(np.percentile(work_gray, 95))
         ink = float(np.percentile(g_roi[eroded > 0], 5))
         span = max(paper - ink, 30.0)
@@ -289,7 +298,11 @@ def detect_nontext_regions(
                     ):
                         continue
                     g_kind, fill, mid, has_col, is_ht, dot_d = _classify_graphic_kind(
-                        work_gray, bw, db.bbox_px, work_rgb=work_rgb
+                        work_gray,
+                        bw,
+                        db.bbox_px,
+                        work_rgb=work_rgb,
+                        px_per_pt=max(0.8, min(5.0, float(body_pitch_px) / 14.0)) if body_pitch_px > 0 else 2.0,
                     )
                     dl_regions.append(
                         NonTextRegion(
@@ -456,7 +469,11 @@ def detect_nontext_regions(
 
         for gx0, gy0, gx1, gy1 in sorted(final_gfx, key=lambda b: (b[1], b[0])):
             g_kind, fill, mid, has_col, is_ht, dot_d = _classify_graphic_kind(
-                work_gray, bw_rem, (gx0, gy0, gx1, gy1), work_rgb=work_rgb
+                work_gray,
+                bw_rem,
+                (gx0, gy0, gx1, gy1),
+                work_rgb=work_rgb,
+                px_per_pt=max(0.8, min(5.0, float(body_pitch_px) / 14.0)) if body_pitch_px > 0 else 2.0,
             )
             regions.append(
                 NonTextRegion(

@@ -909,17 +909,28 @@ def reconstruct_vector_diagram(
     """
     h, w = work_gray.shape
     x0, y0, x1, y1 = region.bbox_px
-    pad = 8
+    # Normalize all pixel kernels and area thresholds to physical scale (reference = 144 DPI = 2.0 px/pt)
+    px_per_pt = 1.0 / max(float(scale_pt_per_px), 1e-4)
+    scale_ratio = max(0.35, min(4.0, px_per_pt / 2.0))
+
+    def _odd_k(k_ref: int, min_k: int = 3) -> int:
+        v = max(min_k, round(k_ref * scale_ratio))
+        return v if v % 2 == 1 else v + 1
+
+    pad = max(3, round(8 * scale_ratio))
     cx0, cy0 = max(0, int(x0) - pad), max(0, int(y0) - pad)
     cx1, cy1 = min(w, int(x1) + pad), min(h, int(y1) + pad)
 
     # Ink-boundary-safe auto-expansion: if PP-DocLayout clipped through an axis label (e.g. `O, a, b, x`)
-    # or arrowhead right on the crop border, expand up to ~8% (<=42px) until 3 clean whitespace rows/cols!
+    # or arrowhead right on the crop border, expand up to ~8% (<=22pt) until clean whitespace rows/cols!
     init_roi = work_gray[cy0:cy1, cx0:cx1]
     if init_roi.size > 0:
         paper_est = float(np.percentile(init_roi, 95))
         ink_thresh = max(60.0, paper_est - 32.0)
-        max_exp = min(44, max(20, int(0.09 * max(cy1 - cy0, cx1 - cx0))))
+        max_exp = min(
+            max(14, round(44 * scale_ratio)),
+            max(max(10, round(20 * scale_ratio)), int(0.09 * max(cy1 - cy0, cx1 - cx0))),
+        )
 
         # Expand bottom if bottom 2 rows still carry active ink (rescues clipped x-axis tick labels without crossing into captions!)
         if cy1 < h and int((work_gray[max(cy0, cy1 - 2) : cy1, cx0:cx1] < ink_thresh).sum()) >= 3:
@@ -1009,25 +1020,36 @@ def reconstruct_vector_diagram(
     dens_up = cv2.GaussianBlur(dens_up, (0, 0), sigmaX=0.55)
 
     # Check if this diagram contains smooth mid-gray shaded fills (halftone regions with density ~0.18..0.52)
-    dens_blur = cv2.GaussianBlur(dens, (5, 5), 0)
-    smooth_gray_frac = float(((dens_blur > 0.16) & (dens_blur < 0.52) & (dens < 0.65)).mean())
+    # Use a physical ~2.5pt erosion on the mid-gray mask to distinguish genuine interior shaded fills
+    # from thin low-contrast diagonal watermark text strokes across any DPI!
+    k_er = _odd_k(5, min_k=3)
+    dens_blur = cv2.GaussianBlur(dens, (k_er, k_er), 0)
+    raw_gray_mask = ((dens_blur > 0.16) & (dens_blur < 0.52) & (dens < 0.65)).astype(np.uint8)
+    smooth_gray_frac = float(raw_gray_mask.mean())
+    eroded_gray_frac = float(
+        cv2.erode(raw_gray_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_er, k_er))).mean()
+    )
     gray_commands: list[list[Any]] = []
-    if smooth_gray_frac >= 0.055:
+    if smooth_gray_frac >= 0.055 and eroded_gray_frac >= 0.022:
         # Build clean smooth gray polygon fill mask (layer 0) and raise black line-art threshold above halftone dots!
-        bl_up = cv2.GaussianBlur(dens_up, (9, 9), 0)
+        k_up_bl = _odd_k(9, min_k=5)
+        k_up_mo = _odd_k(7, min_k=3)
+        bl_up = cv2.GaussianBlur(dens_up, (k_up_bl, k_up_bl), 0)
         gray_mask = ((bl_up >= 0.17) & (dens_up < 0.62)).astype(np.uint8) * 255
         gray_mask = cv2.morphologyEx(
-            gray_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+            gray_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_up_mo, k_up_mo))
         )
         gray_mask = cv2.morphologyEx(
-            gray_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+            gray_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_up_mo, k_up_mo))
         )
         g_cnts, _ = cv2.findContours(gray_mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
         pt_per_up_g = scale_pt_per_px / up_scale
+        min_gray_area = max(30.0, 120.0 * (scale_ratio**2))
+        eps_gray = max(0.6, 1.2 * scale_ratio)
         for gcnt in g_cnts:
-            if len(gcnt) < 3 or cv2.contourArea(gcnt) < 120.0:
+            if len(gcnt) < 3 or cv2.contourArea(gcnt) < min_gray_area:
                 continue
-            gapprox = cv2.approxPolyDP(gcnt, epsilon=1.2, closed=True)
+            gapprox = cv2.approxPolyDP(gcnt, epsilon=eps_gray, closed=True)
             gpts = gapprox.reshape(-1, 2)
             if len(gpts) < 3:
                 continue
@@ -1041,20 +1063,26 @@ def reconstruct_vector_diagram(
             gray_commands.append(["Z"])
         # Keep crisp black strokes/curves/labels strictly above halftone dot density
         bw_up = (dens_up >= 0.62).astype(np.uint8) * 255
-        # Suppress tiny isolated halftone dots (< 42 px^2 at 2x) trapped inside the smooth gray fill!
+        # Suppress tiny isolated halftone dots (normalized to physical area) trapped inside the smooth gray fill!
+        min_ht_dot = max(10, round(42.0 * (scale_ratio**2)))
         n_g, gl_lbl, gl_st, _ = cv2.connectedComponentsWithStats(bw_up, connectivity=8)
         for gi in range(1, n_g):
-            if gl_st[gi, cv2.CC_STAT_AREA] < 42:
+            if gl_st[gi, cv2.CC_STAT_AREA] < min_ht_dot:
                 gx, gy, gw_c, gh_c = gl_st[gi, :4]
                 if np.mean(gray_mask[gy : gy + gh_c, gx : gx + gw_c] > 0) > 0.5:
                     bw_up[gl_lbl == gi] = 0
+    elif smooth_gray_frac >= 0.04 and eroded_gray_frac < 0.022:
+        # Thin faint midtone strokes (e.g. diagonal watermark over a crisp diagram): suppress from
+        # gray polygons AND raise dark line threshold slightly above watermark density!
+        bw_up = (dens_up >= 0.54).astype(np.uint8) * 255
     else:
         bw_up = (dens_up >= 0.44).astype(np.uint8) * 255
 
-    # Remove dust specks (< 12 px^2 at 2x = < 3 px^2 native)
+    # Remove dust specks (normalized to physical ~0.75 pt^2 area)
+    min_dust = max(4, round(12.0 * (scale_ratio**2)))
     n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(bw_up, connectivity=8)
     for i in range(1, n_cc):
-        if cc_stats[i, cv2.CC_STAT_AREA] < 12:
+        if cc_stats[i, cv2.CC_STAT_AREA] < min_dust:
             bw_up[cc_labels == i] = 0
 
     # Connected-component-safe text separation: shape replacement OpenType glyphs FIRST, and ONLY
@@ -1078,7 +1106,7 @@ def reconstruct_vector_diagram(
                     lb = det_labels[lb_idx]
                     lx0, ly0, lx1, ly1 = (v * up_scale for v in lb["bbox"])
                     lbw, lbh = lx1 - lx0, ly1 - ly0
-                    pad_cc = 5.0
+                    pad_cc = max(2.5, 5.0 * scale_ratio)
                     cids_inside: list[int] = []
                     has_protruding = False
                     for cid in range(1, n_cc2):
@@ -1116,10 +1144,12 @@ def reconstruct_vector_diagram(
     pt_per_up = scale_pt_per_px / up_scale
 
     commands: list[list[Any]] = []
+    min_vec_area = max(1.5, 4.0 * (scale_ratio**2))
+    eps_black = max(0.35, 0.65 * scale_ratio)
     for cnt in contours:
-        if len(cnt) < 3 or cv2.contourArea(cnt) < 4.0:
+        if len(cnt) < 3 or cv2.contourArea(cnt) < min_vec_area:
             continue
-        approx = cv2.approxPolyDP(cnt, epsilon=0.65, closed=True)
+        approx = cv2.approxPolyDP(cnt, epsilon=eps_black, closed=True)
         pts = approx.reshape(-1, 2)
         if len(pts) < 3:
             continue

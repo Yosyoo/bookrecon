@@ -1,8 +1,9 @@
 """BookRecon unified end-to-end inverse typesetting & fidelity reconstruction pipeline.
 
 Supported engines:
-  - ``hierarchy`` (default, v14): Global book-wide hierarchy inversion -> locked ``book_theme.typ``
+  - ``hierarchy`` (default): Global book-wide hierarchy inversion -> locked ``book_theme.typ``
     -> per-page constrained semantic composition -> clean relational visual QA (zero Red/Blue diff).
+  - ``hierarchy_v16`` (comparison): Earlier VLM page-plan path without the IR solver.
   - ``facsimile`` (offline baseline, v12): Discrete ``BookStyleSheet`` + native pure-vector PDF facsimile.
 """
 
@@ -28,8 +29,10 @@ from .glyphs import (
 )
 from .harness import run_hierarchical_vlm_harness
 from .measure import iter_native_pages, measure_book
+from .quality import assess_report
 from .spec import infer_book_template_from_program, invert_book_hierarchy, invert_book_spec
 from .util import file_hash, write_json
+from .vlm_client import vlm_is_configured
 
 
 def _count_pdf_chars(pdf_path: Path) -> int:
@@ -37,6 +40,17 @@ def _count_pdf_chars(pdf_path: Path) -> int:
         return 0
     with pdfplumber.open(str(pdf_path)) as pdf:
         return sum(len(p.chars) for p in pdf.pages)
+
+
+def _check_decoded_pages(
+    decoded: list[int], requested: list[int] | None, limit: int | None
+) -> None:
+    if not decoded or len(set(decoded)) != len(decoded):
+        raise ValueError("Empty or duplicate decoded page sequence")
+    if requested is not None:
+        expected = sorted(set(requested))[:limit]
+        if decoded != expected:
+            raise ValueError(f"Decoded pages {decoded} do not match requested pages {expected}")
 
 
 def run_v2_book_pipeline(
@@ -60,6 +74,8 @@ def run_v2_book_pipeline(
     engine: str = "hierarchy",
     dpi: int = 144,
     book_spec_cache: str | Path | None = None,
+    frozen_manifest: str | None = None,
+    figure_policy: str = "strict-vector",
 ) -> dict[str, Any]:
     """Run the BookRecon pipeline (Stage 0 metrology/OCR -> Stage 1-3 hierarchy or facsimile engine).
 
@@ -71,25 +87,44 @@ def run_v2_book_pipeline(
       - ``summary.json``
     """
     eng = engine.lower().strip()
-    if eng not in ("hierarchy", "facsimile"):
+    if eng not in ("hierarchy", "hierarchy_v16", "facsimile"):
         raise ValueError(
-            f"Unsupported engine {engine!r}. Choose 'hierarchy' (v14 VLM default) or 'facsimile' (v12 offline baseline)."
+            f"Unsupported engine {engine!r}. Choose 'hierarchy' (default), "
+            "'hierarchy_v16' (legacy V16 baseline), or 'facsimile' (v12 offline baseline)."
         )
-    if eng == "hierarchy" and vlm_config is None:
+    if eng in ("hierarchy", "hierarchy_v16") and not vlm_is_configured(vlm_config):
         raise RuntimeError(
-            "--engine hierarchy requires a configured multimodal VLM "
-            "(pass --config configs/vision-probe.yaml and set BOOKRECON_VLM_API_KEY), "
-            "or pass --engine facsimile for pure offline reconstruction."
+            f"--engine {eng} requires a configured multimodal VLM "
+            "(pass --config configs/vision-probe.yaml and set BOOKRECON_VLM_API_KEY)."
         )
 
     t0 = time.monotonic()
+    stage_seconds: dict[str, float] = {}
+    last_stage = t0
+
+    def finish_stage(name: str) -> None:
+        nonlocal last_stage
+        now = time.monotonic()
+        stage_seconds[name] = round(now - last_stage, 3)
+        last_stage = now
+
     src = Path(pdf_path)
+    if frozen_manifest is not None:
+        from .harness.theme_cache import require_manifest, theme_directory
+        from .typst_engine.compiler import mitex_available
+
+        if eng != "hierarchy" or book_spec_cache is None or vlm_config is None:
+            raise ValueError("--frozen-manifest requires hierarchy and --spec-cache")
+        sha = file_hash(src)
+        folder = theme_directory(Path(book_spec_cache), sha, vlm_config.model, mitex_available())
+        require_manifest(folder, sha, frozen_manifest)
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     # Stage 0a: Full-resolution subpixel measurement across the book
     meas = measure_book(src, excluded=measure_excluded, max_pages=measure_max_pages)
     write_json(out / "measure.json", meas.model_dump())
+    finish_stage("book_measurement")
     if meas.body_cluster is None:
         raise RuntimeError("S2 failed to identify a body typography cluster")
 
@@ -100,10 +135,9 @@ def run_v2_book_pipeline(
 
     # Stage 0c: Scan optical/ink degradation estimation
     excl_set = set(measure_excluded)
-    deg_samples = [
-        g for _, g, _, _ in iter_native_pages(src, excluded=excl_set, max_pages=8)
-    ][:6]
+    deg_samples = [g for _, g, _, _ in iter_native_pages(src, excluded=excl_set, max_pages=6)]
     deg = estimate_degradation(deg_samples)
+    finish_stage("spec_and_degradation")
 
     # Stage 0d: Multi-instance 4x super-resolved glyph atlas + forward-domain font retrieval
     fonts_dir = out / "fonts"
@@ -146,6 +180,7 @@ def run_v2_book_pipeline(
                 sha256=rec.font_sha256,
             )
 
+    finish_stage("glyph_atlas_and_font")
     # Stage 0e: Book-wide physical typographic hierarchy swatches
     if hierarchy_pages is not None:
         hier_pages: Sequence[int] | None = hierarchy_pages
@@ -166,6 +201,7 @@ def run_v2_book_pipeline(
         output_path=out / "hierarchy.json",
     )
 
+    finish_stage("style_hierarchy")
     # Stage 0f: High-recall OCR/VL decoding + pure-vector non-text reconstruction
     decode_dir = out / "decode"
     program, decoded_pages = decode_book_to_program(
@@ -182,8 +218,10 @@ def run_v2_book_pipeline(
         vl_cache_dir=out / "vl-cache",
     )
     write_json(out / "book.program.json", program.model_dump())
+    finish_stage("page_decode")
 
     decoded_pnums = [int(p["page_number"]) for p in program.content["pages"]]
+    _check_decoded_pages(decoded_pnums, decode_pages, decode_max_pages)
     needed_scans = sorted(set(decoded_pnums))
     scan_cache: dict[int, Any] = {}
     if needed_scans:
@@ -209,13 +247,16 @@ def run_v2_book_pipeline(
     )
 
     book_pdf = out / "book.pdf"
+    finish_stage("scan_and_template")
     stage_summary: dict[str, Any]
 
-    if eng == "hierarchy":
+    if eng in ("hierarchy", "hierarchy_v16"):
         assert vlm_config is not None
         hier_dir = out / "hierarchy_typst"
         hier_dir.mkdir(exist_ok=True)
         write_json(hier_dir / "template.json", tmpl.model_dump())
+        v17_active = eng == "hierarchy"
+        s4_top_families = [r.font.family for r in (ret.rankings or [])[:10] if r.font.family]
         hier_res = run_hierarchical_vlm_harness(
             program,
             tmpl,
@@ -226,7 +267,13 @@ def run_v2_book_pipeline(
             ppi=float(dpi),
             source_pdf=src,
             book_spec_cache=book_spec_cache,
+            frozen_manifest=frozen_manifest,
+            v17_mode=v17_active,
+            figure_policy=figure_policy,
+            s4_rankings=s4_top_families,
         )
+        quality = assess_report(hier_res.model_dump())
+        write_json(out / "quality.json", quality)
         shutil.copy2(hier_res.book_typ_path, out / "book.typ")
         shutil.copy2(hier_res.book_pdf_path, out / "book-typst.pdf")
         shutil.copy2(hier_res.book_pdf_path, book_pdf)
@@ -234,11 +281,33 @@ def run_v2_book_pipeline(
         shutil.copy2(hier_res.hierarchy_spec_path, out / "hierarchy_spec.json")
         if hier_res.whole_book_census_path and Path(hier_res.whole_book_census_path).is_file():
             shutil.copy2(hier_res.whole_book_census_path, out / "whole_book_census.json")
+        for v17_fname in (
+            "discovery.json",
+            "book_design.json",
+            "style_dictionary.json",
+            "template_assignments.json",
+            "role_font_matches.json",
+            "verification.json",
+            "execution_manifest.json",
+            "stage_timings.json",
+            "solver_trace.jsonl",
+            "feedback_trace.jsonl",
+        ):
+            src_f = hier_dir / v17_fname
+            if src_f.is_file():
+                shutil.copy2(src_f, out / v17_fname)
+        for v17_sub in ("page_ir", "evidence"):
+            sub_p = hier_dir / v17_sub
+            if sub_p.is_dir():
+                shutil.copytree(sub_p, out / v17_sub, dirs_exist_ok=True)
         if (hier_dir / "assets").is_dir() and any((hier_dir / "assets").iterdir()):
             shutil.copytree(hier_dir / "assets", out / "assets", dirs_exist_ok=True)
         chars_extracted = _count_pdf_chars(book_pdf)
         stage_summary = {
-            "mode": "hierarchical_vlm_v15_whole_book",
+            "mode": "hierarchical_v17_ir_solver" if v17_active else "hierarchical_vlm_page_plan",
+            "engine_version": hier_res.engine_version,
+            "v17_active": hier_res.v17_active,
+            "quality": quality,
             "book_typ": str(out / "book.typ"),
             "book_pdf": str(book_pdf),
             "book_theme_typ": str(out / "book_theme.typ"),
@@ -246,15 +315,30 @@ def run_v2_book_pipeline(
             "whole_book_census_json": str(out / "whole_book_census.json")
             if (out / "whole_book_census.json").is_file()
             else None,
+            "discovery_json": str(out / "discovery.json") if (out / "discovery.json").is_file() else None,
+            "book_design_json": str(out / "book_design.json") if (out / "book_design.json").is_file() else None,
+            "style_dictionary_json": str(out / "style_dictionary.json")
+            if (out / "style_dictionary.json").is_file()
+            else None,
+            "template_assignments_json": str(out / "template_assignments.json")
+            if (out / "template_assignments.json").is_file()
+            else None,
+            "verification_json": str(out / "verification.json") if (out / "verification.json").is_file() else None,
+            "solver_trace_jsonl": str(out / "solver_trace.jsonl") if (out / "solver_trace.jsonl").is_file() else None,
+            "feedback_trace_jsonl": str(out / "feedback_trace.jsonl")
+            if (out / "feedback_trace.jsonl").is_file()
+            else None,
             "whole_book_total_pages": hier_res.whole_book_total_pages,
             "whole_book_pages_scanned": hier_res.whole_book_pages_scanned,
             "spec_cache_hit": hier_res.spec_cache_hit,
+            "theme_manifest_sha256": hier_res.theme_manifest_sha256,
             "tables_subinspected": hier_res.tables_subinspected,
             "pages": hier_res.pages,
             "chars_extracted": chars_extracted,
             "image_xobjects": hier_res.total_image_xobjects,
             "mean_cjk_recall": hier_res.mean_cjk_recall,
             "final_overflow_pages": hier_res.overflow_pages,
+            "layout_review_pages": hier_res.layout_review_pages,
             "total_collisions": hier_res.total_collisions,
             "total_style_violations_stripped": hier_res.total_style_violations_stripped,
             "trace_path": hier_res.trace_path,
@@ -309,7 +393,9 @@ def run_v2_book_pipeline(
             "diff_images": fac_res.diff_images,
         }
 
+    finish_stage("reconstruction_and_verification")
     summary: dict[str, Any] = {
+        "stage_seconds": stage_seconds,
         "schema_version": "6.0",
         "engine": eng,
         "source_pdf": str(src),

@@ -233,3 +233,68 @@ def test_v2_pipeline_accepts_only_hierarchy_and_facsimile(tmp_path: Path) -> Non
 
     with pytest.raises(RuntimeError, match="requires a configured multimodal VLM"):
         run_v2_book_pipeline(dummy_pdf, tmp_path / "out", engine="hierarchy", vlm_config=None)
+
+
+def test_recompose_from_scan_then_patch_only_selected_block(tmp_path, monkeypatch):
+    import json
+
+    from bookrecon.harness import hierarchical_vlm as engine
+    from bookrecon.harness.theme_cache import publish_theme, theme_directory
+
+    prog, tmpl = _minimal_program_and_template()
+    prog.content["pages"][0]["lines"] = [
+        {"text": "First", "source_bbox_bp": [63.0, 60.0, 120.0, 72.0]},
+        {"text": "Right", "source_bbox_bp": [63.0, 80.0, 120.0, 92.0]},
+    ]
+    cfg = engine.VLMConfig(model="synthetic")
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    spec = BookHierarchySpec()
+    (seed / "hierarchy_spec.json").write_text(spec.model_dump_json())
+    (seed / "font_palette.json").write_text(engine.InferredFontPalette().model_dump_json())
+    theme = compile_book_theme_typst(spec, build_typst_palette(tmpl), tmpl, prog, use_mitex=False)
+    (seed / "book_theme.typ").write_text(theme)
+    cache = tmp_path / "cache"
+    publish_theme(
+        seed, theme_directory(cache, prog.source_sha256, cfg.model, False), prog.source_sha256
+    )
+    monkeypatch.setattr(engine, "mitex_available", lambda: False)
+    monkeypatch.setattr(engine, "run_doclayout_bp", lambda *a, **kw: [])
+    monkeypatch.setattr(engine, "discover_multiscript_catalog", lambda: None)
+    monkeypatch.setattr(engine, "_merge_inferred_fonts_into_palette", lambda base, *args: base)
+    manifest = engine.file_hash(
+        theme_directory(cache, prog.source_sha256, cfg.model, False) / "manifest.json"
+    )
+    responses = iter(
+        [None, "@@paragraph\nFirst\n@@paragraph\nWrong", "@@B2 paragraph\nRight", "NO DEFECTS"]
+    )
+    prompts = []
+
+    def respond(prompt, images, *args, **kwargs):
+        assert images
+        prompts.append(prompt)
+        return next(responses)
+
+    monkeypatch.setattr(engine, "call_mllm_vision", respond)
+    run = tmp_path / "run"
+    res = engine.run_hierarchical_vlm_harness(
+        prog,
+        tmpl,
+        {1: np.full((690, 444), 255, dtype=np.uint8)},
+        run,
+        vlm_config=cfg,
+        max_rounds=4,
+        book_spec_cache=cache,
+        ppi=72,
+        frozen_manifest=manifest,
+    )
+    assert res.theme_manifest_sha256 == manifest
+    assert (run / "book_theme.typ").read_text() == theme
+    assert res.spec_cache_hit and len(prompts) == 4
+    assert prompts[0] == prompts[1] and "@@B2 paragraph" in prompts[2]
+    assert "Right" in prompts[3] and "Wrong" not in prompts[3]
+    assert res.page_telemetry[0].visual_verified
+    assert not res.page_telemetry[0].compiled_via_fallback
+    plan = json.loads((run / "plan-p0001.json").read_text())
+    assert [b["text"] for b in plan["blocks"]] == ["First", "Right"]
+    assert (run / "book_theme.typ").read_text() == theme
