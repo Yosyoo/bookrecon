@@ -233,6 +233,30 @@ def _probe_footnote_marker_style(page_gray: np.ndarray) -> str:
     return "unknown"
 
 
+def _prose_extent(ink: np.ndarray, edge: int, line_height: float) -> tuple[int, int] | None:
+    """Measure complete prose runs beyond the central archetype window."""
+    _, width = ink.shape
+    interior = ink[:, edge:width - edge]
+    active = interior.sum(axis=1) >= max(3, int(0.005 * width))
+    edges = np.flatnonzero(np.diff(active, prepend=False, append=False))
+    rows = []
+    for start, end in edges.reshape(-1, 2):
+        if not 0.6 * line_height <= end - start <= 1.6 * line_height:
+            continue
+        xs = np.flatnonzero(interior[start:end].any(axis=0))
+        if xs.size and xs[-1] - xs[0] >= 0.45 * width:
+            rows.append((int(start), int(end)))
+    if len(rows) < 4:
+        return None
+    # Isolated running heads and folios do not share the prose rhythm.
+    steps = np.diff([start for start, _ in rows])
+    pitch = float(np.percentile(steps, 25))
+    pairs = np.flatnonzero((steps >= 0.75 * pitch) & (steps <= 1.25 * pitch))
+    if len(pairs) < 2 or not line_height <= pitch <= 3 * line_height:
+        return None
+    return rows[pairs[0]][0], rows[pairs[-1] + 1][1]
+
+
 def _analyze_single_page_profile(
     g: np.ndarray,
     pnum: int,
@@ -562,19 +586,26 @@ def _analyze_single_page_profile(
             lm = float(np.percentile([lb[2] for lb in wide_lbs], 10)) / float(sw)
             rm = (float(sw) - float(np.percentile([lb[3] for lb in wide_lbs], 90))) / float(sw)
             bm = (float(sh) - float(by0 + max(lb[1] for lb in line_bands))) / float(sh)
+            height = float(np.median([end - start for start, end, _, _ in wide_lbs]))
+            extent = _prose_extent(ink, ex, height)
+            if extent is not None:
+                top_body_y_frac = min(top_body_y_frac, extent[0] / sh)
+                bm = min(bm, 1 - extent[1] / sh)
+                # A rule-free candidate starting on the first regular prose row
+                # is the body itself, even when it enters the header search zone.
+                if has_header and hdr_rule_style == "none" and abs(hy0 + h_start - extent[0]) < height / 2:
+                    has_header = False
+                    hdr_align = None
             if 0.04 <= lm <= 0.28 and 0.04 <= rm <= 0.28:
                 left_m_frac = round(lm, 4)
                 right_m_frac = round(rm, 4)
             if 0.05 <= bm <= 0.26:
                 bot_m_frac = round(bm, 4)
 
-    # Opener score: large top drop (> 17% of page) or headerless non-blank page with substantial text
+    # Missing running heads alone are common on ordinary prose pages.
     opener_score = 0.0
-    if ink_ratio >= 0.025 and len(line_bands) >= 4:
-        if top_body_y_frac >= 0.185:
-            opener_score += 1.0
-        if not has_header:
-            opener_score += 0.85
+    if ink_ratio >= 0.025 and len(line_bands) >= 4 and top_body_y_frac >= 0.185:
+        opener_score = 1.0 if has_header else 1.85
 
     # Indented quote score: >=4 consecutive text lines whose x0 is noticeably right of body's left margin
     indent_quote_score = 0.0
@@ -828,7 +859,11 @@ def scan_whole_book_census(
         roles[best.page_number] = role_name
 
     # Slot 1 & 2: Cleanest PRINTED ODD and PRINTED EVEN body pages (guaranteed mirror pair!)
-    body_cands = [p for p in non_blank if p.has_header and p.table_score < 0.8 and p.opener_score < 0.85]
+    body_cands = [
+        p for p in non_blank
+        if (p.has_header or p.left_margin_frac is not None)
+        and p.table_score < 0.8 and p.opener_score < 0.85
+    ]
     _pick_best(
         [p for p in body_cands if p.printed_is_odd],
         lambda p: (p.footnote_score > 0, -abs(p.ink_ratio - 0.11), p.math_score),

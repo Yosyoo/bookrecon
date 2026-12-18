@@ -170,13 +170,24 @@ def _extract_ocr_boxes(work_gray: np.ndarray) -> list[RawLineBox]:
     rgb = cv2.cvtColor(work_gray, cv2.COLOR_GRAY2BGR)
     res = engine(rgb, return_word_box=True)
     word_results = getattr(res, "word_results", None)
-    if not word_results:
-        return []
-
+    # RapidOCR can return raw decoder metadata for a whole batch when
+    # any row lacks word alignment. Preserve line text and its measured box.
+    texts = getattr(res, "txts", None)
+    boxes = getattr(res, "boxes", None)
+    scores = getattr(res, "scores", None)
+    rows = word_results or ()
     raw_lines: list[RawLineBox] = []
-    for line_words in word_results:
-        if not line_words:
-            continue
+    for idx in range(max(len(rows), len(texts) if texts is not None else 0)):
+        line_words = rows[idx] if idx < len(rows) else None
+        if not isinstance(line_words, (list, tuple)) or not line_words or not all(
+            isinstance(w, (list, tuple)) and len(w) == 3 and isinstance(w[0], str)
+            and isinstance(w[1], (float, int, np.number)) and np.shape(w[2]) == (4, 2)
+            for w in line_words
+        ):
+            if texts is None or boxes is None or idx >= min(len(texts), len(boxes)) or not texts[idx]:
+                continue
+            score = scores[idx] if scores is not None and idx < len(scores) else 0.0
+            line_words = [(texts[idx], score, boxes[idx])]
         slots: list[WordSlot] = []
         for ch, conf, poly in line_words:
             s_ch = str(ch)
@@ -1744,7 +1755,6 @@ def decode_page_array(
                 nontext_out.append(rec_nt.model_dump())
             else:
                 # Figure caption: short line immediately below the figure overlapping horizontally
-                # (handles side-by-side figures like 图1-3 & 图1-4 cleanly via horizontal overlap!)
                 best_cap: DecodedLine | None = None
                 best_gap = float("inf")
                 cap_bbox_fig: tuple[float, float, float, float] | None = None
@@ -1763,8 +1773,7 @@ def decode_page_array(
                         best_gap = gap_below
                         best_cap = ln
                     elif best_cap is None and lx0 < rx0_bp - 2.0 * body_pt:
-                        # Wrap-figure case: left-column prose line (e.g. `例 10).`) shared a baseline
-                        # with the right-side figure caption (`图 2-3`)! Detach the trailing caption cleanly.
+                        # Detach a trailing caption when adjacent prose shares its baseline.
                         m_tail = re_fig_cap_tail.search(ln.text.strip())
                         if m_tail and m_tail.start() >= 2:
                             cap_text = m_tail.group(1).strip()
@@ -1964,15 +1973,12 @@ def decode_book_to_program(
         if cand_vl.available:
             vl_runner = cand_vl
 
-    wanted = set(page_numbers) if page_numbers is not None else None
     decoded_pages: list[DecodedPage] = []
     all_reviews: list[ReviewItem] = []
 
-    for pnum, gray, _pw, _ph in iter_native_pages(path):
-        if wanted is not None and pnum not in wanted:
-            continue
-        if max_pages is not None and len(decoded_pages) >= max_pages:
-            break
+    for pnum, gray, _pw, _ph in iter_native_pages(
+        path, page_numbers=page_numbers, max_pages=max_pages
+    ):
         dp = decode_page_array(
             gray,
             page_number=pnum,

@@ -25,6 +25,7 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from ..config import VLMConfig
+from ..typst_engine.literals import escape_plain_segment
 from ..vlm_client import call_mllm_vision, vlm_is_configured
 
 
@@ -154,12 +155,6 @@ def repair_table_grid_deterministic(spec: StructuredTableSpec) -> StructuredTabl
     return spec.model_copy(update={"n_cols": n_cols, "n_header_rows": n_hdr, "rows": fixed_rows})
 
 
-def _escape_plain_segment(t: str) -> str:
-    for ch in ("\\", "#", "$", "*", "_", "[", "]", "<", ">", "@", "~", "`"):
-        t = t.replace(ch, f"\\{ch}")
-    return t
-
-
 def _escape_typst_cell_text(s: str, *, use_mitex: bool = False) -> str:
     """Escape plain text cleanly for Typst content `[...]` inside a table cell.
 
@@ -174,15 +169,15 @@ def _escape_typst_cell_text(s: str, *, use_mitex: bool = False) -> str:
         last = 0
         for m in re.finditer(r"\$([^$\n]+?)\$", t):
             if m.start() > last:
-                parts.append(_escape_plain_segment(t[last : m.start()]))
+                parts.append(escape_plain_segment(t[last : m.start()]))
             latex_inner = m.group(1).strip()
             if latex_inner:
                 parts.append(f'#mi("{_escape_typst_string(latex_inner)}")')
             last = m.end()
         if last < len(t):
-            parts.append(_escape_plain_segment(t[last:]))
+            parts.append(escape_plain_segment(t[last:]))
         return "".join(parts)
-    return _escape_plain_segment(t)
+    return escape_plain_segment(t)
 
 
 def _escape_typst_string(s: str) -> str:

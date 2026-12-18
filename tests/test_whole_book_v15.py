@@ -294,8 +294,18 @@ def test_book_spec_cache_roundtrip(tmp_path: Path) -> None:
         period_char="．",
         header=HeaderMasterSpec(rule_style="flanking_short", odd_align="right", even_align="left"),
     )
-    (cache_dir / "hierarchy_spec.json").write_text(locked.model_dump_json(indent=2), encoding="utf-8")
-    (cache_dir / "font_palette.json").write_text(InferredFontPalette().model_dump_json(indent=2), encoding="utf-8")
+    from bookrecon.harness.hierarchical_vlm import compile_book_theme_typst
+    from bookrecon.harness.theme_cache import publish_theme, theme_directory
+    from bookrecon.typst_engine.compiler import mitex_available
+    from bookrecon.typst_engine.palette import build_typst_palette
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "hierarchy_spec.json").write_text(locked.model_dump_json(indent=2), encoding="utf-8")
+    (seed / "font_palette.json").write_text(InferredFontPalette().model_dump_json(indent=2), encoding="utf-8")
+    theme = compile_book_theme_typst(locked, build_typst_palette(tmpl), tmpl, prog, use_mitex=mitex_available())
+    (seed / "book_theme.typ").write_text(theme, encoding="utf-8")
+    publish_theme(seed, theme_directory(cache_dir, prog.source_sha256, cfg.model, mitex_available()), prog.source_sha256)
 
     # Calling run_hierarchical_vlm_harness with offline VLMConfig hits cache on Stage 0/1
     # (0 pages composed when VLM is unconfigured; compile may raise RuntimeError on empty book)
@@ -1355,3 +1365,60 @@ def test_v16_table_pixel_font_size_measurement() -> None:
 
 
 
+
+
+def test_leaders_and_literal_listings(tmp_path: Path) -> None:
+    from bookrecon.harness.hierarchical_vlm import enforce_page_hierarchy_constraints
+    from bookrecon.harness.page_plan import PagePlan, unwrap_plan_response
+
+    prog, tmpl = _make_minimal_book_context()
+    pal = build_typst_palette(tmpl)
+    theme = compile_book_theme_typst(BookHierarchySpec(), pal, tmpl, prog, use_mitex=False)
+    rows = [f"#leader-row(indent: {i % 3}em)[Test][{i}]" for i in range(12)]
+    plain = PagePlan.compose("@@rich\n" + "\n".join(rows), {}).compile()
+    with_breaks = PagePlan.compose("@@rich\n" + (" " + chr(92) + "\n").join(rows), {}).compile()
+    assert plain == with_breaks
+    listing = '@@rich\n```text\n<item>\n#pagebreak()\n```\n@@paragraph\nAfter'
+    raw = PagePlan.compose(unwrap_plan_response(listing), {}).compile()
+    assert "#pagebreak()" not in raw
+    cleaned, _, err = enforce_page_hierarchy_constraints(plain + "\n\n" + raw, period_char="。")
+    assert err is None
+    result = compile_book_typst(theme + "\n" + cleaned, pal, tmp_path, ppi=72)
+    with pdfplumber.open(result.pdf_path) as pdf:
+        assert len(pdf.pages) == 1
+        text = pdf.pages[0].extract_text()
+        assert "<item>" in text and "#pagebreak()" in text and "After" in text
+        tops = [c["top"] for c in pdf.pages[0].chars if c["text"] == "T"]
+        assert len(tops) == len(rows)
+        assert max(np.diff(tops)) <= tmpl.body_leading_pt * 1.1
+    with pytest.raises(ValueError, match="Malformed code fence"):
+        unwrap_plan_response(listing.replace("\n```\n", "\n"))
+
+
+def test_empty_rich_page_preserves_physical_page(tmp_path: Path) -> None:
+    from bookrecon.harness.hierarchical_vlm import _scoped_page, enforce_page_hierarchy_constraints
+    from bookrecon.harness.page_plan import PagePlan
+
+    prog, tmpl = _make_minimal_book_context()
+    pal = build_typst_palette(tmpl)
+    theme = compile_book_theme_typst(BookHierarchySpec(), pal, tmpl, prog, use_mitex=False)
+    plan = PagePlan.compose("@@rich\nDescription", {}).patch("@@B1 rich\n#box[]")
+    clean, _, error = enforce_page_hierarchy_constraints(plan.compile(), period_char="。")
+    assert error is None
+    body = "\n#pagebreak(weak: true)\n".join(
+        _scoped_page(i, "", text) for i, text in enumerate(["A", clean, "B"], 1)
+    )
+    result = compile_book_typst(theme + "\n" + body, pal, tmp_path, ppi=72)
+    with pdfplumber.open(result.pdf_path) as pdf:
+        assert len(pdf.pages) == 3
+        assert not pdf.pages[1].chars
+
+
+def test_operators_alone_do_not_require_math_typesetting() -> None:
+    from bookrecon.harness.hierarchical_vlm import _has_formula_evidence
+
+    for text in ('<tag x="a" y="b">', "if a==b", "https://host/?x=3&y=1", "p -> q -> r"):
+        assert not _has_formula_evidence({"text": text})
+    assert _has_formula_evidence({"text": "x=y", "is_formula": True})
+    assert _has_formula_evidence({"text": r"\frac{a}{b}"})
+    assert _has_formula_evidence({"text": "$a=b$"})

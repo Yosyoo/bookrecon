@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>BookRecon · 重建工作台</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <strong
+        ><svg width="35" height="36" viewBox="0 0 36 36" fill="#325aff">
+          <path d="M1 7 15 12V33L1 28Z" />
+          <path d="M18 11 33 5V26L18 33Z" />
+          <path d="M5 2 16 6 27 2V5L16 9 5 5Z" opacity=".55" /></svg
+        >BookRecon</strong
+      >
+      <nav>
+        <button id="work" class="active" data-icon="layout">工作台</button
+        ><button id="history" data-icon="history">运行记录</button>
+      </nav>
+      <span id="health">本地服务在线</span
+      ><button id="models" data-icon="settings" title="模型与 API 设置">
+        <span>模型设置</span></button
+      ><button id="help" data-icon="help" title="使用说明"></button>
+    </header>
+    <main>
+      <aside>
+        <div class="options">
+          <h2>源文件</h2>
+          <button id="book">
+            <span class="pdf">PDF</span
+            ><span class="meta"
+              ><b id="title">选择 PDF</b
+              ><small id="info">从本地书库选择</small></span
+            ><i data-icon="down"></i>
+          </button>
+          <input type="file" id="picker" accept=".pdf" hidden />
+          <button id="upload" data-icon="upload">导入 PDF</button>
+          <section id="modes">
+            <h2>运行模式</h2>
+            <label
+              ><input type="radio" name="mode" value="hierarchy" checked /><i
+                data-icon="spark"
+              ></i
+              ><span>多模态重建<small>层级反演与视觉反馈</small></span
+              ><em id="api">需 API</em></label
+            >
+            <label
+              ><input type="radio" name="mode" value="census" /><i
+                data-icon="scan"
+              ></i
+              ><span>版式普查<small>分析全书结构与代表页</small></span></label
+            >
+          </section>
+          <section id="range">
+            <h2>处理页码<button id="current">使用当前页</button></h2>
+            <div class="line">
+              <input
+                id="first"
+                type="number"
+                min="1"
+                aria-label="起始页"
+              /><span>至</span
+              ><input id="last" type="number" min="1" aria-label="结束页" />
+            </div>
+            <details>
+              <summary data-icon="settings">
+                高级设置<i data-icon="down"></i>
+              </summary>
+              <label
+                >分辨率<select id="dpi">
+                  <option>144</option>
+                  <option>200</option>
+                  <option>300</option>
+                </select>
+                DPI</label
+              >
+              <label id="feedback"
+                >反馈轮数<select id="rounds">
+                  <option>2</option>
+                  <option selected>3</option>
+                  <option>4</option>
+                  <option>5</option>
+                </select></label
+              >
+            </details>
+          </section>
+        </div>
+        <footer>
+          <div id="note" role="status"></div>
+          <button id="run" data-icon="play">开始重建</button>
+        </footer>
+      </aside>
+      <article id="viewer">
+        <div class="toolbar">
+          <b data-icon="book">原稿预览</b>
+          <div>
+            <button id="minus" data-icon="minus" title="缩小"></button
+            ><button id="zoom" title="恢复适应页面">100%</button
+            ><button id="plus" data-icon="plus" title="放大"></button>
+            <button id="fit" data-icon="fit" title="适应页面"></button
+            ><button
+              id="expand"
+              data-icon="expand"
+              title="切换专注预览"
+            ></button>
+          </div>
+        </div>
+        <div id="canvas">
+          <img id="page" alt="扫描原稿" hidden />
+          <p id="empty">请导入 PDF</p>
+        </div>
+        <div id="pager">
+          <button id="prev" data-icon="left" title="上一页"></button>
+          <input id="num" aria-label="预览页码" inputmode="numeric" /><span
+            >/</span
+          ><span id="total"></span>
+          <button id="next" data-icon="right" title="下一页"></button>
+        </div>
+      </article>
+    </main>
+    <dialog id="popup">
+      <form method="dialog">
+        <h2 id="heading"></h2>
+        <button data-icon="close" title="关闭"></button>
+      </form>
+      <div id="body"></div>
+    </dialog>
+    <dialog id="models-dialog" aria-labelledby="models-heading">
+      <div class="models-header">
+        <h2 id="models-heading">模型与 API 设置</h2>
+        <button
+          type="button"
+          id="models-close"
+          data-icon="close"
+          title="关闭"
+        ></button>
+      </div>
+      <form id="models-form" autocomplete="off">
+        <div class="models-toolbar">
+          <b>多模态重建服务</b>
+          <button type="button" id="models-preset">使用原 DeepSeek 配置</button>
+        </div>
+        <label for="model-url">API 地址</label>
+        <input
+          id="model-url"
+          type="url"
+          required
+          maxlength="500"
+          spellcheck="false"
+        />
+        <label for="model-name">模型名称</label>
+        <input
+          id="model-name"
+          type="text"
+          required
+          maxlength="200"
+          spellcheck="false"
+        />
+        <label for="model-key">API Key</label>
+        <input
+          id="model-key"
+          type="password"
+          maxlength="1000"
+          autocomplete="new-password"
+        />
+        <small id="model-key-note"></small>
+        <p id="model-message" role="status"></p>
+        <div class="models-actions">
+          <button type="button" id="models-test">测试连接</button>
+          <button type="submit" id="models-save">应用配置</button>
+        </div>
+      </form>
+      <div class="local-models">
+        <h3>本地模型权重</h3>
+        <ul id="local-model-list"></ul>
+      </div>
+    </dialog>
+  </body>
+</html>

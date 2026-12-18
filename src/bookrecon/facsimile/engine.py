@@ -369,19 +369,6 @@ def _safe_compile_facsimile_page(
         return res, page_typ
 
 
-def _set_body_glyph_stroke(page_dict: dict[str, Any], body_font_ids: set[str], stroke_pt: float) -> dict[str, Any]:
-    """Return a shallow-copied display-list page with updated `stroke_width` on non-bold body glyph buckets."""
-    new_items: list[dict[str, Any]] = []
-    for it in page_dict.get("items", []):
-        if it.get("type") == "glyphs" and it.get("font_id") in body_font_ids and float(it.get("stroke_width", 0.0)) < 0.17:
-            c = dict(it)
-            c["stroke_width"] = round(stroke_pt, 3)
-            new_items.append(c)
-        else:
-            new_items.append(it)
-    return {**page_dict, "items": new_items}
-
-
 def _save_compare_and_diff(
     out: Path,
     pnum: int,

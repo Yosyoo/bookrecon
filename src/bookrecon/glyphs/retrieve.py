@@ -320,6 +320,11 @@ def _select_eval_chars(atlas: GlyphAtlas, max_chars: int = 36) -> list[str]:
     return [t[2] for t in cands[:max_chars]]
 
 
+def has_font_evidence(atlas: GlyphAtlas) -> bool:
+    """A ranking requires at least three usable ideographs in every candidate."""
+    return len(_select_eval_chars(atlas, max_chars=3)) >= 3
+
+
 def _font_weight_class(font: CandidateFont) -> str:
     """Classify a font's intrinsic OpenType weight from its metadata (`light` / `regular` / `medium` / `bold`)."""
     label = f"{font.family} {font.subfamily} {font.postscript_name}".lower()

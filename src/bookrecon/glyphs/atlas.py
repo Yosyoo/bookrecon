@@ -180,7 +180,6 @@ def harvest_char_instances(
     canvas = max(25, canvas)
 
     engine = _get_rapidocr_engine()
-    wanted = set(page_numbers) if page_numbers is not None else None
     instances: dict[str, list[RawCharInstance]] = defaultdict(list)
     pages_done = 0
 
@@ -189,12 +188,9 @@ def harvest_char_instances(
     min_box_h = 0.65 * body_pitch_px
     max_box_h = 1.60 * body_pitch_px
 
-    for pnum, gray, _pw, _ph in iter_native_pages(pdf_path):
-        if wanted is not None and pnum not in wanted:
-            continue
-        if pages_done >= max_pages:
-            break
-
+    for pnum, gray, _pw, _ph in iter_native_pages(
+        pdf_path, page_numbers=page_numbers, max_pages=max_pages
+    ):
         work = _rotate_gray(gray, _estimate_skew_deg(gray)) if deskew else gray
         # Local paper/ink tone normalization
         paper = float(np.percentile(work, 92))

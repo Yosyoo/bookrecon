@@ -196,8 +196,17 @@ def _consensus_cluster_headers(raw_by_page: dict[int, str]) -> tuple[dict[int, s
         placed = False
         for cl in clusters:
             rep = cl[0][1]
-            max_d = max(2, int(0.18 * max(len(rep), len(txt))))
-            if _edit_distance(rep, txt) <= max_d:
+            max_len = max(len(rep), len(txt))
+            if max_len <= 4:
+                max_d = 0
+            elif max_len == 5:
+                max_d = 1
+            else:
+                max_d = max(2, int(0.18 * max_len))
+            shared = sum(min(rep.count(c), txt.count(c)) for c in set(rep))
+            if _edit_distance(rep, txt) <= max_d and (
+                max_d == 0 or shared >= max(2, math.ceil(0.5 * max_len))
+            ):
                 cl.append((pnum, txt))
                 placed = True
                 break
@@ -208,6 +217,10 @@ def _consensus_cluster_headers(raw_by_page: dict[int, str]) -> tuple[dict[int, s
     dominant_title: str | None = None
     best_cluster_size = 0
     for cl in clusters:
+        # Require actual cross-page consensus (>= 2 pages) before locking a running header;
+        # a single-page top line (e.g. a top-of-page paragraph_title) must never be locked!
+        if len(cl) < 2:
+            continue
         counts = Counter(t for _, t in cl)
         # Prefer modal string; when strings differ only by internal spacing, preserve spaced form
         med_len = float(np.median([len(t) for _, t in cl]))
@@ -290,14 +303,32 @@ def extract_book_header_master_assets(
             ht_y0 = float(ht["bbox_bp"][1]) - 3.0 if ht is not None else 0.0
             ht_y1 = float(ht["bbox_bp"][3]) + 3.0 if ht is not None else 0.095 * ph
             cand_lines: list[tuple[float, str]] = []
+            title_boxes = [
+                b["bbox_bp"]
+                for b in lboxes
+                if b.get("bbox_bp")
+                and len(b["bbox_bp"]) == 4
+                and str(b.get("role") or b.get("label") or "") in ("title", "doc_title", "paragraph_title")
+            ]
             for ln in pg.get("lines", []) or []:
                 sb = ln.get("source_bbox_bp")
                 t = str(ln.get("text", "")).strip()
                 if not t or not sb or len(sb) != 4:
                     continue
+                if str(ln.get("style_id") or "") in ("heading", "h1", "h2", "h3") or str(
+                    ln.get("layout_label") or ""
+                ) in ("title", "doc_title", "paragraph_title"):
+                    continue
                 lx0, ly0, lx1, ly1 = (float(v) for v in sb)
                 l_mid_y = 0.5 * (ly0 + ly1)
                 if l_mid_y < ht_y0 or l_mid_y > ht_y1:
+                    continue
+                if any(
+                    max(0.0, min(lx1, float(tb[2])) - max(lx0, float(tb[0])))
+                    * max(0.0, min(ly1, float(tb[3])) - max(ly0, float(tb[1])))
+                    >= 0.4 * max(1.0, (lx1 - lx0) * (ly1 - ly0))
+                    for tb in title_boxes
+                ):
                     continue
                 if hi is not None and lx0 < float(hi["bbox_bp"][2]) - 2.0 and lx1 > float(hi["bbox_bp"][0]) + 2.0:
                     continue

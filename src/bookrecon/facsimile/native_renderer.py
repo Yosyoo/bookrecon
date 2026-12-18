@@ -44,6 +44,7 @@ from ..glyphs.retrieve import CandidateFont, discover_cjk_fonts
 from ..models import FontSpec
 from ..native_pdf import emit_native_pdf
 from ..native_text import NativeTextError, ShapedGlyph, shape_text
+from ..pdf_inspection import count_pdf_image_xobjects as count_pdf_image_xobjects  # noqa: PLC0414  # compatibility export
 from ..typst_engine.math_conv import latex_math_to_typst
 from .abs_font import (
     _collect_distinct_cjk_states,
@@ -1741,18 +1742,6 @@ def render_pdf_pages_to_png(pdf_path: str | Path, out_dir: Path, ppi: float = 14
     finally:
         doc.close()
     return png_paths
-
-
-def count_pdf_image_xobjects(pdf_path: str | Path) -> int:
-    """Count total raster Image XObjects embedded across all pages of `pdf_path`."""
-    rdr = PdfReader(str(pdf_path))
-    total = 0
-    for pg in rdr.pages:
-        try:
-            total += len(list(pg.images))
-        except Exception:  # noqa: BLE001, S110
-            pass
-    return total
 
 
 def emit_and_render_native_pdf(

@@ -18,6 +18,19 @@ import json
 from typing import Any
 
 
+def build_hierarchy_priors_prompt(level_ids: list[str]) -> str:
+    return (
+        "You are a book typography expert. The image shows real scanned line samples for each "
+        f"discovered typographic level of a scanned book: {level_ids}.\n"
+        "For EACH level_id, classify its primary CJK typeface class into ONE of:\n"
+        '  "songti" (serif/Ming, thin horizontal + thick vertical strokes with triangular serifs),\n'
+        '  "heiti" (sans-serif/Gothic, uniform strokes without serifs),\n'
+        '  "kaiti" (regular calligraphic script),\n'
+        '  "fangsong" (slanted thin-stroke imitation Song).\n'
+        "Return ONLY a valid JSON object mapping each level_id to one of those 4 strings."
+    )
+
+
 def build_theme_api_doc(
     *,
     include_blockquote: bool = True,
@@ -34,10 +47,10 @@ def build_theme_api_doc(
     )
     mitex_section = (
         "4. Math Essentials — DEFAULT PRIMARY CHANNEL: Native LaTeX via MiTeX (ZERO translation drift!):\n"
-        "   - ALWAYS write inline math as `#mi(`...`)` and centered display equations as `#mitex(`...`)` using standard LaTeX "
+        "   - In markup roles only, write inline math as `#mi(`...`)` and centered display equations as `#mitex(`...`)` using standard LaTeX "
         "(use RAW BACKTICKS `` `...` `` so backslashes like `\\frac`, `\\sqrt[3]{...}`, `\\int_a^b`, `\\begin{cases}...\\end{cases}`, "
         "`\\begin{aligned}...\\end{aligned}`, `\\\\`, `\\mathbf{Q}`, `\\widehat{AB}` work verbatim with ZERO escaping!).\n"
-        "   - Copy verified `PP-FormulaNet+` LaTeX drafts straight into `#mitex(`...`)` (or `#eq-tag(tag: [(<Tag>)])[#mitex(`...`)]` when numbered).\n"
+        "   - Use raw LaTeX alone in equation blocks. In markup roles put verified LaTeX drafts into `#mitex(`...`)` (or `#eq-tag(tag: [(<Tag>)])[#mitex(`...`)]` when numbered).\n"
         "   - Never split a math expression across two separate macro calls; escape literal leading `*` only if printed on scan (`\\*`).\n"
         if use_mitex
         else "4. Math Essentials (Typst 0.15 Offline Fallback):\n"
@@ -58,9 +71,9 @@ def build_theme_api_doc(
         "(Per-page `#set page/par/text`, `#pagebreak`, and negative `#v(-...)` are forbidden; "
         "safe local layout primitives `grid`, `columns`, `pad`, `block`, `table`, `strong`, `emph` are allowed.)\n\n"
         "1. Page Master Slots (place at the very top of the page, never inside body flow):\n"
-        "   - `#header-slot[#page-header([<Running Header>], folio: [<N>], is_odd: IS_ODD_PAGE)]` "
-        "(omit `folio:` when folios sit in the footer; omit `#header-slot` on headerless openers)\n"
-        "   - `#footer-slot[#page-footer([<N>], is_odd: IS_ODD_PAGE)]` "
+        "   - `#page-header([<Running Header>], folio: [<N>], is_odd: IS_ODD_PAGE)` "
+        "(omit `folio:` when folios sit in the footer; omit the header block on headerless openers)\n"
+        "   - `#page-footer([<N>], is_odd: IS_ODD_PAGE)` "
         "(pass only the printed page number digits, preserving any leading zeros; omit decorations)\n\n"
         "2. Book-Wide Locked Hierarchy Macros:\n"
         "   - `#h1(align: center | left)[<Chapter / Major Title>]`\n"
@@ -88,17 +101,14 @@ def build_theme_api_doc(
         "   - `#hanging(indent: 2em, size: none)[<Item>]` — Universal hanging-indent block (first line flush-left, "
         "wrapped continuation lines indented by `indent`; ideal for bibliographies, references, glossary entries)\n"
         "   - `#leader-row(indent: 0em, fill: \".\", size: none, bold: false, font-role: \"body\")[<Left>][<Right>]` — "
-        "Universal left + flexible dot/gap leader + right-aligned row (ideal for TOC entries or tabular lists)\n"
+        "One complete row per line. Never add a hard break after a leader row.\n"
         "   - `#eq-tag(tag: [(<Tag>)])[#mitex(`...`)]` — Centered display equation with same-line flush-right tag\n"
         "   - `#wrap-box(side: left|right, width: <pct>, note: [...], beside: [...], below: [...])` — "
         "Boxed sidebar with text flowing beside it and wrapping full-width underneath\n"
-        "   - `#side-figure(side: left|right, width: <bw>pt, fig: \"assets/<file>\", caption: [...], below: [...])[<Beside prose>]` — "
-        "Side-by-side text and vector figure using exact manifest physical width\n"
-        "   - `#figure-row(items: ((fig: \"assets/<f1>\", width: <w1>pt, caption: [...]), ...))` — "
-        "Horizontal row of 2–3 figures (stack two 2-item rows for a 2x2 grid)\n"
-        "   - `#block-figure(fig: \"assets/<file>\", width: <bw>pt, caption: [...], note: [...])` — "
-        "Centered standalone figure with exact manifest width and optional source note\n"
-        "   - `#two-col[...][...]` | `#three-col[...][...][...]` | `#multi-col(cols: 2)[...]`\n\n"
+        "   - `#two-col[...][...]` | `#three-col[...][...][...]` | `#multi-col(cols: 2)[...]`\n"
+        "   - `#code-block(\"...\", lang: \"\")` — Monospace indentation-preserving literal source listing\n"
+        "   - `#anchored-zone(zone: \"top\"|\"upper_center\"|\"center\"|\"lower_center\"|\"bottom\")[...]` — Anchored vertical publication group\n"
+        "   - `#blank-page()` — Intentional blank page placeholder\n\n"
         f"{mitex_section}"
         f"{custom_block}"
     )
@@ -269,6 +279,219 @@ def build_stage1_hierarchy_prompt(
     )
 
 
+def plan_protocol(*, edits: bool, use_mitex: bool) -> str:
+    mode = (
+        "Return only replacements for defective blocks. Each marker is @@B<number> <role> [figure or region IDs]. "
+        "You may include an optional leading @@page-type <type> line to update page classification. "
+        "Existing R<id> region bindings on a patched block are preserved automatically on ordinary text edits; "
+        "specify a new R<id> to rebind, or add `unbind` on the marker line to explicitly clear a region binding. "
+        "To remove a fabricated header or footer slot, return @@B<number> delete with an empty body "
+        "(deletion is allowed ONLY for header or footer slots, never body blocks). "
+        "Reuse a target ID for multiple consecutive replacements to split a block. Omitted blocks stay unchanged. "
+        "Keep a block's other formulas and text intact. For one MiTeX formula change alone, "
+        "return marker @@B<number>.M<number> latex and raw replacement LaTeX on the next line. "
+        "Count mi and mitex calls together from one within that block."
+        if edits else
+        "Return ordered blocks. You may start with an optional @@page-type <body|frontmatter|title|copyright|colophon|toc|index|backmatter|blank|code|other> line. "
+        "Begin EACH block with its own marker line @@<role> [figure or region IDs]."
+    )
+    math = " equation = raw display LaTeX without delimiters." if use_mitex else ""
+    return (
+        f"{mode} Do not fence the reply. Markers use lowercase roles. Body follows on subsequent lines. "
+        "For printed source code, use a dedicated @@code block (preserving exact indentation; special characters are escaped automatically). "
+        "Keep screenshots as figure references. "
+        "Never typeset commentary about the scan. If no printable content exists, "
+        "use a single @@blank block (or a single rich block containing only #box[]) to preserve the empty page. "
+        "For title/copyright/cover pages with vertically anchored publication groups, you may use @@anchored-top, @@anchored-upper, @@anchored-center, @@anchored-lower, and @@anchored-bottom. "
+        "If correcting a fabricated description on an empty page, replace its body with #box[]. "
+        "Roles paragraph, heading, table, rich contain constrained Typst markup. "
+        "Use exercise for compact problem or answer groups. Use columns for two or three parallel items "
+        "separated by a line containing only ||. Keep each column complete, including headings, notes and lists. "
+        "Choose columns even for unequal widths; the compiler measures tracks. Never mix adjacent OCR streams. "
+        "Use kv for borderless multi-column key-value or metadata rows (each line `Key :: Value`, or `Col1 || Col2`, "
+        "or `K1 :: V1 || K2 :: V2`) instead of fabricating bordered tables. "
+        "Roles header and footer contain only the inner page-header or page-footer call without slot wrappers; "
+        "OMIT header and/or footer whenever the scan has no running header or no printed folio (never invent headers or page numbers)."
+        f"{math} Figure roles use space-separated F<id> manifest IDs on the marker line only. "
+        "Text roles (paragraph, heading, exercise, columns, kv, rich) may optionally reference ONE candidate region ID R<id> "
+        "from the manifest on the marker line to bind measured local frame width, left offset, font size, and line pitch "
+        "(contiguous blocks with the same R<id> reflow together); never write #text-region manually. "
+        "On headerless/footerless standalone pages (frontmatter, title, copyright, colophon, backmatter), "
+        "declare @@page-type and bind distinct text groups with R<id>; never write manual coordinates or vertical #v(...) spacing. "
+        "row groups horizontally adjacent figures, figure places a standalone figure, both with empty bodies. "
+        "Use every listed asset exactly once, including small symbols. Neighbour snippets are spatial hints only. "
+        "Check the scan for ownership. For a figure beside text, use side-left or side-right "
+        "(side names the figure), one F ID and only the text in its band. Start a new block where full width resumes. "
+        "Reserve figure for standalone assets. For a single continuous plain Chinese paragraph that wraps alongside "
+        "and then below an uncaptioned figure, use wrap-left or wrap-right with one F ID and the whole unbroken "
+        "paragraph, no markup. The typesetter computes the split. Keep independent side notes parallel to their prose "
+        "using columns or #wrap-box. Return to full width for the next band. "
+        "Never write figure paths, image calls, figure sizes or figure captions. The renderer binds figure geometry and captions. "
+        "Preserve parallel items as columns rather than variable horizontal spaces."
+    )
+
+
+def incomplete_plan_retry_prompt() -> str:
+    return (
+        "\nMost source text was absent. Compose the complete page again from the scan. "
+        "Check every region through the bottom of the page. Include all independent text groups, "
+        "even when they have different styles or reading directions. Do not return patch targets."
+    )
+
+
+def repair_plan_prompt(plan: str, error: str, *, use_mitex: bool) -> str:
+    return (f"Correct the reported syntax error without changing content or layout.\n{error}\n"
+            f"Current blocks:\n{plan}\n" + plan_protocol(edits=True,use_mitex=use_mitex))
+
+
+_FAILURE_GUIDANCE: dict[str, str] = {
+    "format_or_role": (
+        "Previous attempt was rejected for invalid protocol syntax or block role. "
+        "Emit raw marker lines starting with `@@<role>` (no outer fence, no raw `#image`/`#block-figure`/`#text-region` calls), "
+        "use only allowed lowercase roles (`header`, `footer`, `paragraph`, `heading`, `equation`, `exercise`, `columns`, `kv`, `row`, `figure`, `side-left`, `side-right`, `wrap-left`, `wrap-right`, `table`, `rich`), "
+        "and ensure `columns`/`kv`/`figure`/`row` bodies follow protocol."
+    ),
+    "invalid_reference": (
+        "Previous attempt was rejected for an invalid figure or region reference ID. "
+        "Use ONLY listed `F<id>` IDs on figure roles and at most ONE listed `R<id>` ID on text roles (or `unbind` on patch)."
+    ),
+    "duplicate_slot_or_figure": (
+        "Previous attempt was rejected for a duplicate figure reference or duplicate header/footer slot. "
+        "Reference each `F<id>` at most once and emit at most one `header` and one `footer` block."
+    ),
+    "invalid_patch_target": (
+        "Previous attempt was rejected for an invalid revision target or forbidden deletion. "
+        "On initial compose omit `B<n>` targets; on patch target ONLY valid `B<n>` / `B<n>.M<m>` IDs, "
+        "and use `delete` ONLY on `header` or `footer` slots."
+    ),
+    "compile_failed": (
+        "Previous attempt failed Typst compilation or theme constraint checks. "
+        "Avoid forbidden directives (`#set page/par/text`, `#import`, `#read`), keep math delimiters balanced, "
+        "and use only locked theme macros and valid raw LaTeX inside `#mi(...)`/`#mitex(...)`."
+    ),
+}
+
+
+def format_plan_failure_feedback(failure: Any | None) -> str:
+    """Format sanitized, actionable retry guidance from a typed `PlanFailureFeedback` (zero raw reply text)."""
+    if failure is None:
+        return ""
+    data = failure.model_dump() if hasattr(failure, "model_dump") else dict(failure)
+    cat = str(data.get("category") or "")
+    if not cat or cat == "empty_response":
+        return ""
+    code = str(data.get("code") or "")
+    stage = str(data.get("stage") or "")
+    rnd = data.get("round")
+    guidance = _FAILURE_GUIDANCE.get(cat, "Previous attempt was rejected; follow the block marker protocol strictly.")
+    parts = [
+        f"PREVIOUS ATTEMPT REJECTED (round={rnd}, stage={stage}, category={cat}, code={code}):",
+        f"  - Action: {guidance}",
+    ]
+    figs = data.get("available_figures") or []
+    regs = data.get("available_regions") or []
+    targets = data.get("valid_block_targets") or []
+    if figs:
+        parts.append(f"  - Valid figure IDs: {', '.join(str(x) for x in figs)}")
+    if regs:
+        parts.append(f"  - Valid region IDs: {', '.join(str(x) for x in regs)}")
+    if targets:
+        parts.append(f"  - Valid patch block targets: {', '.join(str(x) for x in targets)}")
+    return "\n".join(parts) + "\n\n"
+
+
+def _describe_region_displacement(d: dict[str, Any]) -> str:
+    """Summarize reliable, non-overflow directional region shift vs internal vertical spacing drift as a soft hint."""
+    if d.get("overflow_evidence") or not d.get("displacement_reliable"):
+        return ""
+    dx = d.get("dx_pt")
+    dy = d.get("dy_pt")
+    drift = d.get("within_region_dy_drift_pt")
+    kind = str(d.get("displacement_kind") or "unreliable")
+    pdf_cov = float(d.get("pdf_line_match_coverage") or 0.0)
+    if dx is None or dy is None or kind == "unreliable":
+        return ""
+    parts = [f"dx={dx:+.1f}pt", f"dy={dy:+.1f}pt"]
+    if drift is not None:
+        parts.append(f"dy_drift={drift:+.1f}pt")
+    parts.append(f"pdf_cov={pdf_cov:.2f}")
+    parts.append(f"kind={kind}")
+    note = ""
+    if kind == "rigid_shift":
+        dirs: list[str] = []
+        if abs(dx) >= 4.0:
+            dirs.append("right" if dx > 0 else "left")
+        if abs(dy) >= 4.0:
+            dirs.append("down" if dy > 0 else "up")
+        dir_txt = "/".join(dirs) if dirs else "offset"
+        note = (
+            f"; soft_hint=whole-region shift ({dir_txt}, render-source): "
+            "check block role, preceding grouping, or R<id> frame binding rather than line spacing"
+        )
+    elif kind == "spacing_drift":
+        trend = "expanding" if (drift or 0.0) > 0 else "compressing"
+        note = (
+            f"; soft_hint=within-region vertical spacing drift ({trend}): "
+            "verify R<id> pitch/size binding or paragraph grouping rather than shifting the page"
+        )
+    elif kind == "mixed_shift_and_spacing":
+        note = (
+            "; soft_hint=both overall region offset and within-region vertical spacing drift: "
+            "verify R<id> frame/pitch binding and preceding block structure against scan"
+        )
+    return ", " + ", ".join(parts) + note
+
+
+def format_region_block_feedback(feedback: list[Any] | None) -> str:
+    """Format concise Stage 3 local region-to-block association & deviation evidence (soft hint; VLM decides)."""
+    if not feedback:
+        return ""
+    lines = [
+        (
+            "LOCAL TEXT-REGION TO BLOCK EVIDENCE (Soft geometric hint — VLM keeps final semantic choice; "
+            "dx/dy are render minus source in pt, +dx right / +dy down; "
+            "bind via `@@B<n> <role> R<id>`, rebind with a new `R<id>`, or clear with `unbind`; "
+            "abstain/unreliable/overflow entries carry no directional instruction):"
+        )
+    ]
+    for item in feedback:
+        d = item.model_dump() if hasattr(item, "model_dump") else dict(item)
+        rid = d.get("region_id")
+        status = d.get("status")
+        w = d.get("measured_width_bp")
+        lo = d.get("measured_left_offset_bp")
+        pitch = d.get("measured_baseline_pitch_pt")
+        sz = d.get("measured_font_size_pt")
+        ind = d.get("measured_indent_em")
+        brk = d.get("local_break_error_rate")
+        dp = d.get("local_pitch_delta_pt")
+        ov = d.get("overflow_evidence")
+        geom = (
+            f"left_offset={lo:+.1f}pt, width={w:.1f}pt, indent={ind:.0f}em"
+            + (f", size={sz:.2f}pt" if sz is not None else "")
+            + (f", pitch={pitch:.2f}pt" if pitch is not None else "")
+        )
+        dev = ""
+        if brk is not None:
+            dev += f", local_break_err={brk:.2f}"
+        if dp is not None:
+            dev += f", local_pitch_delta={dp:+.2f}pt"
+        if ov:
+            dev += ", overflow=true"
+        if status == "associated":
+            b_ids = d.get("matched_block_ids") or []
+            cur_b = d.get("current_bindings") or {}
+            cov = d.get("unique_coverage", 0.0)
+            disp_hint = _describe_region_displacement(d)
+            lines.append(
+                f"  - [{rid}] associated blocks={b_ids} (cov={cov:.2f}, current_bindings={cur_b}; {geom}{dev}{disp_hint})"
+            )
+        else:
+            reason = d.get("abstain_reason") or "weak_evidence"
+            lines.append(f"  - [{rid}] abstained (reason={reason}; {geom}{dev})")
+    return "\n".join(lines) + "\n\n"
+
+
 def build_stage2_compose_prompt(
     *,
     pnum: int,
@@ -276,13 +499,14 @@ def build_stage2_compose_prompt(
     spec_summary: str,
     bold_vec_hint: str,
     period_hint: str,
-    hdr_presence_note: str,
-    fig_note: str,
-    tbl_note: str,
+    header_absent: bool,
+    expected_tables: int,
     include_blockquote: bool,
     manifest_txt: str,
     use_mitex: bool = False,
     custom_api_summary: str = "",
+    header_hint: dict[str, Any] | None = None,
+    prior_failure: Any | None = None,
 ) -> str:
     """Concise, zero-overfit prompt for Stage 2 per-page semantic & spatial composition."""
     api_doc = build_theme_api_doc(
@@ -290,6 +514,19 @@ def build_stage2_compose_prompt(
         use_mitex=use_mitex,
         custom_api_summary=custom_api_summary,
     )
+    if header_hint:
+        hdr_presence_note = (
+            f"Top-band header soft hint (verify visually against scan — never forced): {json.dumps(header_hint, ensure_ascii=False)}. "
+            "If the top line is a section/chapter/paragraph heading rather than a running header, emit it as a heading block and OMIT @@header. "
+            "Omit @@header and/or @@footer whenever absent on the scan; never fabricate page numbers or table grids.\n"
+        )
+    else:
+        hdr_presence_note = (
+            "Omit header on this headerless page.\n"
+            if header_absent
+            else "Omit @@header and/or @@footer whenever absent on the scan; never fabricate page numbers or table grids.\n"
+        )
+    tbl_note = f"Preserve all {expected_tables} tables.\n" if expected_tables else ""
     quote_rule = (
         "  - Blockquotes (`[QUOTE-CONT]` / `[QUOTE-NEW-PAR]`): wrap the quoted paragraphs in `#blockquote[...]`, "
         "using `#noindent[...]` on the first paragraph ONLY if tagged `[QUOTE-CONT]`.\n"
@@ -304,7 +541,7 @@ def build_stage2_compose_prompt(
         "book theme macros (`#h1`–`#h3`, `#theorem-box`, `#theorem-inline`, `#example-block`, `#lead`, `#quote-box`, "
         "`#callout-box`, `#table-block`, `#exercise-block`, `#qed`, `#fn`, `#uwave`) AND orthogonal layout primitives "
         "(`#leader-row` for dotted/aligned rows such as TOCs, `#hanging` for hanging-indent lists such as references, "
-        "`#eq-tag` for same-line right-aligned equation numbers, `#two-col`/`#multi-col`/`grid` for multi-column rows).\n"
+        "`#eq-tag` for same-line right-aligned equation numbers, @@columns for parallel text).\n"
         f"{quote_rule}"
         "2. Paragraph Structure & Alignment (follow measured manifest tags on body prose; untagged lines are wrapped continuations):\n"
         "  - `[PAR-INDENT-2em]`: normal plain paragraph (blank-line separated, NO `#noindent`).\n"
@@ -313,21 +550,21 @@ def build_stage2_compose_prompt(
         "  - `[LAYOUT:...]` / `[SCRIPT:...]`: deterministic visual-layout & pixel font-class hints (TOC, Reference, FormulaNumber, Title, Caption, SourceNote, Footnote, Aside, bold leads/definitions vs secondary quotes).\n"
         "  - `LOCAL ONNX DISPLAY FORMULA REFERENCE` (when present): high-accuracy LaTeX drafts — verify against the scan, "
         + (
-            "embed verbatim via `#mitex(`...`)` (or `#eq-tag(tag: [...])[#mitex(`...`)]` when numbered), and preserve exact `\\\\` line breaks.\n"
+            "use raw LaTeX alone in equation blocks. In markup roles embed via `#mitex(`...`)` (or `#eq-tag(tag: [...])[#mitex(`...`)]` when numbered), and preserve exact `\\\\` line breaks.\n"
             if use_mitex
             else "translate into Typst `$ ... $`, and preserve exact multi-line `\\\\` breaks shown in the scan.\n"
         )
-        + "3. Exact Spatial Topology: place every prebuilt vector figure with its exact manifest `width: <bw>pt` "
-        "using `#side-figure`, `#figure-row`, or `#block-figure`; embed prebuilt `#table-block` snippets verbatim "
-        "(do NOT duplicate any caption/note already inside a prebuilt `#table-block`).\n"
+        + "3. Group figures by their spatial role. Keep measured tables verbatim in table blocks.\n"
         "4. Content & Math Fidelity: transcribe 100% of text, formulas, wavy underlines (`#uwave[...]`), bold lead-ins/definitions, "
         "subscripts, matrices, footnotes, and exact folio digits (preserving leading zeros); correct OCR typos visible on the scan; "
+        "read prominent lettering directly from the scan even when OCR omits stylized or reversed text; "
         "omit decorative header stamps/logos.\n\n"
         f"{spec_summary}\n"
-        f"{bold_vec_hint}\n{period_hint}\n{hdr_presence_note}{fig_note}{tbl_note}\n"
+        f"{bold_vec_hint}\n{period_hint}\n{hdr_presence_note}{tbl_note}\n"
+        f"{format_plan_failure_feedback(prior_failure)}"
         f"{api_doc}\n\n"
         f"{manifest_txt}\n\n"
-        "Return ONLY the clean Typst page body inside a ```typst ... ``` block."
+        + plan_protocol(edits=False, use_mitex=use_mitex)
     )
 
 
@@ -352,10 +589,15 @@ def build_stage3b_relational_qa_prompt(
     rnd: int,
     pnum: int,
     hard_issues: list[str],
+    layout_hint: dict | None = None,
+    figure_ids: str = "",
+    region_ids: str = "",
     cur_body: str,
     include_blockquote: bool,
     use_mitex: bool = False,
     custom_api_summary: str = "",
+    prior_failure: Any | None = None,
+    region_feedback: list[Any] | None = None,
 ) -> str:
     """Balanced, zero-overfit prompt for Stage 3B per-page side-by-side visual QA."""
     api_doc = build_theme_api_doc(
@@ -363,8 +605,17 @@ def build_stage3b_relational_qa_prompt(
         use_mitex=use_mitex,
         custom_api_summary=custom_api_summary,
     )
+    geometry = ""
+    if layout_hint:
+        geometry = (
+            f"Soft geometry & character-alignment evidence (render minus scan; _pp in percentage points of page dimensions; "
+            f"char_pos p50_pt/p95_pt/match_coverage note whether source char centers are estimated_from_line_box; "
+            f"overflow_comparable_only=true means page overflowed and metrics cover page 1 only): {layout_hint}. "
+            "Verify against the panel. Negative bottom drift may indicate compressed content. "
+            "Check block roles, region bindings (R<id>), grouping, line breaks, and pitch. Preserve intentional whitespace, never pad to fill.\n"
+        )
     mech_block = (
-        "MANDATORY MECHANICAL FIXES:\n" + "\n".join(f"  - {x}" for x in hard_issues) + "\n\n"
+        "Verify these issues against the scan before correcting them:\n" + "\n".join(f"  - {x}" for x in hard_issues) + "\n\n"
         if hard_issues
         else "Mechanical checks: 0 overflow, 0 missing figures/tables, high recall. Check visual/semantic parity only.\n\n"
     )
@@ -382,16 +633,21 @@ def build_stage3b_relational_qa_prompt(
         "flush-left continuations (`#noindent`), AND normal 2em-indented paragraphs (remove any stray `#noindent` "
         "on paragraphs that start indented 2em on the scan!).\n"
         "2. FIGURE SIZE & SPATIAL TOPOLOGY: Compare every figure's size and side-by-side / row / wrap placement "
-        "against LEFT; pass exact physical `width: <bw>pt` from the manifest.\n"
+        "against LEFT. Preserve IDs, correct wrong groupings. For overflow restore parallel layout; never omit content.\n"
         f"3. HIERARCHY & FONT DISCIPLINE: {bq_check} Verify theorems, bold lead-ins, wavy underlines, exercises, "
         "and clean running headers (no decorative stamp garbles).\n"
         "4. CONTENT & MATH ACCURACY: Fix any dropped text, OCR typo, missing equation, broken subscript/matrix, "
-        "or unescaped math expression.\n\n"
-        f"{mech_block}"
-        f"Current Constrained Typst Body:\n```typst\n{cur_body}\n```\n\n"
+        "or unescaped math expression. Check prominent lettering independently of OCR, including light type on dark artwork.\n\n"
+        f"{format_plan_failure_feedback(prior_failure)}"
+        f"{format_region_block_feedback(region_feedback)}"
+        f"{geometry}{mech_block}"
+        f"Available figure references: {figure_ids}\n"
+        + (f"Available text region references: {region_ids}\n" if region_ids else "")
+        + f"Current blocks:\n{cur_body}\n\n"
         f"{api_doc}\n\n"
-        "First write 2-4 concise bullet lines listing exact defects found (or `NO DEFECTS` if already clean), "
-        "then output the complete improved Typst body inside a ```typst ... ``` block (if `NO DEFECTS`, stop after `NO DEFECTS`)."
+        "If the scan and render agree with no outstanding defects, return only NO DEFECTS. Otherwise "
+        + plan_protocol(edits=True, use_mitex=use_mitex)
+
     )
 
 
@@ -454,4 +710,69 @@ def build_table_repair_prompt(
         f"Fix `n_cols`, `n_header_rows`, `colspan`, `rowspan`, and every row so ALL {target_cols} columns and every data row align.\n"
         f"Previous JSON:\n```json\n{prev_json}\n```\n\n"
         "Return ONLY the corrected complete JSON object."
+    )
+
+
+def build_blinded_font_tiebreak_prompt(
+    *,
+    role: str,
+    num_candidates: int,
+) -> str:
+    """Blinded visual font-specimen tie-breaker using abstract numeric IDs (zero font-name leakage)."""
+    return (
+        f"You are comparing a scanned book text crop (`SCAN`, top strip) for typographic role `{role}` "
+        f"against {num_candidates} rendered candidate font specimens labeled `Cand 1`..`Cand {num_candidates}`.\n"
+        "Compare strictly on visual glyph geometry:\n"
+        "  1. Stroke contrast & serif/sans structure (Songti/Ming serif vs Heiti sans vs Kaiti brush vs Fangsong).\n"
+        "  2. Stroke thickness / weight (light vs regular vs medium vs bold).\n"
+        "  3. Character proportion, horizontal width, and Latin/digit shape.\n"
+        f"Reply with ONLY the single integer `1`..`{num_candidates}` of the closest visual match."
+    )
+
+
+def build_cluster_semantic_calibration_prompt(
+    *,
+    cluster_summaries: str,
+) -> str:
+    """Stage 1B VLM visual calibration of unsupervised page-type clusters (zero sample-specific priors)."""
+    return (
+        "You are inspecting representative pages from unsupervised visual layout clusters of ONE scanned book.\n"
+        "Each strip shows the centroid/boundary exemplars of a cluster (`C01`, `C02`, ...).\n"
+        f"Cluster geometric summaries:\n{cluster_summaries}\n\n"
+        "Classify each cluster's TRUE publication semantic role from visual appearance:\n"
+        "  - `body`: normal prose pages (including prose pages that contain local figures, flowcharts, code, or small tables)\n"
+        "  - `illustrated_body`: pages dominated by large full/half-page figures with minimal prose\n"
+        "  - `toc`: table of contents / index with aligned page numbers\n"
+        "  - `title_or_frontmatter`: cover, title page, half-title, copyright/colophon, dedication\n"
+        "  - `chapter_opener`: chapter opening page with large top drop whitespace\n"
+        "  - `tabular`: full-page or dominant tabular schedule/grid pages (NOT prose with a flowchart)\n"
+        "  - `blank`: blank page (including pages containing only faint diagonal watermarks)\n\n"
+        "Return ONLY ONE strict JSON object mapping cluster_id -> role, e.g.:\n"
+        '{"C01": "body", "C02": "toc"}'
+    )
+
+
+def build_style_dictionary_interpretation_prompt(
+    *,
+    style_summaries: str,
+) -> str:
+    """V18.0 VLM semantic interpretation of unsupervised visual text-style clusters of ONE book."""
+    return (
+        "You are a Book Typographic Architect inspecting unsupervised visual text-style clusters discovered "
+        "across representative pages of ONE scanned book.\n"
+        "The attached board shows cropped scan strips labeled `S01`, `S02`, `S03`, ... with measured physical features.\n"
+        f"Measured physical cluster summaries:\n{style_summaries}\n\n"
+        "For EACH cluster ID (`S01`, `S02`, ...), identify its semantic role and typographic intent strictly from visual evidence:\n"
+        "  - `semantic_role`: one of `body`, `title`, `heading_l1`, `heading_l2`, `heading_l3`, `caption`, "
+        "`footnote`, `quote`, `code`, `header`, `footer`, `toc_l1`, `toc_l2`, `toc_l3`, `aside`, `unknown`\n"
+        "  - `hierarchy_level`: integer `1..4` for headings/toc levels, or `null` otherwise\n"
+        "  - `inherits_from`: parent style ID (e.g. `\"S01\"`) if it is a subtle variant or low-confidence cluster, else `null`\n"
+        "  - `script_class`: one of `songti`, `heiti`, `kaiti`, `fangsong`, `mono`, `latin_serif`, `latin_sans`, `unknown`\n"
+        "  - `font_weight`: one of `light`, `regular`, `medium`, `bold`\n"
+        "  - `alignment`: one of `left`, `center`, `right`, `justify`\n"
+        "  - `confidence`: float in `[0.0, 1.0]` (use `< 0.55` and `semantic_role: \"unknown\"` if genuinely ambiguous)\n"
+        "  - `reasoning`: concise 1-sentence visual justification\n\n"
+        "Return ONLY ONE strict JSON object mapping style_id -> object, e.g.:\n"
+        '{"S01": {"semantic_role": "body", "hierarchy_level": null, "inherits_from": null, '
+        '"script_class": "songti", "font_weight": "regular", "alignment": "justify", "confidence": 0.92, "reasoning": "..."}}'
     )

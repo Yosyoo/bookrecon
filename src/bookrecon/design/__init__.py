@@ -1,0 +1,63 @@
+"""Stage 2: Three-tier BookDesignSpec, Template Conflict Resolution & Robust Frame Estimation (V17.5)."""
+
+from .frame_estimator import (
+    RobustFrameEstimate,
+    estimate_page_body_frame,
+    reproject_text_regions_to_frame,
+)
+from .specs import (
+    BookDesignSpec,
+    ComponentSpec,
+    FrameSpec,
+    GlobalDesign,
+    LayoutMode,
+    PageTemplate,
+    TemplateResolutionRecord,
+    TypographyOverride,
+    build_design_spec_from_discovery,
+    default_component_library,
+    match_or_register_page_template,
+    reconcile_page_template_with_vlm_semantics,
+    resolve_effective_page_geometry,
+)
+from .style_discovery import (
+    DiscoveredStyleSpec,
+    LineStyleFeature,
+    StyleDictionary,
+    audit_style_dictionary_in_pdf,
+    build_style_cluster_board,
+    compile_style_dictionary_typst,
+    discover_book_visual_styles,
+    extract_physical_line_style_features,
+    interpret_visual_styles_vlm,
+    match_style_dictionary_fonts,
+)
+
+__all__ = [
+    "BookDesignSpec",
+    "ComponentSpec",
+    "DiscoveredStyleSpec",
+    "FrameSpec",
+    "GlobalDesign",
+    "LayoutMode",
+    "LineStyleFeature",
+    "PageTemplate",
+    "RobustFrameEstimate",
+    "StyleDictionary",
+    "TemplateResolutionRecord",
+    "TypographyOverride",
+    "audit_style_dictionary_in_pdf",
+    "build_design_spec_from_discovery",
+    "build_style_cluster_board",
+    "compile_style_dictionary_typst",
+    "default_component_library",
+    "discover_book_visual_styles",
+    "estimate_page_body_frame",
+    "extract_physical_line_style_features",
+    "interpret_visual_styles_vlm",
+    "match_or_register_page_template",
+    "match_style_dictionary_fonts",
+    "reconcile_page_template_with_vlm_semantics",
+    "reproject_text_regions_to_frame",
+    "resolve_effective_page_geometry",
+]

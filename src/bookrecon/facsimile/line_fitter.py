@@ -1137,7 +1137,7 @@ def build_initial_facsimile_lines(
     )
 
     # Re-sort cleanly top-to-bottom, left-to-right and clip any vertically-merged multi-row text bbox
-    # that bleeds down into an already-present line right below it (e.g. `gaoshu p172` L27 overlapping L28)!
+    # that extends into the next detected line.
     items.sort(key=lambda it: (round(it.y0_bp, 1), round(it.x0_bp, 1)))
     for i, it_a in enumerate(items):
         if it_a.kind != "text" or (it_a.y1_bp - it_a.y0_bp) < 1.65 * body_size_pt:

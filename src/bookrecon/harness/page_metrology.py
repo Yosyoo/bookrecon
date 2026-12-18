@@ -15,9 +15,9 @@ import numpy as np
 
 from ..glyphs.font_catalog import InferredFontPalette, MultiScriptFontCatalog
 from ..program import BookProgram
-from ..spec.template import BookTemplate
 from ..typst_engine.compiler import _emit_table_typst
 from ..typst_engine.palette import BookTypstPalette, RichFrame, TableGridData
+from .text_regions import TextRegion, format_text_regions_manifest
 
 _RE_CJK = re.compile(r"[\u4e00-\u9fff]")
 _RE_NUM_TAG = re.compile(r"(?:\(\d+[-–]\d+\)|\b\d+\.\d+\b|\(\d+\))")
@@ -151,116 +151,6 @@ def _infer_book_printed_parities(
     return out
 
 
-def _measure_page_horizontal_margins(
-    prog_page: dict[str, Any],
-    program: BookProgram,
-    template: BookTemplate,
-    pw: float,
-    pnum: int,
-) -> tuple[float, float]:
-    """Measure full-page `(margin_left_bp, margin_right_bp)` safely across 1-column and 2-column pages."""
-    max_hm = max(56.0, 0.18 * pw)
-    margins = program.spec.margins_odd_pt if (pnum % 2 == 1) else program.spec.margins_even_pt
-    if margins is None:
-        margins = program.spec.margins_odd_pt or program.spec.margins_even_pt
-    m_l = float(margins[0]) if margins else float(template.margin_inner_bp)
-    m_r = max(18.0, pw - float(margins[1])) if margins else float(template.margin_outer_bp)
-
-    xs0: list[float] = []
-    xs1: list[float] = []
-    for ln in prog_page.get("lines", []) or []:
-        sb = ln.get("source_bbox_bp")
-        if sb and len(sb) == 4 and (float(sb[2]) - float(sb[0])) >= 20.0:
-            xs0.append(float(sb[0]))
-            xs1.append(float(sb[2]))
-    for nt in prog_page.get("nontext_blocks", []) or []:
-        bb = nt.get("bbox_bp")
-        if bb and len(bb) == 4:
-            xs0.append(float(bb[0]))
-            xs1.append(float(bb[2]))
-
-    if xs0 and xs1:
-        obs_l = max(18.0, min(xs0) - 2.0)
-        obs_r = max(18.0, pw - max(xs1) - 2.0)
-        if m_l > max_hm and obs_l <= max_hm:
-            m_l = obs_l
-        if m_r > max_hm and obs_r <= max_hm:
-            m_r = obs_r
-        if obs_r < m_r - 12.0 and obs_r >= 18.0:
-            m_r = obs_r
-        if obs_l < m_l - 12.0 and obs_l >= 18.0:
-            m_l = obs_l
-
-    return round(min(max(18.0, m_l), max_hm), 2), round(min(max(18.0, m_r), max_hm), 2)
-
-
-def _measure_page_vertical_bands(
-    prog_page: dict[str, Any],
-    template: BookTemplate,
-    ph: float,
-) -> tuple[float, float, float, float]:
-    """Measure per-page `(margin_top_bp, margin_bottom_bp, header_ascent_bp, footer_descent_bp)`."""
-    max_margin = max(64.0, 0.16 * ph)
-    m_top = min(max(22.0, float(template.margin_top_bp)), max_margin)
-    m_bot = min(max(22.0, float(template.margin_bottom_bp)), max_margin)
-    hdr_ascent = 10.0
-    ftr_descent = 10.0
-
-    body_tops: list[float] = []
-    body_bots: list[float] = []
-    hdr_bots: list[float] = []
-    ftr_tops: list[float] = []
-
-    for ln in prog_page.get("lines", []) or []:
-        sb = ln.get("source_bbox_bp")
-        if not sb or len(sb) != 4:
-            continue
-        y0, y1 = float(sb[1]), float(sb[3])
-        role = str(ln.get("style_id", "body"))
-        if role == "header" or y1 < 0.085 * ph:
-            hdr_bots.append(y1)
-        elif role == "folio" or y0 > 0.90 * ph:
-            ftr_tops.append(y0)
-        else:
-            body_tops.append(y0)
-            body_bots.append(y1)
-
-    for nt in prog_page.get("nontext_blocks", []) or []:
-        bb = nt.get("bbox_bp")
-        if bb and len(bb) == 4:
-            body_tops.append(float(bb[1]))
-            body_bots.append(float(bb[3]))
-
-    if body_tops:
-        obs_top = min(body_tops)
-        if 22.0 <= obs_top <= max_margin:
-            m_top = max(22.0, obs_top - 2.0)
-    if body_bots:
-        obs_bot = ph - max(body_bots)
-        if 22.0 <= obs_bot <= max_margin:
-            m_bot = max(22.0, min(m_bot, obs_bot - 2.0))
-        elif obs_bot > max_margin:
-            m_bot = min(m_bot, 52.0)
-
-    if hdr_bots:
-        m_top = max(m_top, max(hdr_bots) + 6.0)
-        m_top = min(m_top, max_margin)
-        gap = m_top - max(hdr_bots)
-        hdr_ascent = max(4.0, min(gap, m_top - 12.0))
-    if ftr_tops:
-        ftr_space = ph - min(ftr_tops)
-        m_bot = max(m_bot, min(max_margin, ftr_space + 12.0))
-        gap = min(ftr_tops) - (ph - m_bot)
-        ftr_descent = max(4.0, min(gap, m_bot - 12.0))
-
-    return (
-        round(min(max(22.0, m_top), max_margin), 2),
-        round(min(max(22.0, m_bot), max_margin), 2),
-        round(max(4.0, hdr_ascent), 2),
-        round(max(4.0, ftr_descent), 2),
-    )
-
-
 def _build_contact_sheet(
     scan_grays: dict[int, np.ndarray],
     max_pages: int = 4,
@@ -384,6 +274,7 @@ def _analyze_book_rule_geometry(
     ftr_dec_votes: Counter[str] = Counter()
     body_divider_pages = 0
     page_has_header: dict[int, bool] = {}
+    page_has_header_rule: dict[int, bool] = {}
 
     prog_by_pnum = {
         int(pg["page_number"]): pg for pg in program.content.get("pages", []) or []
@@ -402,6 +293,7 @@ def _analyze_book_rule_geometry(
 
         # --- 1. Header band: isolate ONLY the top-most whitespace-separated row cluster ---
         page_has_header[pnum] = False
+        page_has_header_rule[pnum] = False
         hy0 = max(2, int(0.015 * sh))
         hy_lim = max(hy0 + 24, int(0.115 * sh))
         top_zone = hair_ink[hy0:hy_lim, :].copy()
@@ -515,10 +407,13 @@ def _analyze_book_rule_geometry(
 
                         if flanking_group and below_wide_groups == 0:
                             hdr_rule_votes["flanking_short"] += 1
+                            page_has_header_rule[pnum] = True
                         elif below_wide_groups >= 2:
                             hdr_rule_votes["double_below"] += 1
+                            page_has_header_rule[pnum] = True
                         elif below_wide_groups == 1:
                             hdr_rule_votes["full_below"] += 1
+                            page_has_header_rule[pnum] = True
                         else:
                             hdr_rule_votes["none"] += 1
 
@@ -657,7 +552,127 @@ def _analyze_book_rule_geometry(
         "footer_decoration_votes": dict(ftr_dec_votes),
         "body_divider_rule_pages": body_divider_pages,
         "page_has_header": page_has_header,
+        "page_has_header_rule": page_has_header_rule,
         "pages_analyzed": ftr_total_pages,
+    }
+
+
+def analyze_page_top_header_hint(
+    prog_page: dict[str, Any],
+    *,
+    body_size_pt: float = 10.0,
+    body_pitch_pt: float | None = None,
+    layout_boxes: list[dict[str, Any]] | None = None,
+    has_header_rule: bool = False,
+    clean_header_title: str | None = None,
+    parity_consensus_title: str | None = None,
+    pixel_has_header: bool | None = None,
+) -> dict[str, Any]:
+    """Compute a soft hint distinguishing a running header from a top-of-page paragraph heading.
+
+    Uses only objective physical & cross-page evidence: top-band text, vertical gap to the next
+    line, top horizontal rule presence, relative glyph height, layout role, and cross-page
+    consensus match. Never hard-overrides the VLM.
+    """
+    ph = float(prog_page.get("height_bp", 630.0) or 630.0)
+    b_size = max(7.0, float(body_size_pt or prog_page.get("body_size_pt") or 10.0))
+    b_pitch = float(body_pitch_pt or (1.55 * b_size))
+
+    positioned: list[dict[str, Any]] = []
+    for ln in prog_page.get("lines", []) or []:
+        txt = str(ln.get("text", "")).strip()
+        sb = ln.get("source_bbox_bp")
+        if not txt or not sb or len(sb) != 4:
+            continue
+        x0, y0, x1, y1 = (float(v) for v in sb)
+        if y1 <= y0 or x1 <= x0:
+            continue
+        positioned.append(
+            {
+                "txt": txt,
+                "x0": x0,
+                "y0": y0,
+                "x1": x1,
+                "y1": y1,
+                "h": y1 - y0,
+                "style_id": str(ln.get("style_id") or "body"),
+                "layout_label": str(ln.get("layout_label") or "") or None,
+            }
+        )
+    positioned.sort(key=lambda item: (round(item["y0"], 1), item["x0"]))
+    top_lines = [p for p in positioned if p["y0"] < 0.135 * ph]
+    if not top_lines:
+        return {
+            "assessment": "absent",
+            "top_text": "",
+            "gap_to_next_pt": None,
+            "has_top_rule": bool(has_header_rule),
+            "matches_consensus": False,
+            "layout_role": None,
+            "size_ratio": None,
+            "pixel_has_header": pixel_has_header,
+        }
+
+    top = top_lines[0]
+    next_below = next((p for p in positioned if p["y0"] >= top["y1"] - 1.0 and p is not top), None)
+    gap_pt = round(next_below["y0"] - top["y1"], 2) if next_below is not None else None
+
+    lay_role = top["layout_label"]
+    if layout_boxes:
+        area = max(1.0, (top["x1"] - top["x0"]) * (top["y1"] - top["y0"]))
+        best_ov = 0.40
+        for lb in layout_boxes:
+            bb = lb.get("bbox_bp")
+            if not bb or len(bb) != 4:
+                continue
+            ix0, iy0 = max(top["x0"], float(bb[0])), max(top["y0"], float(bb[1]))
+            ix1, iy1 = min(top["x1"], float(bb[2])), min(top["y1"], float(bb[3]))
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            ov = ((ix1 - ix0) * (iy1 - iy0)) / area
+            if ov >= best_ov:
+                best_ov = ov
+                lay_role = str(lb.get("role") or lb.get("label") or "")
+
+    size_ratio = round(top["h"] / b_size, 2)
+    consensus_ref = (clean_header_title or parity_consensus_title or "").strip()
+    matches_consensus = False
+    if consensus_ref:
+        norm_top = re.sub(r"\s+", "", top["txt"])
+        norm_ref = re.sub(r"\s+", "", consensus_ref)
+        if norm_ref and (norm_ref in norm_top or norm_top in norm_ref):
+            matches_consensus = True
+        else:
+            from .master_ornament import _edit_distance
+
+            lim = max(2, int(0.35 * max(len(norm_top), len(norm_ref))))
+            matches_consensus = _edit_distance(norm_top, norm_ref) <= lim
+
+    is_title_role = lay_role in ("title", "doc_title", "paragraph_title") or top["style_id"] in ("heading", "h1", "h2", "h3")
+    is_header_role = lay_role == "header" or top["style_id"] == "header"
+    large_heading_size = size_ratio >= 1.18
+    wide_header_gap = gap_pt is not None and gap_pt >= max(10.0, 0.9 * b_pitch)
+
+    if (matches_consensus or has_header_rule) and not is_title_role:
+        assessment = "likely_header"
+    elif (is_title_role or large_heading_size) and not matches_consensus and not has_header_rule:
+        assessment = "likely_top_heading"
+    elif pixel_has_header is False and not matches_consensus and not has_header_rule:
+        assessment = "absent" if top["y0"] >= 0.11 * ph else "likely_top_heading"
+    elif is_header_role and wide_header_gap and size_ratio <= 1.08:
+        assessment = "likely_header"
+    else:
+        assessment = "ambiguous"
+
+    return {
+        "assessment": assessment,
+        "top_text": top["txt"][:60],
+        "gap_to_next_pt": gap_pt,
+        "has_top_rule": bool(has_header_rule),
+        "matches_consensus": matches_consensus,
+        "layout_role": lay_role,
+        "size_ratio": size_ratio,
+        "pixel_has_header": pixel_has_header,
     }
 
 
@@ -674,6 +689,8 @@ def _build_page_reference_manifest(
     layout_boxes: list[dict[str, Any]] | None = None,
     formula_refs: list[Any] | None = None,
     clean_header_title: str | None = None,
+    text_regions: dict[str, TextRegion] | None = None,
+    top_header_hint: dict[str, Any] | None = None,
 ) -> tuple[str, str, list[str]]:
     """Build concise, high-recall content + prebuilt vector figure & `#table` asset manifest."""
     asset_staging_dir.mkdir(parents=True, exist_ok=True)
@@ -685,7 +702,7 @@ def _build_page_reference_manifest(
 
     nt_blocks = prog_page.get("nontext_blocks", []) or []
     if nt_blocks:
-        parts.append("=== PREBUILT VECTOR ASSETS (REUSE VERBATIM — ZERO RASTER!) ===")
+        parts.append("=== MEASURED ASSETS ===")
         for idx, nt in enumerate(nt_blocks):
             bx0, by0, bx1, by1 = (float(v) for v in nt["bbox_bp"])
             bw, bh = round(max(8.0, bx1 - bx0), 1), round(max(8.0, by1 - by0), 1)
@@ -772,27 +789,31 @@ def _build_page_reference_manifest(
                 dst = asset_staging_dir / Path(ap).name
                 if dst.resolve() != Path(ap).resolve():
                     shutil.copy2(ap, dst)
-                staged_rel = f"assets/{Path(ap).name}"
                 cap = str(nt.get("caption", "")).strip()
-                h_pct = round(100.0 * bh / max(body_h_bp, 1.0))
                 parts.append(
-                    f'[VECTOR FIGURE #{idx + 1}] pos=({bx0:.0f}..{bx1:.0f}, y={by0:.0f}..{by1:.0f})pt, '
-                    f'EXACT 1:1 PHYSICAL SIZE={bw:.1f}pt x {bh:.1f}pt (~{h_pct}% of body height) -> '
-                    f'PASS `width: {bw:.1f}pt` directly in `#figure-row` / `#block-figure` / `#side-figure` so it matches original scan 1:1! '
-                    f'(`#image("{staged_rel}", width: {bw}pt, height: {bh}pt)`)'
+                    f"[F{idx + 1}] {Path(ap).suffix.lower()} pos=({bx0:.0f}..{bx1:.0f}, y={by0:.0f}..{by1:.0f})pt"
                     + (f", caption={cap!r}" if cap else "")
                 )
                 if cap:
                     ref_texts.append(cap)
                     ref_lines.append(cap)
 
-    if clean_header_title:
+    suppress_top_as_header = bool(
+        clean_header_title
+        and (top_header_hint is None or top_header_hint.get("assessment") != "likely_top_heading")
+    )
+    if suppress_top_as_header and clean_header_title:
         parts.append(
-            f"\n=== CROSS-PAGE CONSENSUS RUNNING HEADER (USE VERBATIM — master logo is auto-embedded by `book_theme.typ`!) ===\n"
-            f"  [HEADER-LOCKED] {clean_header_title}"
+            f"\n=== CROSS-PAGE CONSENSUS RUNNING HEADER (Soft reference — omit if this page has no running header; master logo is auto-embedded by `book_theme.typ`!) ===\n"
+            f"  [HEADER-CONSENSUS] {clean_header_title}"
         )
         ref_texts.append(clean_header_title)
         ref_lines.append(clean_header_title)
+
+    if text_regions:
+        reg_block = format_text_regions_manifest(text_regions)
+        if reg_block:
+            parts.append("\n" + reg_block)
 
     if formula_refs:
         parts.append(
@@ -835,12 +856,16 @@ def _build_page_reference_manifest(
         return best_r
 
     indexed_raw_lines = sorted(
-        enumerate(prog_page.get("lines", []) or []),
+        (
+            (i, ln)
+            for i, ln in enumerate(prog_page.get("lines", []) or [])
+            if not ln.get("is_watermark_artifact")
+        ),
         key=lambda pair: (round(float(pair[1].get("baseline_y_bp", 0.0)), 1), float(pair[1].get("x_bp", 0.0))),
     )
     # Filter OCR noise that falls squarely inside decorative stamps/header logos/seals detected by PP-DocLayoutV3,
     # and suppress raw top-margin header OCR lines when `clean_header_title` already supplies the isolated consensus header.
-    if layout_boxes or clean_header_title:
+    if layout_boxes or suppress_top_as_header:
         filtered_indexed = []
         for oidx, ln in indexed_raw_lines:
             sb = ln.get("source_bbox_bp")
@@ -849,8 +874,20 @@ def _build_page_reference_manifest(
                 lay_r = _layout_role_for_box(lx0_f, ly0_f, lx1_f, ly1_f) if layout_boxes else None
                 if lay_r == "stamp_or_seal":
                     continue
-                if clean_header_title and (
-                    lay_r == "header" or str(ln.get("style_id", "")) == "header" or ly0_f < 0.085 * float(prog_page.get("height_bp", 630.0) or 630.0)
+                is_title_like = lay_r in ("title", "doc_title", "paragraph_title") or str(ln.get("style_id", "")) in (
+                    "heading",
+                    "h1",
+                    "h2",
+                    "h3",
+                )
+                if (
+                    suppress_top_as_header
+                    and not is_title_like
+                    and (
+                        lay_r == "header"
+                        or str(ln.get("style_id", "")) == "header"
+                        or ly0_f < 0.085 * float(prog_page.get("height_bp", 630.0) or 630.0)
+                    )
                 ):
                     continue
             filtered_indexed.append((oidx, ln))
@@ -906,6 +943,16 @@ def _build_page_reference_manifest(
         x1 = float(sb[2]) if sb else (x0 + float(ln.get("width_bp", 0.0)))
         y1 = float(sb[3]) if sb else (y0 + body_pt_est)
         role = str(ln.get("style_id", "body"))
+        lay_r_p = _layout_role_for_box(x0, y0, x1, y1) if layout_boxes else None
+        is_top_heading = (
+            lay_r_p in ("title", "doc_title", "paragraph_title")
+            or role in ("heading", "h1", "h2", "h3")
+            or (
+                top_header_hint is not None
+                and top_header_hint.get("assessment") == "likely_top_heading"
+                and y0 < 0.135 * page_h_est
+            )
+        )
         lf = line_fonts.get(orig_idx) if line_fonts else None
         parsed_lines.append(
             {
@@ -917,7 +964,11 @@ def _build_page_reference_manifest(
                 "lw": max(0.0, x1 - x0),
                 "role": role,
                 "is_formula": bool(ln.get("is_formula")),
-                "is_margin": role in ("header", "folio") or y0 < 0.075 * page_h_est or y0 > 0.925 * page_h_est,
+                "is_margin": (
+                    role == "folio"
+                    or y0 > 0.925 * page_h_est
+                    or (not is_top_heading and (role == "header" or y0 < 0.075 * page_h_est))
+                ),
                 "onnx_script": lf.script_class if lf is not None else None,
                 "onnx_weight": lf.weight_class if lf is not None else None,
                 "onnx_conf": float(lf.confidence) if lf is not None else 0.0,
