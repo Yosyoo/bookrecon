@@ -137,6 +137,7 @@ class TypesetCandidateEval(BaseModel):
     measured_char_ratio: float | None = None
     body_size_pt: float = 10.5
     base_pitch_pt: float = 16.0
+    content_preserved: bool = True
     cjk_recall: float = 1.0
     figure_recall: float = 1.0
     image_xobjects: int = 0
@@ -261,7 +262,7 @@ def solve_page_typography_fit(
             baseline_image_xobjects=base_eval.image_xobjects,
             bounds=b,
         )
-        if guard.allowed and not cov_drop and ev.compiled and ev.loss() + 1e-4 < best.loss():
+        if guard.allowed and ev.content_preserved and not cov_drop and ev.compiled and ev.loss() + 1e-4 < best.loss():
             best = ev
         return ev
 

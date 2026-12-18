@@ -3,6 +3,7 @@ with objective scan-geometry grounding for anchored groups and structured TOC ro
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections import Counter
 from difflib import SequenceMatcher
@@ -18,6 +19,7 @@ from .nodes import (
     ExerciseNode,
     FigureGroupNode,
     FooterSlotNode,
+    GridGroupNode,
     HeaderSlotNode,
     HeadingNode,
     IRNode,
@@ -28,6 +30,8 @@ from .nodes import (
     TableNode,
     TOCEntryNode,
 )
+from .spatial import measured_tracks
+from .spatial import norm_tokens as _norm_tokens
 
 if TYPE_CHECKING:
     from ..design.specs import PageTemplate
@@ -42,16 +46,9 @@ _ANCHOR_ROLE_MAP: dict[str, AnchorZone] = {
     "anchored-bottom": "bottom",
 }
 
-_RE_NORM_ALNUM = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]+")
 _RE_LEADER_ROW = re.compile(
     r"^#leader-row(?:\(([^)]*)\))?\[([^\]]*)\]\[([^\]]*)\]\s*$"
 )
-
-
-def _norm_tokens(text: str) -> str:
-    # Strip Typst macro names like `#h1(...)`, `#center-line`, `#noindent` before matching source lines
-    cleaned = re.sub(r"#[a-zA-Z0-9_-]+(?:\([^)]*\))?", " ", text)
-    return "".join(_RE_NORM_ALNUM.findall(cleaned)).lower()
 
 
 def _ground_anchored_geometry(
@@ -311,6 +308,27 @@ def _resolve_block_style_ref(
     return cands[0].style_id if len(cands) == 1 else None
 
 
+def _parallel_regions(cells, regions):
+    """Bind only unambiguous text fingerprints in side-by-side measured frames."""
+    matches = []
+    normalized = [_norm_tokens(c) for c in cells]
+    for cell in normalized:
+        found = [
+            reg for reg in regions.values()
+            if reg.reliable and reg.line_count >= 2 and reg.width_bp > 0
+            and (key := _norm_tokens(reg.sample_text)) and len(key) >= 4 and key in cell
+            and sum(key in other for other in normalized) == 1
+        ]
+        if len(found) != 1:
+            return []
+        matches.append(found[0])
+    if max(m.bbox_bp[1] for m in matches) >= min(m.bbox_bp[3] for m in matches):
+        return []
+    if any(a.bbox_bp[2] >= b.bbox_bp[0] for a, b in itertools.pairwise(matches)):
+        return []
+    return matches
+
+
 def page_plan_to_ir(
     plan: PagePlan,
     *,
@@ -338,7 +356,7 @@ def page_plan_to_ir(
 
     for idx, block in enumerate(plan.blocks, 1):
         nid = f"B{idx}"
-        rid = block.region_ref(plan.regions) if block.role not in {"row", "figure", "side-left", "side-right"} else None
+        rid = block.region_ref(plan.regions)
         ev_refs = [rid] if rid else []
         source_ids = set(plan.regions[rid].evidence_line_ids) if rid else None
 
@@ -484,6 +502,25 @@ def page_plan_to_ir(
             continue
         if block.role == "columns":
             cells = [c.strip() for c in re.split(r"(?m)^\|\|[ \t]*$", block.text) if c.strip()]
+            tracks = _parallel_regions(cells, plan.regions) if not rid and len(cells) in (2, 3) else []
+            measurement = None
+            if tracks:
+                gaps = [b.bbox_bp[0] - a.bbox_bp[2] for a, b in itertools.pairwise(tracks)]
+                measurement = [t.width_bp for t in tracks], min(gaps), [t.region_id for t in tracks]
+            elif len(cells) in (2, 3) and (not rid or (source_ids and plan.regions[rid].reliable)):
+                # Only use lines that belong to the containing frame.
+                measurement = measured_tracks(cells, source_page, body_size_pt, source_ids)
+            if measurement:
+                weights, gutter, refs = measurement
+                root_nodes.append(GridGroupNode(
+                    id=nid, semantic_role="columns", columns=len(cells),
+                    track_weights=weights, column_gutter_pt=gutter, region_ref=rid,
+                    evidence_refs=[*ev_refs, *refs],
+                    children=[RichTypstNode(id=f"{nid}.{i}", markup=cell, semantic_role="column",
+                                            evidence_refs=[refs[i]] if tracks else refs)
+                              for i, cell in enumerate(cells)],
+                ))
+                continue
             root_nodes.append(
                 ColumnsNode(
                     id=nid,
@@ -525,15 +562,24 @@ def page_plan_to_ir(
                 )
             )
             continue
-        if block.role in {"figure", "row", "side-left", "side-right"}:
+        if block.role in {"figure", "row", "side-left", "side-right", "wrap-left", "wrap-right"}:
             arr_map = {
                 "figure": "block",
                 "row": "row",
                 "side-left": "side_left",
                 "side-right": "side_right",
+                "wrap-left": "side_left",
+                "wrap-right": "side_right",
             }
+            wrap = block.role.startswith("wrap-")
+            asset = plan.figures.get(block.refs[0]) if block.refs else None
+            depths = []
+            if wrap and asset is not None and not asset.caption:
+                depths = asset.left_depths if block.role == "wrap-left" else asset.right_depths
             root_nodes.append(
                 FigureGroupNode(
+                    wrap_prose=wrap,
+                    exclusion_depths=depths,
                     id=nid,
                     semantic_role="figure_group",
                     asset_refs=list(block.refs),

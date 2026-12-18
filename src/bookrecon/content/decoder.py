@@ -170,13 +170,24 @@ def _extract_ocr_boxes(work_gray: np.ndarray) -> list[RawLineBox]:
     rgb = cv2.cvtColor(work_gray, cv2.COLOR_GRAY2BGR)
     res = engine(rgb, return_word_box=True)
     word_results = getattr(res, "word_results", None)
-    if not word_results:
-        return []
-
+    # RapidOCR can return raw decoder metadata for a whole batch when
+    # any row lacks word alignment. Preserve line text and its measured box.
+    texts = getattr(res, "txts", None)
+    boxes = getattr(res, "boxes", None)
+    scores = getattr(res, "scores", None)
+    rows = word_results or ()
     raw_lines: list[RawLineBox] = []
-    for line_words in word_results:
-        if not line_words:
-            continue
+    for idx in range(max(len(rows), len(texts) if texts is not None else 0)):
+        line_words = rows[idx] if idx < len(rows) else None
+        if not isinstance(line_words, (list, tuple)) or not line_words or not all(
+            isinstance(w, (list, tuple)) and len(w) == 3 and isinstance(w[0], str)
+            and isinstance(w[1], (float, int, np.number)) and np.shape(w[2]) == (4, 2)
+            for w in line_words
+        ):
+            if texts is None or boxes is None or idx >= min(len(texts), len(boxes)) or not texts[idx]:
+                continue
+            score = scores[idx] if scores is not None and idx < len(scores) else 0.0
+            line_words = [(texts[idx], score, boxes[idx])]
         slots: list[WordSlot] = []
         for ch, conf, poly in line_words:
             s_ch = str(ch)

@@ -26,6 +26,7 @@ from .glyphs import (
     reconstruct_font_from_atlas,
     retrieve_font_from_atlas,
 )
+from .glyphs.retrieve import discover_cjk_fonts, has_font_evidence
 from .harness import run_hierarchical_vlm_harness
 from .measure import iter_native_pages, measure_book
 from .quality import assess_report
@@ -151,15 +152,25 @@ def run_v2_book_pipeline(
         min_instances=3,
         max_chars=150,
     )
-    ret = retrieve_font_from_atlas(
-        atlas, max_eval_chars=28, output_path=fonts_dir / "retrieval.json"
-    )
-    deg = deg.model_copy(update={"delta_px": ret.estimated_delta_px})
+    ret = None
+    if has_font_evidence(atlas):
+        ret = retrieve_font_from_atlas(
+            atlas, max_eval_chars=28, output_path=fonts_dir / "retrieval.json"
+        )
+        deg = deg.model_copy(update={"delta_px": ret.estimated_delta_px})
+        active_font: CandidateFont = ret.best.font
+    else:
+        candidates = discover_cjk_fonts()
+        if not candidates:
+            raise RuntimeError("No installed CJK font available for the provisional template")
+        active_font = candidates[0]
+        write_json(fonts_dir / "retrieval.json", {
+            "status": "insufficient_cjk_evidence", "provisional_font": active_font.font_id,
+        })
     write_json(out / "degradation.json", deg.model_dump())
 
     recon_info: dict[str, Any] | None = None
-    active_font: CandidateFont = ret.best.font
-    if force_reconstruct_font or not ret.library_hit:
+    if ret is not None and (force_reconstruct_font or not ret.library_hit):
         rec = reconstruct_font_from_atlas(
             atlas,
             fonts_dir / "reconstructed.ttf",
@@ -255,7 +266,7 @@ def run_v2_book_pipeline(
         hier_dir.mkdir(exist_ok=True)
         write_json(hier_dir / "template.json", tmpl.model_dump())
         v17_active = eng == "hierarchy"
-        s4_top_families = [r.font.family for r in (ret.rankings or [])[:10] if r.font.family]
+        s4_top_families = [r.font.family for r in (ret.rankings if ret else [])[:10] if r.font.family]
         hier_res = run_hierarchical_vlm_harness(
             program,
             tmpl,
@@ -447,10 +458,11 @@ def run_v2_book_pipeline(
             "punctuation_profile": program.spec.punctuation_profile,
         },
         "s4_font": {
-            "library_hit": ret.library_hit,
+            "library_hit": ret.library_hit if ret else None,
+            "provisional": ret is None,
             "selected_font": active_font.font_id,
-            "margin": ret.margin_top1_top2,
-            "estimated_delta_px": ret.estimated_delta_px,
+            "margin": ret.margin_top1_top2 if ret else None,
+            "estimated_delta_px": ret.estimated_delta_px if ret else None,
             "atlas_chars": len(atlas.entries),
             "atlas_outliers": len(atlas.outliers),
             "reconstructed": recon_info is not None,

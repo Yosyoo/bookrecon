@@ -702,7 +702,7 @@ def _build_page_reference_manifest(
 
     nt_blocks = prog_page.get("nontext_blocks", []) or []
     if nt_blocks:
-        parts.append("=== PREBUILT VECTOR ASSETS (REUSE VERBATIM — ZERO RASTER!) ===")
+        parts.append("=== MEASURED ASSETS ===")
         for idx, nt in enumerate(nt_blocks):
             bx0, by0, bx1, by1 = (float(v) for v in nt["bbox_bp"])
             bw, bh = round(max(8.0, bx1 - bx0), 1), round(max(8.0, by1 - by0), 1)
@@ -791,7 +791,7 @@ def _build_page_reference_manifest(
                     shutil.copy2(ap, dst)
                 cap = str(nt.get("caption", "")).strip()
                 parts.append(
-                    f"[F{idx + 1}] vector pos=({bx0:.0f}..{bx1:.0f}, y={by0:.0f}..{by1:.0f})pt"
+                    f"[F{idx + 1}] {Path(ap).suffix.lower()} pos=({bx0:.0f}..{bx1:.0f}, y={by0:.0f}..{by1:.0f})pt"
                     + (f", caption={cap!r}" if cap else "")
                 )
                 if cap:

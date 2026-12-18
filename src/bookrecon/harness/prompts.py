@@ -306,7 +306,8 @@ def plan_protocol(*, edits: bool, use_mitex: bool) -> str:
         "If correcting a fabricated description on an empty page, replace its body with #box[]. "
         "Roles paragraph, heading, table, rich contain constrained Typst markup. "
         "Use exercise for compact problem or answer groups. Use columns for two or three parallel items "
-        "separated by a line containing only ||. "
+        "separated by a line containing only ||. Keep each column complete, including headings, notes and lists. "
+        "Choose columns even for unequal widths; the compiler measures tracks. Never mix adjacent OCR streams. "
         "Use kv for borderless multi-column key-value or metadata rows (each line `Key :: Value`, or `Col1 || Col2`, "
         "or `K1 :: V1 || K2 :: V2`) instead of fabricating bordered tables. "
         "Roles header and footer contain only the inner page-header or page-footer call without slot wrappers; "
@@ -318,9 +319,23 @@ def plan_protocol(*, edits: bool, use_mitex: bool) -> str:
         "On headerless/footerless standalone pages (frontmatter, title, copyright, colophon, backmatter), "
         "declare @@page-type and bind distinct text groups with R<id>; never write manual coordinates or vertical #v(...) spacing. "
         "row groups horizontally adjacent figures, figure places a standalone figure, both with empty bodies. "
-        "side-left and side-right reference one figure with accompanying prose in the body. "
+        "Use every listed asset exactly once, including small symbols. Neighbour snippets are spatial hints only. "
+        "Check the scan for ownership. For a figure beside text, use side-left or side-right "
+        "(side names the figure), one F ID and only the text in its band. Start a new block where full width resumes. "
+        "Reserve figure for standalone assets. For a single continuous plain Chinese paragraph that wraps alongside "
+        "and then below an uncaptioned figure, use wrap-left or wrap-right with one F ID and the whole unbroken "
+        "paragraph, no markup. The typesetter computes the split. Keep independent side notes parallel to their prose "
+        "using columns or #wrap-box. Return to full width for the next band. "
         "Never write figure paths, image calls, figure sizes or figure captions. The renderer binds figure geometry and captions. "
         "Preserve parallel items as columns rather than variable horizontal spaces."
+    )
+
+
+def incomplete_plan_retry_prompt() -> str:
+    return (
+        "\nMost source text was absent. Compose the complete page again from the scan. "
+        "Check every region through the bottom of the page. Include all independent text groups, "
+        "even when they have different styles or reading directions. Do not return patch targets."
     )
 
 
@@ -333,7 +348,7 @@ _FAILURE_GUIDANCE: dict[str, str] = {
     "format_or_role": (
         "Previous attempt was rejected for invalid protocol syntax or block role. "
         "Emit raw marker lines starting with `@@<role>` (no outer fence, no raw `#image`/`#block-figure`/`#text-region` calls), "
-        "use only allowed lowercase roles (`header`, `footer`, `paragraph`, `heading`, `equation`, `exercise`, `columns`, `kv`, `row`, `figure`, `side-left`, `side-right`, `table`, `rich`), "
+        "use only allowed lowercase roles (`header`, `footer`, `paragraph`, `heading`, `equation`, `exercise`, `columns`, `kv`, `row`, `figure`, `side-left`, `side-right`, `wrap-left`, `wrap-right`, `table`, `rich`), "
         "and ensure `columns`/`kv`/`figure`/`row` bodies follow protocol."
     ),
     "invalid_reference": (
@@ -526,7 +541,7 @@ def build_stage2_compose_prompt(
         "book theme macros (`#h1`–`#h3`, `#theorem-box`, `#theorem-inline`, `#example-block`, `#lead`, `#quote-box`, "
         "`#callout-box`, `#table-block`, `#exercise-block`, `#qed`, `#fn`, `#uwave`) AND orthogonal layout primitives "
         "(`#leader-row` for dotted/aligned rows such as TOCs, `#hanging` for hanging-indent lists such as references, "
-        "`#eq-tag` for same-line right-aligned equation numbers, `#two-col`/`#multi-col`/`grid` for multi-column rows).\n"
+        "`#eq-tag` for same-line right-aligned equation numbers, @@columns for parallel text).\n"
         f"{quote_rule}"
         "2. Paragraph Structure & Alignment (follow measured manifest tags on body prose; untagged lines are wrapped continuations):\n"
         "  - `[PAR-INDENT-2em]`: normal plain paragraph (blank-line separated, NO `#noindent`).\n"
@@ -618,7 +633,7 @@ def build_stage3b_relational_qa_prompt(
         "flush-left continuations (`#noindent`), AND normal 2em-indented paragraphs (remove any stray `#noindent` "
         "on paragraphs that start indented 2em on the scan!).\n"
         "2. FIGURE SIZE & SPATIAL TOPOLOGY: Compare every figure's size and side-by-side / row / wrap placement "
-        "against LEFT; preserve measured IDs and groupings.\n"
+        "against LEFT. Preserve IDs, correct wrong groupings. For overflow restore parallel layout; never omit content.\n"
         f"3. HIERARCHY & FONT DISCIPLINE: {bq_check} Verify theorems, bold lead-ins, wavy underlines, exercises, "
         "and clean running headers (no decorative stamp garbles).\n"
         "4. CONTENT & MATH ACCURACY: Fix any dropped text, OCR typo, missing equation, broken subscript/matrix, "

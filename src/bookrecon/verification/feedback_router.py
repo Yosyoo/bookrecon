@@ -14,6 +14,7 @@ from ..design.specs import BookDesignSpec, PageTemplate, match_or_register_page_
 from ..discovery.clustering import BookDiscoveryResult
 from ..discovery.features import extract_page_layout_features
 from ..ir.nodes import FigureGroupNode, PageIR
+from ..ir.spatial import insertion_slot
 from ..nontext.detect import NonTextRegion
 from ..nontext.reconstruct import reconstruct_vector_diagram
 from ..solver.constraints import SolverParameterBounds
@@ -241,6 +242,7 @@ def attempt_revectorize_page_rasters(
 def inject_missing_figures_into_ir(
     page_ir: PageIR,
     figures: dict[str, Figure],
+    source_page: dict | None = None,
 ) -> tuple[PageIR, list[str]]:
     """Deterministically bind unreferenced page figure assets into `PageIR` without losing any text blocks.
 
@@ -273,7 +275,10 @@ def inject_missing_figures_into_ir(
         for grp in row_groups:
             y0_max = max(figures[k].box[1] for k in grp + [fid])
             y1_min = min(figures[k].box[3] for k in grp + [fid])
-            if y1_min > y0_max:
+            if y1_min > y0_max and all(
+                figures[k].box[2] <= figures[fid].box[0] or figures[fid].box[2] <= figures[k].box[0]
+                for k in grp
+            ):
                 grp.append(fid)
                 grp.sort(key=lambda k: figures[k].box[0])
                 placed = True
@@ -307,11 +312,7 @@ def inject_missing_figures_into_ir(
                     replaced = True
                     break
         if not replaced:
-            top_y = min(figures[k].box[1] for k in grp)
-            if top_y < 200.0 and len(new_roots) > 1:
-                new_roots.insert(0, new_node)
-            else:
-                new_roots.append(new_node)
+            new_roots.insert(insertion_slot(new_roots, figures, grp, source_page), new_node)
         added.extend(grp)
 
     return page_ir.model_copy(update={"root_nodes": new_roots}), added
@@ -473,7 +474,9 @@ class FeedbackRouter:
                 if recompile_ir_fn is None:
                     continue
                 old_ir: PageIR = page_state["page_ir"]
-                patched_ir, added_ids = inject_missing_figures_into_ir(old_ir, page_state["figures"])
+                patched_ir, added_ids = inject_missing_figures_into_ir(
+                    old_ir, page_state["figures"], page_state.get("source_page")
+                )
                 if added_ids:
                     accepted, _new_tel = recompile_ir_fn(page_state, patched_ir)
                     after = _extract_metrics_snapshot(page_state.get("best_tel"))

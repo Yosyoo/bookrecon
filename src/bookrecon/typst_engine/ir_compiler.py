@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import itertools
 import math
+import re
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..formula_markup import math_call, raw_latex
@@ -44,6 +46,39 @@ if TYPE_CHECKING:
     from ..harness.page_plan import Figure
     from ..harness.text_regions import TextRegion
     from ..solver.typography_fit import TypographyParams
+
+
+def flow_theme() -> str:
+    """Keep the measurement helpers local to the wrapper in the stand-alone book theme."""
+    helpers = Path(__file__).with_name("flow.typ").read_text(encoding="utf-8")
+    return (
+        "#let br-wrap(prose, fig: none, width: auto, side: right, depths: (), gap: 0.8em) = {\n"
+        + helpers.replace("#let ", "let ")
+        + """
+        set par(first-line-indent: 0pt, linebreaks: "simple")
+        layout(size => {
+          let art = image(fig, width: width)
+          let h = measure(art).height
+          let gutter = gap.to-absolute()
+          let inset(lo, hi) = {
+            let depth = 0.0
+            for (i, frac) in depths.enumerate() {
+              if h * i / depths.len() <= hi and h * (i+1) / depths.len() >= lo {
+                depth = calc.max(depth, frac)
+              }
+            }
+            if depths.len() == 0 { width } else { width * depth }
+          }
+          if width + gutter + (3em).to-absolute() >= size.width {
+            align(center, art)
+            par(text(prose))
+          } else {
+            flow-beside(prose, art, h, inset, side: side, gap: gutter, bands: calc.max(1, depths.len()))
+          }
+        })
+        }
+        """
+    )
 
 
 def _safe_content(text: str, *, is_typst_markup: bool) -> str:
@@ -98,7 +133,19 @@ def _compile_figure_group(
             raise ValueError("Side figure requires exactly 1 figure")
         side = "left" if node.arrangement == "side_left" else "right"
         beside = _safe_content(node.beside_text, is_typst_markup=node.beside_is_typst_markup)
-        snippet = f"#side-figure(side: {side}, {_fig_args(group[0], node.caption)})[{beside}]"
+        fig = group[0]
+        # Flow only a complete plain CJK paragraph. Rich text and captioned assets
+        # retain native Typst markup in a shared top-aligned grid.
+        prose = node.beside_text.strip()
+        if (node.wrap_prose and not (node.caption or fig.caption) and re.search(r"[一-鿿]", prose)
+                and not re.search(r"[#`$\\*_[\]<>@~\n]", prose)):
+            if any(not 0 <= d <= 1 for d in node.exclusion_depths):
+                raise ValueError("Invalid exclusion depth")
+            profile = "(" + "".join(f"{d}," for d in node.exclusion_depths) + ")"
+            snippet = (f"#br-wrap({encode_typst_string_literal(prose)}, side: {side}, "
+                       f"{_fig_args(fig)}, depths: {profile})")
+        else:
+            snippet = f"#side-figure(side: {side}, {_fig_args(fig, node.caption)})[{beside}]"
     else:
         if len(group) != 1:
             raise ValueError("Block figure requires exactly 1 figure")
@@ -328,7 +375,10 @@ def _compile_node(
         ]
         if node.columns == 1:
             return "\n\n".join(compiled_children)
-        cols = ", ".join(["1fr"] * node.columns)
+        weights = node.track_weights or [1] * node.columns
+        if len(weights) != node.columns or any(not math.isfinite(w) or w <= 0 for w in weights):
+            raise ValueError("Grid requires one positive finite weight per column")
+        cols = ", ".join(f"{w:g}fr" for w in weights)
         args = ", ".join(f"[{c}]" for c in compiled_children)
         eff_rg = max(0.0, node.row_gutter_pt * max(0.4, block_gap_scale))
         return (

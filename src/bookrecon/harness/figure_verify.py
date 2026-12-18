@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+import pdfplumber
+from PIL import Image
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
 from pypdf.generic import ContentStream
@@ -446,6 +448,43 @@ def _extract_page_form_invocations(
     return invocations, page_unverified, has_nested_forms
 
 
+def _png_invocations(pdf_path: Path, page_indices: Sequence[int] | None):
+    """Index visible, losslessly embedded raster pixels once per executed occurrence."""
+    images = []
+    with pdfplumber.open(pdf_path) as doc:
+        for idx in range(len(doc.pages)) if page_indices is None else page_indices:
+            page = doc.pages[idx]
+            for im in page.images:
+                box = tuple(float(im[k]) for k in ("x0", "top", "x1", "bottom"))
+                x, y, r, b = box
+                visible = max(0, min(r, page.width) - max(x, 0)) * max(0, min(b, page.height) - max(y, 0))
+                if visible <= 0 or visible < (r-x)*(b-y)*_MIN_VISIBLE_AREA_RATIO:
+                    continue
+                digest = hashlib.sha256(im["stream"].get_data()).digest()
+                images.append((tuple(im["srcsize"]), digest, idx + 1, box))
+    return images
+
+
+def _verify_png(asset_id, path, images):
+    if images is None:
+        return FigureAssetCheck(asset_id=asset_id, status="unverified", reason="raster_decode_failed")
+    try:
+        with Image.open(path) as img:
+            size = img.size
+            mode = "L" if img.mode in ("L", "LA") else "RGB"
+            digest = hashlib.sha256(img.convert(mode).tobytes()).digest()
+    except (OSError, ValueError):
+        return FigureAssetCheck(asset_id=asset_id, status="unverified", reason="png_decode_failed")
+    for i, (dims, data, page_number, box) in enumerate(images):
+        if dims == size and data == digest:
+            images.pop(i)
+            return FigureAssetCheck(asset_id=asset_id, status="verified", reason="raster_pixels_matched",
+                                    output_page=page_number, bbox_bp=box)
+    if any(dims == size for dims, *_ in images):
+        return FigureAssetCheck(asset_id=asset_id, status="unverified", reason="raster_pixels_differ")
+    return FigureAssetCheck(asset_id=asset_id, status="missing", reason="raster_not_executed")
+
+
 def verify_pdf_vector_figures(
     pdf_path: Path,
     expected_figures: Sequence[str],
@@ -499,6 +538,12 @@ def verify_pdf_vector_figures(
                 if nested:
                     any_nested_forms = True
 
+    rasters = None
+    if any(path and path.suffix.lower() == ".png" for _, _, path, _ in resolved_items):
+        try:
+            rasters = _png_invocations(pdf_path, page_indices)
+        except Exception:  # noqa: BLE001 - unsupported streams provide no proof.
+            rasters = None
     used = [False] * len(invocations)
     checks: list[FigureAssetCheck] = []
 
@@ -521,6 +566,10 @@ def verify_pdf_vector_figures(
                     reason="asset_file_missing",
                 )
             )
+            continue
+
+        if cand_path.suffix.lower() == ".png":
+            checks.append(_verify_png(asset_id, cand_path, rasters))
             continue
 
         if not is_pdf:

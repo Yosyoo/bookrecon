@@ -190,7 +190,27 @@ _ANCHOR_ROLE_TO_ZONE: dict[str, str] = {
 }
 
 
+def _alpha_depths(path: Path, bands: int = 8) -> tuple[list[float], list[float]]:
+    """Conservative edge envelopes. Opaque assets retain their full rectangle."""
+    if path.suffix.lower() != ".png":
+        return [], []
+    from PIL import Image
+
+    with Image.open(path) as image:
+        if "A" not in image.getbands() or image.height < bands:
+            return [], []
+        alpha = image.getchannel("A")
+        w, h = image.size
+        bounds = [
+            alpha.crop((0, i*h//bands, w, ((i+1)*h+bands-1)//bands)).getbbox()
+            for i in range(bands)
+        ]
+    return ([b[2]/w if b else 0.0 for b in bounds], [(w-b[0])/w if b else 0.0 for b in bounds])
+
+
 class Figure(BaseModel):
+    left_depths: list[float] = Field(default_factory=list)
+    right_depths: list[float] = Field(default_factory=list)
     path: str
     box: tuple[float, float, float, float]
     caption: str
@@ -210,7 +230,9 @@ def figure_catalog(page: dict, assets: Path) -> dict[str, Figure]:
         name = Path(item["asset_path"]).name
         if not (assets / name).is_file():
             continue
+        left, right = _alpha_depths(assets / name)
         result[f"F{i}"] = Figure(
+            left_depths=left, right_depths=right,
             path=f"assets/{name}", box=item["bbox_bp"], caption=item.get("caption") or ""
         )
     return result
@@ -230,6 +252,8 @@ class Block(BaseModel):
         "figure",
         "side-left",
         "side-right",
+        "wrap-left",
+        "wrap-right",
         "table",
         "rich",
         "code",
@@ -257,7 +281,7 @@ class Block(BaseModel):
         return [(m[1] == "mitex", m[2]) for m in MATH_CALL.finditer(self.text)]
 
     def region_ref(self, regions: dict[str, TextRegion] | None = None) -> str | None:
-        if self.role in {"row", "figure", "side-left", "side-right"}:
+        if self.role in {"row", "figure", "side-left", "side-right", "wrap-left", "wrap-right"}:
             return None
         if not self.refs:
             return None
@@ -275,7 +299,7 @@ class Block(BaseModel):
         figures: dict[str, Figure],
         regions: dict[str, TextRegion] | None = None,
     ) -> str:
-        if self.role in {"row", "figure", "side-left", "side-right"}:
+        if self.role in {"row", "figure", "side-left", "side-right", "wrap-left", "wrap-right"}:
             if not self.refs or any(ref not in figures for ref in self.refs):
                 raise ValueError("Unknown figure reference")
             group = [figures[ref] for ref in self.refs]
@@ -305,7 +329,7 @@ class Block(BaseModel):
                 if self.text:
                     raise ValueError("Unexpected figure text")
                 return f"#block-figure({group[0].args})"
-            side = self.role.removeprefix("side-")
+            side = self.role.split("-")[-1]
             return f"#side-figure(side: {side}, {group[0].args})[{self.text}]"
         # Validate optional region reference on bindable text blocks; reject refs elsewhere.
         self.region_ref(regions)
@@ -425,7 +449,7 @@ class PagePlan(BaseModel):
         fig_refs = [
             ref
             for b in self.blocks
-            if b.role in {"row", "figure", "side-left", "side-right"}
+            if b.role in {"row", "figure", "side-left", "side-right", "wrap-left", "wrap-right"}
             for ref in b.refs
         ]
         if len(fig_refs) != len(set(fig_refs)):
@@ -483,6 +507,25 @@ class PagePlan(BaseModel):
             r"\1",
             "\n\n".join(parts),
         )
+
+    def with_recovered_figures(self, roots) -> PagePlan:
+        """Expose injected assets to numbered VLM edits while retaining page slots."""
+        body_ids = [i for i, b in enumerate(self.blocks) if b.role not in {"header", "footer"}]
+        if not any(n.id.startswith("B_rec_") for n in roots):
+            return self
+        body = []
+        for node in roots:
+            if node.id.startswith("B_rec_"):
+                role = "row" if len(node.asset_refs) > 1 else "figure"
+                body.append(Block(role=role, refs=node.asset_refs, text=""))
+            elif re.fullmatch(r"B[1-9]\d*", node.id) and int(node.id[1:]) - 1 in body_ids:
+                body.append(self.blocks[int(node.id[1:]) - 1])
+            else:
+                raise ValueError("Cannot map recovered IR to plan")
+        return self.model_copy(update={"blocks": [
+            *(b for b in self.blocks if b.role == "header"), *body,
+            *(b for b in self.blocks if b.role == "footer"),
+        ]})
 
     def numbered(self) -> str:
         lines: list[str] = []
@@ -683,26 +726,21 @@ def recover_plan_references(plan: PagePlan) -> tuple[PagePlan, list[str]]:
     avail_fig_set = set(avail_figs)
     avail_reg_set = set(plan.regions.keys())
 
-    # Pass 1: Detect global constant-offset figure ID shift (e.g. F0,F1 -> F1,F2 or F2,F3 -> F1,F2)
-    raw_fig_refs: list[str] = [
-        ref
-        for b in plan.blocks
-        if b.role in {"row", "figure", "side-left", "side-right"}
-        for ref in b.refs
-    ]
-    unique_raw_figs = list(dict.fromkeys(raw_fig_refs))
+    # A region identifier can never designate a figure. Reserve declared
+    # assets before recovering unknown IDs, regardless of record order.
+    raw_fig_refs = {
+        ref for b in plan.blocks
+        if b.role in {"row", "figure", "side-left", "side-right", "wrap-left", "wrap-right"}
+        for ref in b.refs if ref.startswith("F")
+    }
+    reserved = raw_fig_refs & avail_fig_set
+    unknown = raw_fig_refs - avail_fig_set
+    unused = avail_fig_set - reserved
     remap_table: dict[str, str] = {}
-    if (
-        unique_raw_figs
-        and avail_figs
-        and any(r not in avail_fig_set for r in unique_raw_figs)
-        and len(unique_raw_figs) == len(avail_figs)
-    ):
-        for old_r, new_r in zip(unique_raw_figs, avail_figs, strict=True):
-            if old_r != new_r:
-                remap_table[old_r] = new_r
-        if remap_table:
-            notes.append(f"remapped_figure_ids:{remap_table}")
+    if len(unknown) == len(unused) == 1:
+        remap_table[next(iter(unknown))] = next(iter(unused))
+        notes.append(f"remapped_figure_ids:{remap_table}")
+    recover_as_group = bool(unknown and not reserved and len(unknown) == len(avail_figs) > 1)
 
     used_figs: set[str] = set()
     seen_slots: set[str] = set()
@@ -718,7 +756,7 @@ def recover_plan_references(plan: PagePlan) -> tuple[PagePlan, list[str]]:
             repaired_blocks.append(b)
             continue
 
-        if b.role in {"row", "figure", "side-left", "side-right"}:
+        if b.role in {"row", "figure", "side-left", "side-right", "wrap-left", "wrap-right"}:
             mapped_refs = [remap_table.get(r, r) for r in b.refs]
             kept_refs: list[str] = []
             for r in mapped_refs:
@@ -726,15 +764,7 @@ def recover_plan_references(plan: PagePlan) -> tuple[PagePlan, list[str]]:
                     kept_refs.append(r)
                     used_figs.add(r)
                 elif r not in avail_fig_set:
-                    # Try binding next unused available figure asset
-                    unused = [u for u in avail_figs if u not in used_figs]
-                    if unused:
-                        replacement = unused[0]
-                        kept_refs.append(replacement)
-                        used_figs.add(replacement)
-                        notes.append(f"rebound_unknown_figure:{r}->{replacement}")
-                    else:
-                        notes.append(f"dropped_unknown_figure:{r}")
+                    notes.append(f"dropped_unknown_figure:{r}")
                 else:
                     notes.append(f"dropped_duplicate_figure:{r}")
 
@@ -742,6 +772,13 @@ def recover_plan_references(plan: PagePlan) -> tuple[PagePlan, list[str]]:
                 if b.text.strip():
                     repaired_blocks.append(Block(role="paragraph", refs=[], text=b.text))
                     notes.append(f"downgraded_figure_block_to_paragraph:{b.role}")
+                continue
+            if b.role in {"figure", "row"} and b.text.strip():
+                # Keep prose even if the number of surviving references changes the role.
+                role = "figure" if len(kept_refs) == 1 else "row"
+                repaired_blocks.append(Block(role=role, refs=kept_refs, text=""))
+                repaired_blocks.append(Block(role="paragraph", refs=[], text=b.text))
+                notes.append(f"split_attached_text_from_{b.role}")
                 continue
             if b.role == "row" and len(kept_refs) == 1:
                 repaired_blocks.append(Block(role="figure", refs=kept_refs, text=""))
@@ -751,17 +788,11 @@ def recover_plan_references(plan: PagePlan) -> tuple[PagePlan, list[str]]:
                 repaired_blocks.append(Block(role="row", refs=kept_refs, text=""))
                 notes.append(f"promoted_multi_figure_to_row:{kept_refs}")
                 continue
-            if b.role in {"side-left", "side-right"} and len(kept_refs) > 1:
+            if b.role in {"side-left", "side-right", "wrap-left", "wrap-right"} and len(kept_refs) > 1:
                 repaired_blocks.append(b.model_copy(update={"refs": [kept_refs[0]]}))
                 for extra_ref in kept_refs[1:]:
                     repaired_blocks.append(Block(role="figure", refs=[extra_ref], text=""))
                 notes.append(f"split_extra_side_figure_refs:{kept_refs}")
-                continue
-            if b.role in {"figure", "row"} and b.text.strip():
-                # Preserve accidentally attached caption/prose text as a paragraph below the figure
-                repaired_blocks.append(b.model_copy(update={"refs": kept_refs, "text": ""}))
-                repaired_blocks.append(Block(role="paragraph", refs=[], text=b.text))
-                notes.append(f"split_attached_text_from_{b.role}")
                 continue
             repaired_blocks.append(b.model_copy(update={"refs": kept_refs}))
             continue
@@ -780,7 +811,9 @@ def recover_plan_references(plan: PagePlan) -> tuple[PagePlan, list[str]]:
 
     # Ensure no empty-body page if all non-slot blocks were dropped
     non_slot = [b for b in repaired_blocks if b.role not in {"header", "footer"}]
-    if not non_slot and avail_figs:
+    # With multiple unknowns and no trustworthy bindings, keep every
+    # asset standalone instead of guessing which paragraph it belongs to.
+    if (not non_slot or recover_as_group) and avail_figs:
         for fid in avail_figs:
             if fid not in used_figs:
                 repaired_blocks.append(Block(role="figure", refs=[fid], text=""))

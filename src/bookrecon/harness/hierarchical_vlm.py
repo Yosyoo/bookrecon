@@ -39,6 +39,7 @@ import json
 import re
 import shutil
 import time
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -104,6 +105,7 @@ from ..glyphs.role_font_matcher import (
     verify_pdf_embedded_fonts,
 )
 from ..ir import PageIR, page_plan_to_ir
+from ..ir.spatial import parallel_recovery_candidate, spatial_hints
 from ..nontext.layout import run_doclayout_bp
 from ..program import BookProgram
 from ..punctuation import infer_book_period_style, normalize_text_period_style
@@ -129,7 +131,7 @@ from ..typst_engine.compiler import (
     measure_typst_linebox_ratio,
     mitex_available,
 )
-from ..typst_engine.ir_compiler import compile_page_ir
+from ..typst_engine.ir_compiler import compile_page_ir, flow_theme
 from ..typst_engine.literals import escape_plain_segment
 from ..typst_engine.palette import BookTypstPalette, build_typst_palette
 from ..util import file_hash, write_json
@@ -190,6 +192,7 @@ from .prompts import (
     build_stage3a_global_calibration_prompt,
     build_stage3b_relational_qa_prompt,
     build_theme_api_doc,
+    incomplete_plan_retry_prompt,
     repair_plan_prompt,
 )
 from .standalone_spacing import STANDALONE_PAGE_TYPES, try_standalone_spacing_variant
@@ -428,6 +431,8 @@ class RelationalPageTelemetry(BaseModel):
     literal_dollar_leaks: int = 0
     style_violations_stripped: int = 0
     missing_lines: list[str] = Field(default_factory=list)
+    # Source token deficits (including multiplicity), used only within a run.
+    text_deficits: dict[str, int] = Field(default_factory=dict, exclude=True)
     missing_formulas: list[str] = Field(default_factory=list)
     missing_figures: list[str] = Field(default_factory=list)
     unverified_figures: list[str] = Field(default_factory=list)
@@ -1089,9 +1094,9 @@ def compile_book_theme_typst(
         "  ]",
         "  let txt_blk = [#set par(justify: true); #body]",
         "  if side == right {",
-        "    grid(columns: (1fr, width), column-gutter: 12pt, align: horizon, txt_blk, img_blk)",
+        "    grid(columns: (1fr, width), column-gutter: 12pt, align: top, txt_blk, img_blk)",
         "  } else {",
-        "    grid(columns: (width, 1fr), column-gutter: 12pt, align: horizon, img_blk, txt_blk)",
+        "    grid(columns: (width, 1fr), column-gutter: 12pt, align: top, img_blk, txt_blk)",
         "  }",
         "  if below != none {",
         "    v(0.20em)",
@@ -1278,6 +1283,7 @@ def compile_book_theme_typst(
         f"#let _EX_LEAD_WT = {ex_wt}",
         "",
     ]
+    lines.append(flow_theme())
     custom_code = (spec.custom_theme_typst or "").strip()
     if custom_code:
         lines.extend(
@@ -2380,19 +2386,21 @@ def _verify_page_structural(
     expected_tables: int = 0,
     output_page_indices: Sequence[int] | None = None,
     pdf_reader: PdfReader | None = None,
+    asset_sha_cache: dict[Path, tuple[str | None, str | None]] | None = None,
     is_blank_page: bool = False,
     template_id: str | None = None,
 ) -> RelationalPageTelemetry:
     """Objective non-pixel structural & content verifier (recall, overflow, collisions, figure & formula presence)."""
-    from collections import Counter
-
     from ..bench.strict_eval import _count_char_overlap_collisions
     from ..solver.vertical_budget import measure_pdf_overflow_pt
 
     with pdfplumber.open(pdf_path) as pdf:
-        ext_all = "\n".join(pg.extract_text() or "" for pg in pdf.pages)
-        collisions = sum(_count_char_overlap_collisions(pg.chars or []) for pg in pdf.pages)
-    ov_meas = measure_pdf_overflow_pt(pdf_path) if actual_pages > 1 else None
+        pages = pdf.pages if output_page_indices is None else [pdf.pages[i] for i in output_page_indices]
+        ext_all = "\n".join(pg.extract_text() or "" for pg in pages)
+        # Physical glyph stream is independent of how pdfplumber merges neighbouring columns.
+        glyphs = "".join(ch["text"] for pg in pages for ch in pg.chars)
+        collisions = sum(_count_char_overlap_collisions(pg.chars or []) for pg in pages)
+    ov_meas = measure_pdf_overflow_pt(pdf_path) if actual_pages > 1 and output_page_indices is None else None
     overflow_pt = float(ov_meas.overflow_pt) if ov_meas is not None else 0.0
 
     ext_cjk_stream = "".join(_RE_CJK.findall(ext_all))
@@ -2449,6 +2457,9 @@ def _verify_page_structural(
             else 1.0
         )
 
+    ref_tokens = Counter(ref_cjk)
+    ref_tokens.update(re.findall(r"[a-z0-9]", " ".join(ref_lines).lower()))
+    deficits = ref_tokens - Counter(glyphs.lower())
     missing_formulas: list[str] = []
     formula_recall = 1.0
     if ref_formulas:
@@ -2467,6 +2478,7 @@ def _verify_page_structural(
         composed_typst,
         page_indices=output_page_indices,
         reader=pdf_reader,
+        asset_sha_cache=asset_sha_cache,
     )
     missing_figures = fig_summary.missing_figures
     unverified_figures = fig_summary.unverified_figures
@@ -2493,7 +2505,8 @@ def _verify_page_structural(
         bare_math_leaks=bare_math_leaks,
         literal_dollar_leaks=literal_dollars,
         style_violations_stripped=violations_stripped,
-        missing_lines=missing_lines[:8],
+        missing_lines=missing_lines,
+        text_deficits=dict(deficits),
         missing_formulas=missing_formulas[:5],
         missing_figures=missing_figures,
         unverified_figures=unverified_figures,
@@ -2532,17 +2545,29 @@ def _structural_score(tel: RelationalPageTelemetry, *, include_char_pos: bool = 
     return sc
 
 
+def _needs_fresh_composition(tel: RelationalPageTelemetry, ref_lines: list[str]) -> bool:
+    """A block patch is ill-defined if most of the page has no target blocks."""
+    return tel.compiled_via_fallback or (
+        not tel.is_blank_page and len(ref_lines) >= 2
+        and 2 * len(tel.missing_lines) > len(ref_lines) and tel.cjk_recall < 0.5
+    )
+
+
 def _content_regressed(tel: RelationalPageTelemetry, prev: RelationalPageTelemetry) -> bool:
     return (
         tel.missing_tables > prev.missing_tables
-        or len(tel.missing_lines) > len(prev.missing_lines)
-        or len(tel.missing_formulas) > len(prev.missing_formulas)
-        or len(tel.missing_figures) > len(prev.missing_figures)
+        or bool(Counter(tel.text_deficits) - Counter(prev.text_deficits))
+        or bool(Counter(tel.missing_lines) - Counter(prev.missing_lines))
+        or bool(Counter(tel.missing_formulas) - Counter(prev.missing_formulas))
+        or bool(Counter(tel.missing_figures) - Counter(prev.missing_figures))
+        or bool(Counter(tel.unverified_figures + tel.missing_figures)
+                - Counter(prev.unverified_figures + prev.missing_figures))
         or len(tel.unverified_figures) > len(prev.unverified_figures)
         or tel.missing_blockquote > prev.missing_blockquote
         or tel.formula_recall < prev.formula_recall
         or tel.figure_recall < prev.figure_recall
         or tel.num_token_recall < prev.num_token_recall
+        or (tel.page_count < prev.page_count and tel.cjk_recall < prev.cjk_recall)
         or tel.cjk_recall < prev.cjk_recall - 0.008
         or tel.bigram_recall < prev.bigram_recall - 0.008
     )
@@ -2682,6 +2707,15 @@ def _prefer_candidate_with_reason(
     # render alone is not evidence that the new render fixed it.
     if _content_regressed(tel, prev):
         return False, "content_regressed"
+    # The same partial order applies in either arrival order. A spill is
+    # diagnostic, but dropping recovered material is never a layout fix.
+    if _content_regressed(prev, tel) and (
+        tel.page_count != prev.page_count or tel.missing_figures != prev.missing_figures
+        or tel.missing_lines != prev.missing_lines or tel.text_deficits != prev.text_deficits
+        or tel.missing_tables != prev.missing_tables or tel.missing_formulas != prev.missing_formulas
+    ):
+        return True, "content_restored"
+
     if tel.page_count > prev.page_count:
         return False, "overflow_regressed"
     if tel.page_count < prev.page_count:
@@ -4020,6 +4054,8 @@ def run_hierarchical_vlm_harness(
         if len(formula_refs) > len(ref_formulas):
             ref_formulas = [item.latex for item in formula_refs]
         figures = figure_catalog(prog_page, asset_dir)
+        if v17_mode and figures:
+            manifest_txt += "\n" + spatial_hints(prog_page, figures)
         expected_figs = collect_expected_figures(prog_page, asset_dir)
         expected_tables = len(re.findall(r"\[TABLE #\d+\]", manifest_txt))
 
@@ -4260,8 +4296,6 @@ def run_hierarchical_vlm_harness(
                     mono = (style.mono_family if style else "") or inferred_fonts.latin_mono_family
                     family = catalog.typst_name(mono) if catalog.has_family(mono) else mono
                     calibrate_code_size(node, st["source_page"], family, tuple(palette.font_dirs))
-        if evidence_store is not None:
-            evidence_store.save_page_ir(st["pnum"], pir.model_dump())
         return pir
 
     def _compile_page_candidate(
@@ -4468,6 +4502,20 @@ def run_hierarchical_vlm_harness(
                             )
                             return eb or raw_b
 
+                        solver_base = _verify_page_structural(
+                            Path(res.pdf_path), st["pnum"], st["ref_cjk"], st["ref_lines"], st["ref_formulas"],
+                            st["expected_figs"], cand_body, res.page_count, res.total_image_xobjects, violations,
+                            expected_tables=st["expected_tables"],
+                        )
+
+                        def _solver_recall(path: Path, body: str, base=solver_base) -> tuple[float, float, bool]:
+                            check = _verify_page_structural(
+                                path, st["pnum"], st["ref_cjk"], st["ref_lines"], st["ref_formulas"],
+                                st["expected_figs"], body, len(PdfReader(str(path)).pages), 0, 0,
+                                expected_tables=st["expected_tables"],
+                            )
+                            return check.cjk_recall, check.figure_recall, not _content_regressed(check, base)
+
                         solve_out = solve_page_ir_with_real_typst(
                             page_ir,
                             theme_typ=cur_theme_typ,
@@ -4497,6 +4545,7 @@ def run_hierarchical_vlm_harness(
                             use_mitex=use_mitex,
                             ppi=ppi,
                             max_evals=7 if (res.page_count > 1 or solver_bounds_override is not None) else 4,
+                            recall_eval_fn=_solver_recall,
                             enforce_body_fn=_enforce_for_solver,
                             split_slots_fn=_split_page_slots,
                         )
@@ -4518,9 +4567,11 @@ def run_hierarchical_vlm_harness(
                                 "budget_feasible": solve_out.vertical_budget.feasible if solve_out.vertical_budget else None,
                             },
                         )
-                        if solve_out.winning_compile_res is not None and (
-                            solve_out.improved or solve_out.winning_compile_res.page_count < res.page_count
-                        ):
+                        if (solve_out.winning_compile_res is not None
+                                and solve_out.solve_result is not None
+                                and solve_out.solve_result.best.content_preserved
+                                and (solve_out.improved or solve_out.winning_compile_res.page_count < res.page_count)):
+
                             cand_body = solve_out.winning_body
                             setup = solve_out.winning_setup
                             res = solve_out.winning_compile_res
@@ -4702,6 +4753,9 @@ def run_hierarchical_vlm_harness(
                 "stage": "page_verified",
                 "selected": selected,
                 "selection_reason": selection_reason,
+                "missing_line_count": len(tel.missing_lines),
+                "missing_token_count": sum(tel.text_deficits.values()),
+                "bigram_recall": tel.bigram_recall,
                 "fallback": fallback,
                 "compiled_via_ir": tel.compiled_via_ir,
                 "template_id": tel.template_id,
@@ -4952,21 +5006,36 @@ def run_hierarchical_vlm_harness(
 
     def _router_recompile_ir(st_p: dict[str, Any], new_ir: PageIR) -> tuple[bool, Any]:
         prev_best = st_p.get("best_tel")
-        cb_r, setup_r, cres_r, viol_r = _compile_page_candidate(
-            st_p, new_ir, theme_typ, rnd=max(1, prev_best.rounds_executed if prev_best else 1), allow_micro_fit=False
-        )
-        if not (cb_r and setup_r and cres_r and cres_r.page_images):
-            return False, prev_best
-        old_best_id = id(st_p.get("best_tel"))
-        _evaluate_and_update_state(
-            st_p, cb_r, setup_r, cres_r, viol_r, rnd=max(1, prev_best.rounds_executed if prev_best else 1)
-        )
-        accepted = id(st_p.get("best_tel")) != old_best_id
+        plan = st_p.get("plan")
+        if plan is not None:
+            try:
+                plan = plan.with_recovered_figures(new_ir.root_nodes)
+            except ValueError:
+                return False, prev_best
+        candidates: list[PageIR | PagePlan] = [new_ir]
+        if plan is not None and plan is not st_p.get("plan"):
+            recovered = {fid for node in new_ir.root_nodes if node.id.startswith("B_rec_")
+                         for fid in node.asset_refs}
+            parallel = parallel_recovery_candidate(plan, st_p.get("source_page"), recovered)
+            candidates = [plan] if parallel is None else [parallel, plan]
+        rnd = max(1, prev_best.rounds_executed if prev_best else 1)
+        for candidate in candidates:
+            prior = st_p.get("best_tel")
+            cb_r, setup_r, cres_r, viol_r = _compile_page_candidate(
+                st_p, candidate, theme_typ, rnd=rnd, allow_micro_fit=False
+            )
+            if cb_r and setup_r and cres_r and cres_r.page_images:
+                _evaluate_and_update_state(st_p, cb_r, setup_r, cres_r, viol_r, rnd=rnd)
+            if len(candidates) > 1:
+                _append_trace(trace_file, {
+                    "stage": "figure_binding_trial", "page": st_p["pnum"],
+                    "placement": "standalone" if candidate is plan else "parallel",
+                    "selected": prior is not st_p.get("best_tel"),
+                })
+        accepted = prev_best is not st_p.get("best_tel")
         if accepted:
-            st_p["page_ir"] = new_ir
             st_p["feedback_actions_count"] = int(st_p.get("feedback_actions_count", 0)) + 1
-            if evidence_store is not None:
-                evidence_store.save_page_ir(st_p["pnum"], new_ir.model_dump())
+
         return accepted, st_p.get("best_tel")
 
     def _router_solve_page(st_p: dict[str, Any], bounds_ov: SolverParameterBounds | None) -> Any:
@@ -5277,12 +5346,18 @@ def run_hierarchical_vlm_harness(
                 continue
             tel: RelationalPageTelemetry = st["cur_tel"]
 
-            if tel.compiled_via_fallback:
-                # Never show an OCR-only draft to the model as a semantic starting point.
+            if _needs_fresh_composition(tel, st["ref_lines"]):
+                _append_trace(trace_file, {
+                    "stage": "fresh_composition", "page": st["pnum"], "round": rnd,
+                    "reason": "fallback" if tel.compiled_via_fallback else "majority_text_missing",
+                })
+                # Retry from the original scan within the existing round budget.
                 retry_prompt = build_stage2_compose_prompt(
                     **st["compose_prompt_kwargs"],
                     prior_failure=st.get("last_plan_failure"),
                 )
+                if not tel.compiled_via_fallback:
+                    retry_prompt += incomplete_plan_retry_prompt()
                 raw = call_mllm_vision(retry_prompt, [st["scan_clean_bgr"]], vlm_config,
                                        max_tokens=4096, temperature=0.0)
                 compose(st, raw, rnd)
@@ -5318,7 +5393,7 @@ def run_hierarchical_vlm_harness(
                 hard_issues=hard_issues,
                 layout_hint=_build_layout_hint(tel.layout),
                 cur_body=st["plan"].numbered(),
-                figure_ids=", ".join(st["figures"]),
+                figure_ids=spatial_hints(st["source_page"], st["figures"]),
                 region_ids=", ".join(st.get("text_regions") or {}),
                 include_blockquote=bool(st.get("has_quote_blocks", False)),
                 use_mitex=use_mitex,
@@ -5416,7 +5491,7 @@ def run_hierarchical_vlm_harness(
                 hard_issues=["unaccounted_dark_region"] if tel.lost_dark_region else [],
                 layout_hint=_build_layout_hint(tel.layout),
                 cur_body=st["plan"].numbered() if st.get("plan") is not None else "",
-                figure_ids=", ".join(st["figures"]),
+                figure_ids=spatial_hints(st["source_page"], st["figures"]),
                 region_ids=", ".join(st.get("text_regions") or {}),
                 include_blockquote=bool(st.get("has_quote_blocks", False)),
                 use_mitex=use_mitex,
@@ -5502,19 +5577,19 @@ def run_hierarchical_vlm_harness(
     with pdfplumber.open(final_compile.pdf_path) as pdf:
         for st, tel in zip(page_states, page_tels, strict=True):
             tel.output_page_start = offset + 1
-            if st["expected_figs"]:
-                final_fig_summary = verify_pdf_vector_figures(
-                    Path(final_compile.pdf_path),
-                    st["expected_figs"],
-                    st["best_body"],
-                    page_indices=range(offset, offset + tel.page_count),
-                    reader=book_pdf_reader,
-                    asset_sha_cache=asset_sha_cache,
-                )
-                tel.figure_recall = final_fig_summary.figure_recall
-                tel.missing_figures = final_fig_summary.missing_figures
-                tel.unverified_figures = final_fig_summary.unverified_figures
-                tel.figure_verifications = final_fig_summary.checks
+            final_check = _verify_page_structural(
+                Path(final_compile.pdf_path), st["pnum"], st["ref_cjk"], st["ref_lines"],
+                st["ref_formulas"], st["expected_figs"], st["best_body"], tel.page_count,
+                tel.image_xobjects, tel.style_violations_stripped,
+                output_page_indices=range(offset, offset + tel.page_count),
+                require_blockquote=bool(st.get("has_quote_blocks", False)),
+                expected_tables=st["expected_tables"], is_blank_page=tel.is_blank_page,
+                pdf_reader=book_pdf_reader, asset_sha_cache=asset_sha_cache,
+            )
+            for field in ("cjk_recall", "bigram_recall", "num_token_recall", "missing_lines",
+                          "text_deficits", "char_overlap_collisions", "figure_recall", "missing_figures",
+                          "unverified_figures", "figure_verifications", "bare_math_leaks", "literal_dollar_leaks"):
+                setattr(tel, field, getattr(final_check, field))
             ren = cv2.imread(final_compile.page_images[offset], cv2.IMREAD_GRAYSCALE)
             if offset < len(pdf.pages):
                 tel.lost_dark_region = lost_dominant_dark_region(st["scan_g"], ren)
@@ -5562,6 +5637,8 @@ def run_hierarchical_vlm_harness(
                 )
             ]
             tel.page_status = _classify_page_status(tel)
+            if evidence_store is not None and st.get("page_ir") is not None:
+                evidence_store.save_page_ir(st["pnum"], st["page_ir"].model_dump())
             if st["plan"] is not None:
                 tel.region_feedback = associate_regions_to_blocks(
                     st["plan"].blocks,

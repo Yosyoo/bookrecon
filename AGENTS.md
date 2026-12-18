@@ -1,6 +1,6 @@
 # AGENTS.md — BookRecon Collaborator Guide
 
-This repository implements **BookRecon** (default engine `hierarchy`), an evidence-preserving scanned-book layout inversion and pure-vector Typst reconstruction system. Read this guide before modifying code, prompts, or models.
+This repository implements **BookRecon** (default engine `hierarchy`), an evidence-preserving scanned-book layout inversion and Typst reconstruction system targeting fully vector output. Read this guide before modifying code, prompts, or models.
 
 ---
 
@@ -29,9 +29,17 @@ Preserve `enforce_page_hierarchy_constraints`. Reject page-local style overrides
 
 - Keep Typst as the only production typesetter. Extend the existing IR, compiler and theme. Model independent regions, continuous content streams and spatial relationships separately. Let the VLM interpret ambiguous reading order, grouping and wrap intent. Derive dimensions from measured evidence and use Typst to measure actual fit.
 - Prefer native flow, nested grids, unequal tracks and spans. Reserve anchored placement for independent regions, with explicit clearance. Preserve editable paragraphs. Do not trace source lines or glyph coordinates, pre-split text by hand, or shrink fonts and illustrations to hide overflow.
-- Contour wrapping and automatic continuation across unequal frames are research directions. The [synthetic macro demonstration](examples/typst-layout/demo.typ) does not establish production integration or successful scan inversion. Test synthetic variants with changed widths, sides, fonts and text lengths. Check extracted text order, missing or duplicated spans, collisions, overflow and image objects. Then evaluate unseen books with real VLM inference. Never present manual structure replay as an end-to-end result.
+- The hierarchy path supports measured parallel tracks and one-sided CJK plain-text flow through `FigureGroupNode` and `typst_engine/flow.typ`. Use `side-left/right` for parallel rich text and `wrap-left/right` for a single continuous plain paragraph. Opaque figures require a rectangular exclusion. Arbitrary frame chains and rich-text contour flow remain research directions. The [synthetic macro demonstration](examples/typst-layout/demo.typ) does not establish production integration or successful scan inversion. Test synthetic variants with changed widths, sides, fonts and text lengths. Check extracted text order, missing or duplicated spans, collisions, overflow and image objects. Then evaluate unseen books with real VLM inference. Never present manual structure replay as an end-to-end result.
 
 The [legacy audit](docs/LEGACY_AUDIT.md) tracks shared dependencies and unreferenced candidates.
+
+### Candidate selection and evidence
+
+- Keep figure IDs and text region IDs separate. Reserve valid asset references before recovering unknown IDs. Preserve prose through reference repairs. Synchronize recovered figures with the editable plan, and export the selected IR only.
+- Compare missing identities and multiplicities across candidates, including repeated text. Run the content guard in the actual Typst solver. Keep a content-restoring spill as a diagnostic candidate. Test both candidate orders and reject substitutions that hide new omissions behind equal counts.
+- Preserve the outer region when deriving inner tracks. Require independent source lines, unique cell matches and shared gutter evidence within that region. Keep the equal-width fallback when evidence is insufficient. Offer parallel recovery only for an unambiguous neighbour and compare both rendered variants.
+- Audit the final PDF using each source page’s output range, including spills. A PNG pixel match establishes asset presence only. Check placement, duplication, occlusion and strict-vector policy separately. Report OCR omissions, invalid plans, fallback retries, visual verification and delivery status independently.
+- Check `page_verified`, `figure_binding_trial` and `fresh_composition` events in `hierarchy_typst/trace.jsonl` alongside `solver_trace.jsonl`. A retry after majority text loss uses the existing round budget. Compare frozen inputs and identify any calibration overlap before making generalization claims.
 
 ### Compatibility
 
@@ -75,6 +83,8 @@ The [legacy audit](docs/LEGACY_AUDIT.md) tracks shared dependencies and unrefere
 | `src/bookrecon/discovery/`, `design/`, `evidence/` | Page templates, style inference and source provenance |
 | `src/bookrecon/harness/page_plan.py`, `src/bookrecon/ir/` | Semantic edits, region references and typed layout nodes |
 | `src/bookrecon/typst_engine/ir_compiler.py`, `src/bookrecon/solver/` | Compile and evaluate layout candidates |
+| `src/bookrecon/ir/spatial.py`, `typst_engine/flow.typ` | Neighbour evidence, measured tracks and native paragraph flow |
+| `src/bookrecon/harness/figure_verify.py` | Executed PDF forms and lossless PNG verification |
 | `src/bookrecon/verification/`, `src/bookrecon/quality.py` | Feedback routing, final checks and delivery status |
 | `src/bookrecon/studio/` | Local workbench |
 | `src/bookrecon/v2_pipeline.py` | End-to-end CLI/API pipeline orchestrator (production and comparison engines) |
@@ -111,6 +121,9 @@ Use the project virtualenv (`.venv`, Python 3.12, `uv`-managed):
 # Run full automated test suite
 .venv/bin/pytest tests/ -q
 
+# Candidate conservation, region binding and real Typst flow
+.venv/bin/pytest tests/test_content_conservation.py tests/test_region_flow.py -q
+
 # Fast targeted v15 suite
 .venv/bin/pytest tests/test_whole_book_v15.py -q
 ```
@@ -125,8 +138,9 @@ Use the project virtualenv (`.venv`, Python 3.12, `uv`-managed):
 
 ## 5. Known Boundaries & Open Directions
 
-- **Primary target**: Simplified Chinese horizontal single-column books (textbooks, humanities/social monographs, mixed STEM/tables/diagrams). Multi-column/vertical/non-CJK books will need explicit multi-column reading order (e.g., `PP-DocLayoutV4` once packaged for ONNX) and script-aware metrics.
-- **Architectural consensus & next directions**:
-  1. **Keep Typst as the single rendering backend** (do NOT introduce a second HarfBuzz/PDF backend unless a strict ancient-book/exam-sheet millimeter-alignment requirement arises); optimize micro-typography via `mitex`, font-width calibration, and paragraph-level tracking.
-  2. **Fine-grained inline perception**: span-level bold/script detection (e.g., whole-paragraph bold definitions and inline bold lead-ins) and deterministic baseline wavy-underline recall.
-  3. **External blind-book corpus validation**: verify generalization on unseen non-CJK, multi-column (`PP-DocLayoutV4` once ONNX-packaged), wireless-table, and photographed/curved-spine books.
+The primary target remains horizontal Simplified Chinese books. The [README regression summary](README.md) records known failures. Treat cross-book validation and synthetic compiler checks as separate evidence.
+
+1. Track paragraphs, captions, notes, formulas and figures independently of model output. Diagnose missing or duplicated content before optimizing fit. Candidate selection cannot restore material absent from every candidate.
+2. Extend the existing PageIR and Typst compiler for compound side regions containing multiple blocks beside one continuous stream. Keep explicit reading order and source provenance. Test nested layouts in both orientations.
+3. Check script-specific metrics, word boundaries, font weight, formula leakage and vertical marginalia. Keep independent text-layer audits separate from reconstruction inputs and retain original scores.
+4. Evaluate on unseen books with targets excluded from calibration. Preserve failed attempts and report exactly which datasets ran on each revision.

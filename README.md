@@ -1,17 +1,35 @@
 # BookRecon
 
-基于多模态视觉反馈的扫描书籍版式反演与保真重建系统（**全书版式普查 + 全局层级约束 VLM + Typst 0.15 纯矢量引擎**）。
+BookRecon 从扫描书页反推整本书的版式，生成可编辑的 Typst 源码和 PDF。默认引擎 `hierarchy` 使用真实多模态模型理解页面结构，使用 Typst 0.15 排版。当前主要面向横排简体中文书籍，复杂版面仍处于实验阶段。
 
-核心分工原则：
-1. **Stage 0（全书版式普查 + 客观物理测绘 + 高召回内容提取）**：
-   - `spec/book_census.py` 在 2–4 秒内跨整本 450 页扫描书做纯 CV 奇偶页对开抽样，提取全书共识（真实扉页偏移后的奇偶页眉/页脚镜像、页眉线型、页码装饰符、脚注圆圈标号、2D 句号拓扑 `．`/`。` 与全书结构原型分布），自动精选 6 张跨原型代表页并生成三联视觉展板（全书原型总览、奇偶页眉页脚放大图、表格/脚注/引文/定理原生细部图）。
-   - 配合确定性 S2–S5 物理测绘与本地 PaddleOCR / PaddleOCR-VL-1.6 完成裁切开本、奇偶页边距、亚像素字号/行距、多脚本字库检索与带边界保护/图注剥离的纯矢量图重建。
-2. **Stage 1（全书级层级反演 → 锁定 `book_theme.typ` 与跨章缓存 `--spec-cache`）**：VLM 基于整本书三联视觉展板与全书统计共识一次性反演并锁定 `BookHierarchySpec`（支持通过 `--spec-cache` 在同一本书的不同章节间锁定主题复用），确定性编译为全局锁定的 Typst 0.15 主题（含 `#wrap-box` / `#side-figure` / `#figure-row` / `#indent-quote` / `#table-block` / `#vcell` / `#eq-tag` / `#uwave` / `#fn`）。
-3. **Stage 1.5–3（300-DPI 复杂表格子检查器 + 硬约束单页排版 + 零红蓝图空间关系质检）**：对复杂多列/多层合并/竖排表头表格自动裁剪 300-DPI 高清图并叠加纯 CV 网格标尺 + 确定性二维占位矩阵校验；代码围栏禁止单页修改全局样式并自动修复 Typst 数学紧邻变量语法；建后仅用干净 `[原扫描 | 当前渲染]` 双联图做关系质检（彻底废弃红蓝像素差异图），同时保留 `--engine facsimile`（v12 离线基线）与 300-DPI 零膨胀 `strict_eval`。
+## 重建流程
 
-VLM 负责阅读顺序、层级、习题分栏和图文关系。程序将页面计划中的资产编号绑定到实测图形，编译后把扫描与渲染交给模型复核，按块或单个公式修订。交付前先查看 `quality.json`。有兜底页、溢出或缺图的 PDF 仅用于诊断。流程、限制与冻结评测见 [多模态重建与验收](./docs/SEMANTIC_RECONSTRUCTION.md)。
+1. **测量全书与目标页**。全书抽样估计奇偶页版心、页眉页脚和标题层级。OCR、版面检测和字体识别提供文字、图表和几何证据。
+2. **建立书级主题**。VLM 结合代表页、局部图和测量结果生成 `BookHierarchySpec`，程序将共享样式编译到 `book_theme.typ`。同一输入和模型范围内可以用 `--spec-cache` 复用主题。
+3. **组织内容并排版**。VLM 通过 `PagePlan` 描述语义分块、阅读顺序和图文关系。程序绑定资产与区域，转换成 `PageIR`，用 Typst 实际试排。求解器比较内容保留、分页、碰撞与位置偏差。
+4. **复核成品**。模型检查扫描与渲染对照图及续页。程序在合订 PDF 中按原页对应的输出范围复核文字与图形。先看 `quality.json` 和 `verification.json`，再看逐页图像。严格矢量模式下保留的位图会阻止验收。
 
-生产路径通过 PageIR 和 Typst 求解器生成页面。历史对照入口及维护风险见[代码审查](docs/LEGACY_AUDIT.md)。[纯 Typst 绕排实验](examples/typst-layout/demo.typ)使用合成文本和已知轮廓，尚未接入扫描反演。
+详见[多模态重建与验收](docs/SEMANTIC_RECONSTRUCTION.md)、[历史引擎与维护风险](docs/LEGACY_AUDIT.md)。[纯 Typst 绕排示例](examples/typst-layout/demo.typ)与生产引擎共用[文字分配函数](src/bookrecon/typst_engine/flow.typ)。在仓库根目录执行 `typst compile --root . --font-path fonts examples/typst-layout/demo.typ` 可查看合成示例。
+
+### 局部图文布局
+
+在 `hierarchy` 路径中，模型用 `side-left` 或 `side-right` 把独立图文组织为顶端对齐的区域。单段中文纯文本可以通过 `wrap-left` 或 `wrap-right` 引用一幅图，Typst 根据实际排版高度分配正文，图下余文恢复通栏。带透明通道的 PNG 可提供分带轮廓，其他图形使用矩形边界。带图注、富文本或多段的绕排请求退回并排布局。该能力不会将位图自动转换成矢量。
+
+对于 `columns`，优先使用与各栏唯一匹配且几何并列的文字区域。如果 OCR 把多栏合成一行，程序还会检查多行中反复出现的空隙。只有各段文字能唯一对应到模型选定的栏，且存在共同的栏间空白时，才用这些行估计比例。证据不足时保留等宽分栏。可对照最终 `page_ir/` 的 `track_weights`、`evidence_refs` 和 `plan-p*.json` 的 `compiled_body` 核实实际渲染路径。
+
+候选选择保护已找回的图和文字。补齐内容后若仍有溢出，保留续页并标为诊断稿。检查 `hierarchy_typst/trace.jsonl` 的 `selection_reason` 和 `verification.json`，并按 `output_page_start` 和 `page_count` 查看所有输出页。
+
+## 最近一次真实模型回归
+
+使用 `deepseek-flash`、144 DPI、两轮重建和 `strict-vector`。三本书首轮各测三页。随后复测生物和唐诗，最后的引用类型与嵌套网格修改只复测了生物。表中列出每组最后一次运行，页码均为 PDF 物理页码。
+
+| 测试集 | 物理页 | 输出页数 | 全项通过 | 主要观察 |
+| --- | --- | ---: | ---: | --- |
+| 高中生物 | 35、70、105 | 4 | 0/3 | 6 个已检测 PNG 均保留。第 70 页使用异宽网格并保持单页，第 35 页图文错位并溢出，第 105 页缺少侧栏和图注。 |
+| 唐诗辞典 | 133、266、399 | 3 | 0/3 | 第 266 页重读后仍仅生成首段，OCR 文字召回约 15%。竖排边栏恢复不完整。 |
+| 英文线性代数 | 205、411、617 | 3 | 0/3 | 英文 OCR 连写影响单词召回，另有公式语法泄漏和字距偏差。 |
+
+生物三页相较改动前，已检测图片保留数从 4 增至 6，平均 OCR 文字召回从 97.31% 降至 93.71%。第 105 页同时入选书级代表页。这些是已知页面回归结果，不能据此推断盲测表现。每轮独立生成，差异可能来自模型输出和代码变化。书籍、模型权重与生成产物留在本地。
 
 ## 本地可视化工作台
 
@@ -64,7 +82,7 @@ export BOOKRECON_VLM_API_KEY="<your-key>"
 .venv/bin/pytest tests/ -q
 ```
 
-## 精简后的核心架构
+## 核心模块
 
 ```text
 src/bookrecon/
@@ -77,7 +95,10 @@ src/bookrecon/
 ├── forward/               # S8 扫描光学/墨迹退化估计
 ├── nontext/               # 版面区域检测、边界保护与图注剥离纯矢量图表重建
 ├── content/               # S5 OCR/VL 解码、像素级下划线与 CLReq 标点规范
-├── typst_engine/          # Typst 0.15 运行时 (compiler / palette / math_conv)
+├── ir/                    # PagePlan 转换、空间证据、PageIR 节点
+├── typst_engine/          # PageIR 编译、Typst 运行时与 flow.typ
+├── solver/                # 真实试排、内容保护、分页与几何约束
+├── verification/          # 反馈修复与分项验收
 ├── harness/               # [主引擎] page_metrology + table_builder + hierarchical_vlm
 ├── facsimile/             # [离线基线 v12] 离散样式表 + 纯矢量 PDF 描摹
 ├── bench/                 # strict_eval (300-DPI 零膨胀评测) + visual_metrics
@@ -93,4 +114,4 @@ src/bookrecon/
 - [docs/ARCHITECTURE_AND_HANDOFF.md](docs/ARCHITECTURE_AND_HANDOFF.md)：历史演进与架构交接记录
 - [configs/vision-probe.yaml](configs/vision-probe.yaml)：外接多模态 VLM 端点配置
 - [configs/sample-splits.json](configs/sample-splits.json)：冻结评测页划分
-- `results/runs/`：保留 `v12`–`v15` 对比基线、全书消融实验与连续章节评测结果
+- `results/runs/`：本地运行目录，生成结果不随仓库分发

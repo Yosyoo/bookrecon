@@ -342,7 +342,7 @@ def _has_ambiguous_page_structures(
     """Reject pages with figures, tables, equations, or relative asset references."""
     if expected_figs or expected_tables > 0 or ref_formulas:
         return True
-    if any(b.role in ("figure", "row", "side-left", "side-right", "table", "equation") for b in plan.blocks):
+    if any(b.role in ("figure", "row", "side-left", "side-right", "wrap-left", "wrap-right", "table", "equation") for b in plan.blocks):
         return True
     if _RE_ASSET_OR_AMBIGUOUS.search(clean_body) or _RE_ASSET_OR_AMBIGUOUS.search(setup):
         return True

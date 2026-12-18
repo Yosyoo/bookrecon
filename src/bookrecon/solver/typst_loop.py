@@ -146,7 +146,7 @@ def solve_page_ir_with_real_typst(
     max_evals: int = 7,
     enforce_body_fn: Callable[[str], str] | None = None,
     split_slots_fn: Callable[[str], tuple[str | None, str | None, str]] | None = None,
-    recall_eval_fn: Callable[[Path, str], tuple[float, float]] | None = None,
+    recall_eval_fn: Callable[[Path, str], tuple[float, float] | tuple[float, float, bool]] | None = None,
 ) -> TypstSolveOutcome:
     """Optimize `PageIR` continuous typesetting parameters using real Typst compilations.
 
@@ -311,8 +311,12 @@ def solve_page_ir_with_real_typst(
                         )
 
         cjk_rec, fig_rec = (1.0, 1.0)
+        preserved = True
         if recall_eval_fn is not None:
-            cjk_rec, fig_rec = recall_eval_fn(pdf_p, body)
+            measured = recall_eval_fn(pdf_p, body)
+            cjk_rec, fig_rec = measured[:2]
+            if len(measured) == 3:
+                preserved = measured[2]
 
         geom_err_pp = 0.0
         brk_err = 0.0
@@ -372,6 +376,7 @@ def solve_page_ir_with_real_typst(
             measured_char_ratio=meas_ratio,
             body_size_pt=max(7.0, body_linebox_pt / 0.80),
             base_pitch_pt=max(9.0, body_linebox_pt + base_leading_pt),
+            content_preserved=preserved,
             cjk_recall=cjk_rec,
             figure_recall=fig_rec,
             image_xobjects=comp_res.total_image_xobjects,
@@ -392,6 +397,9 @@ def solve_page_ir_with_real_typst(
                 "params": params.model_dump(),
                 "compiled": True,
                 "page_count": ev.page_count,
+                "content_preserved": ev.content_preserved,
+                "cjk_recall": ev.cjk_recall,
+                "figure_recall": ev.figure_recall,
                 "overflow_pt": ev.overflow_pt,
                 "pitch_delta_pt": ev.pitch_delta_pt,
                 "line_break_error_rate": ev.line_break_error_rate,

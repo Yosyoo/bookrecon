@@ -128,6 +128,9 @@ class FigureGroupNode(BaseIRNode):
     source_note: str = ""
     caption_gap_pt: float | None = None
     arrangement: Literal["block", "row", "side_left", "side_right"] = "block"
+    wrap_prose: bool = False
+    # Per-band excluded depth as a fraction of asset width, measured from its outside edge.
+    exclusion_depths: list[float] = Field(default_factory=list)
     beside_text: str = ""
     beside_is_typst_markup: bool = False
 
@@ -202,7 +205,9 @@ class FlowGroupNode(BaseIRNode):
 
 class GridGroupNode(BaseIRNode):
     type: Literal["grid_group"] = "grid_group"
+    region_ref: str | None = None
     columns: int = Field(default=1, ge=1, le=4)
+    track_weights: list[float] = Field(default_factory=list)
     row_gutter_pt: float = 4.0
     column_gutter_pt: float = 12.0
     children: list[IRNode] = Field(default_factory=list)
