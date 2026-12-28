@@ -575,22 +575,33 @@ def cmd_audit_errors(
 @app.command("vision-check")
 def cmd_vision_check(config: ConfigOption = None) -> None:
     """用随机数字图片核实真实视觉推理，会产生小额模型调用费用。"""
-    import secrets
+    from .vlm_client import vision_probe
 
-    import cv2
-    import numpy as np
+    result = vision_probe(_load_config(config or Path("configs/vision-probe.yaml")).vlm)
+    emit(result)
+    if not result["vision_verified"]:
+        raise typer.Exit(2)
 
-    from .harness.prompts import vision_probe_prompt
-    from .vlm_client import call_mllm_vision
 
-    cfg = _load_config(config or Path("configs/vision-probe.yaml")).vlm
-    challenge = str(100000 + secrets.randbelow(900000))
-    image = np.full((140, 480, 3), 255, np.uint8)
-    cv2.putText(image, challenge, (48, 104), cv2.FONT_HERSHEY_SIMPLEX, 3, (0, 0, 0), 6, cv2.LINE_AA)
-    status = {}
-    answer = call_mllm_vision(vision_probe_prompt(), [image], cfg, max_tokens=256, diagnostics=status)
-    emit({"model": cfg.model, "vision_verified": answer == challenge, **status})
-    if answer != challenge:
+@app.command("heldout")
+def cmd_heldout(
+    pdf: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    calibration: Annotated[str, typer.Option(help="仅用于校准的物理页号")],
+    targets: Annotated[str, typer.Option(help="评测物理页号，与校准页完全分开")],
+    output: Annotated[Path, typer.Option(help="本次试验的新目录")],
+    rounds: Annotated[int, typer.Option(min=1, max=10)] = 3,
+    config: ConfigOption = None,
+) -> None:
+    """真实模型校准、冻结主题、留出页复测。会发送书页并产生模型费用。"""
+    from .heldout import run_heldout
+
+    try:
+        result = run_heldout(pdf, output, calibration, targets, rounds,
+                             _load_config(config or Path("configs/vision-probe.yaml")).vlm)
+    except (FileExistsError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+    emit(result)
+    if result["status"] != "completed":
         raise typer.Exit(2)
 
 

@@ -8,6 +8,8 @@ import json
 import os
 import socket
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -17,6 +19,19 @@ import cv2
 import numpy as np
 
 from .config import VLMConfig
+
+_audit: ContextVar[list[dict] | None] = ContextVar("vision_audit", default=None)
+
+
+@contextmanager
+def record_model_calls():
+    """Capture only counts and outcomes from this client's calls in the current context."""
+    calls = []
+    token = _audit.set(calls)
+    try:
+        yield calls
+    finally:
+        _audit.reset(token)
 
 
 def vlm_is_configured(vlm_config: VLMConfig | None) -> bool:
@@ -60,6 +75,9 @@ def call_mllm_vision(
     # Never record request headers, provider error bodies, input images or model output.
     status = diagnostics if diagnostics is not None else {}
     status.update(attempts=0, outcome="not_configured")
+    audit = _audit.get()
+    if audit is not None:
+        audit.append({"images": len(images), "status": status})
     if not vlm_is_configured(vlm_config):
         return None
     api_key = os.environ.get(vlm_config.api_key_env, "")
@@ -115,3 +133,17 @@ def call_mllm_vision(
         if attempt < 2:
             time.sleep(1.5 * (attempt + 1))
     return None
+
+
+def vision_probe(cfg: VLMConfig) -> dict:
+    import secrets
+
+    from .harness.prompts import vision_probe_prompt
+    from .vlm_client import call_mllm_vision
+
+    challenge = str(100000 + secrets.randbelow(900000))
+    image = np.full((140, 480, 3), 255, np.uint8)
+    cv2.putText(image, challenge, (48, 104), cv2.FONT_HERSHEY_SIMPLEX, 3, (0, 0, 0), 6, cv2.LINE_AA)
+    status = {}
+    answer = call_mllm_vision(vision_probe_prompt(), [image], cfg, max_tokens=256, diagnostics=status)
+    return {"model": cfg.model, "vision_verified": answer == challenge, **status}

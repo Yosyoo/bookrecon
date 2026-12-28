@@ -116,7 +116,8 @@ def run_v2_book_pipeline(
         if eng != "hierarchy" or book_spec_cache is None or vlm_config is None:
             raise ValueError("--frozen-manifest requires hierarchy and --spec-cache")
         sha = file_hash(src)
-        folder = theme_directory(Path(book_spec_cache), sha, vlm_config.model, mitex_available())
+        folder = theme_directory(Path(book_spec_cache), sha, vlm_config.model, mitex_available(),
+                                 excluded=measure_excluded)
         require_manifest(folder, sha, frozen_manifest)
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -135,7 +136,11 @@ def run_v2_book_pipeline(
 
     # Stage 0c: Scan optical/ink degradation estimation
     excl_set = set(measure_excluded)
-    deg_samples = [g for _, g, _, _ in iter_native_pages(src, excluded=excl_set, max_pages=6)]
+    degradation_pages = []
+    deg_samples = []
+    for num, gray, _, _ in iter_native_pages(src, excluded=excl_set, max_pages=6):
+        degradation_pages.append(num)
+        deg_samples.append(gray)
     deg = estimate_degradation(deg_samples)
     finish_stage("spec_and_degradation")
 
@@ -148,6 +153,7 @@ def run_v2_book_pipeline(
         degradation=deg,
         output_dir=fonts_dir / "atlas",
         page_numbers=atlas_pages,
+        excluded=measure_excluded,
         max_pages=atlas_max_pages,
         min_instances=3,
         max_chars=150,
@@ -211,6 +217,15 @@ def run_v2_book_pipeline(
         output_path=out / "hierarchy.json",
     )
 
+    background = {
+        "measurement": [p.page_number for p in meas.pages],
+        "degradation": degradation_pages,
+        "glyph_atlas": atlas.sampled_pages,
+        "hierarchy": hierarchy.sampled_pages,
+    }
+    if any(excl_set.intersection(pages) for pages in background.values()):
+        raise ValueError("Excluded page used by a book measurement stage")
+    write_json(out / "measurement_scope.json", {"excluded": sorted(excl_set), "sampled": background})
     finish_stage("style_hierarchy")
     # Stage 0f: High-recall OCR/VL decoding + pure-vector non-text reconstruction
     decode_dir = out / "decode"
@@ -276,6 +291,7 @@ def run_v2_book_pipeline(
             max_rounds=max(1, refine_max_rounds),
             ppi=float(dpi),
             source_pdf=src,
+            calibration_excluded=measure_excluded,
             book_spec_cache=book_spec_cache,
             frozen_manifest=frozen_manifest,
             v17_mode=v17_active,

@@ -597,6 +597,7 @@ def extract_book_layout_features(
     pdf_path: str | Path,
     *,
     page_numbers: Sequence[int] | None = None,
+    excluded: Sequence[int] = (),
     max_pages: int | None = None,
     dpi: float = 96.0,
 ) -> tuple[int, list[PageLayoutFeatures]]:
@@ -610,6 +611,8 @@ def extract_book_layout_features(
         else:
             pages = _select_discovery_pages(total_pages, max_pages)
 
+        blocked = set(excluded)
+        pages = [p for p in pages if p not in blocked]
         scale = dpi / 72.0
         results: list[PageLayoutFeatures] = []
         for pnum in pages:

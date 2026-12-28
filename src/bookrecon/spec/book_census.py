@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 import time
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,8 @@ class WholeBookCensus(BaseModel):
     source_pdf: str
     total_pages: int
     pages_scanned: int
+    sampled_pages: list[int] = Field(default_factory=list)
+    excluded_pages: list[int] = Field(default_factory=list)
     scan_seconds: float = 0.0
     printed_parity_flip: int = 0  # (pdf_pnum - printed_folio) % 2
     folio_samples_verified: int = 0
@@ -700,13 +703,21 @@ def scan_whole_book_census(
     max_sample_pages: int = 44,
     scan_dpi: float = 144.0,
     max_exemplars: int = 6,
+    excluded: Sequence[int] = (),
 ) -> WholeBookCensus:
     """Fast pure-CV Whole-Book Structural Census across an entire PDF (~4-8s for 450 pages)."""
     t0 = time.monotonic()
     src = Path(pdf_path)
     doc = pdfium.PdfDocument(str(src))
     total_pages = len(doc)
-    sample_pages = _select_strided_spread_pages(total_pages, max_sample_pages)
+    blocked = set(excluded)
+    sample_pages = [p for p in _select_strided_spread_pages(total_pages, max_sample_pages) if p not in blocked]
+    if not sample_pages:
+        sample_pages = [p for p in range(1, total_pages+1) if p not in blocked][:max_sample_pages]
+    if not sample_pages:
+        doc.close()
+        raise ValueError("No pages available for whole-book census")
+    seen_p = set(sample_pages)
 
     # Probe folio OCR on 10 evenly spaced sampled pages to lock frontmatter parity offset!
     ocr_probe_set = set(
@@ -729,7 +740,6 @@ def scan_whole_book_census(
 
         # Fast secondary opener hunt if primary strided sample missed rare chapter openers on thick books
         if total_pages >= 80 and not any(pr.opener_score >= 0.85 for pr in profiles):
-            seen_p = set(sample_pages)
             extra_anchors = np.linspace(
                 max(5, round(0.05 * total_pages)),
                 max(6, total_pages - 8),
@@ -738,7 +748,7 @@ def scan_whole_book_census(
             )
             fast_scale = min(scale, 96.0 / 72.0)
             for ep in (int(x) for x in extra_anchors):
-                if ep in seen_p or ep < 1 or ep > total_pages:
+                if ep in blocked or ep in seen_p or ep < 1 or ep > total_pages:
                     continue
                 seen_p.add(ep)
                 rgb = doc[ep - 1].render(scale=fast_scale).to_numpy()
@@ -896,6 +906,8 @@ def scan_whole_book_census(
         source_pdf=str(src),
         total_pages=total_pages,
         pages_scanned=len(profiles),
+        sampled_pages=sorted(seen_p),
+        excluded_pages=sorted(blocked),
         scan_seconds=round(time.monotonic() - t0, 2),
         printed_parity_flip=parity_flip,
         folio_samples_verified=sum(parity_votes.values()),

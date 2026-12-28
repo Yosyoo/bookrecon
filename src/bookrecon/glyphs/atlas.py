@@ -77,6 +77,7 @@ class GlyphAtlas(BaseModel):
     upscale: int = 4
     sigma_px: float
     pages_processed: int
+    sampled_pages: list[int] = Field(default_factory=list)
     total_instances: int
     entries: dict[str, AtlasCharEntry] = Field(default_factory=dict)
     outliers: list[AtlasOutlier] = Field(default_factory=list)
@@ -164,10 +165,12 @@ def harvest_char_instances(
     degradation: DegradationParams,
     *,
     page_numbers: Sequence[int] | None = None,
+    excluded: Sequence[int] = (),
     max_pages: int = 10,
     min_conf: float = 0.88,
     max_instances_per_char: int = 40,
     deskew: bool = True,
+    sampled_pages: list[int] | None = None,
 ) -> tuple[dict[str, list[RawCharInstance]], int, int]:
     """Harvest normalized character ink crops from scanned pages using RapidOCR word boxes.
 
@@ -189,8 +192,10 @@ def harvest_char_instances(
     max_box_h = 1.60 * body_pitch_px
 
     for pnum, gray, _pw, _ph in iter_native_pages(
-        pdf_path, page_numbers=page_numbers, max_pages=max_pages
+        pdf_path, page_numbers=page_numbers, excluded=set(excluded), max_pages=max_pages
     ):
+        if sampled_pages is not None:
+            sampled_pages.append(pnum)
         work = _rotate_gray(gray, _estimate_skew_deg(gray)) if deskew else gray
         # Local paper/ink tone normalization
         paper = float(np.percentile(work, 92))
@@ -487,6 +492,7 @@ def build_glyph_atlas(
     output_dir: str | Path,
     *,
     page_numbers: Sequence[int] | None = None,
+    excluded: Sequence[int] = (),
     max_pages: int = 10,
     min_instances: int = 3,
     max_chars: int = 300,
@@ -499,11 +505,14 @@ def build_glyph_atlas(
     blur_dir.mkdir(parents=True, exist_ok=True)
     sr_dir.mkdir(parents=True, exist_ok=True)
 
+    sampled: list[int] = []
     instances_by_char, pages_done, canvas_1x = harvest_char_instances(
         pdf_path,
         body_pitch_px=body_pitch_px,
         degradation=degradation,
         page_numbers=page_numbers,
+        excluded=excluded,
+        sampled_pages=sampled,
         max_pages=max_pages,
     )
 
@@ -555,6 +564,7 @@ def build_glyph_atlas(
         upscale=upscale,
         sigma_px=degradation.sigma_px,
         pages_processed=pages_done,
+        sampled_pages=sampled,
         total_instances=total_inst,
         entries=entries,
         outliers=all_outliers,

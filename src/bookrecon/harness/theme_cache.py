@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 
 from ..util import file_hash, stable_hash, write_json
@@ -11,8 +12,13 @@ from ..util import file_hash, stable_hash, write_json
 REQUIRED = {"hierarchy_spec.json", "font_palette.json", "book_theme.typ"}
 
 
-def theme_directory(root: Path, source_hash: str, model: str, mitex: bool) -> Path:
-    return root / stable_hash(["page-plan-v4", source_hash, model, mitex])
+def theme_directory(
+    root: Path, source_hash: str, model: str, mitex: bool, *, excluded: Sequence[int] = (),
+) -> Path:
+    scope = ["page-plan-v4", source_hash, model, mitex]
+    if excluded:
+        scope.append(sorted(set(excluded)))
+    return root / stable_hash(scope)
 
 
 def valid_theme(folder: Path, source_hash: str) -> bool:

@@ -123,16 +123,13 @@ uv run bookrecon upright results/validation/probe-hybrid/math/book.json \
 | `vlm.*_price_per_million`、 `ocr.price_per_page` | 用于预算与估算的同币种价格 |
 
 
-也兼容 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL` 环境变量。程序会按「当前终端环境变量 > 项目根目录 `.env`（已被 Git 忽略，权限 `600`）> YAML 配置文件」的优先级自动加载，且不在受跟踪的配置文件中保存密钥。可通过 `.venv/bin/bookrecon auth` 交互式保存、`.venv/bin/bookrecon auth --show` 查看状态、`.venv/bin/bookrecon auth --clear` 清除，也可在工作台「模型设置」中勾选长期保存。使用 DeepSeek 时，也可用无回显提示临时读取凭据：
+用 `.venv/bin/bookrecon auth` 交互保存到本地 `.env`，文件权限为 `600`。用 `auth --show` 查看配置来源，`auth --clear` 清除本地 BookRecon 配置。工作台可勾选长期保存。项目同时支持 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL`。建议只配置一组服务地址和凭据。如果配置已保存在另一个工作树，可将 `BOOKRECON_ENV_FILE` 指向该文件的绝对路径。设为空字符串可禁用文件读取。
 
 ```bash
-uv run python scripts/private_runtime.py --check-provider
-uv run python scripts/private_runtime.py vision-check \
-  results/geometry/prepared/math/prepared.book.json results/geometry/prepared/social/prepared.book.json \
-  --config configs/vision-probe.yaml --output results/validation/vision-check
+.venv/bin/bookrecon vision-check --config configs/vision-probe.yaml
 ```
 
-`--check-provider` 查询模型列表，不发起收费推理。`vision-check` 验证实际图片输入和 Proposal 契约，输出单独报告，明确标记完整重建未验证。DeepSeek 配置中的价格为2026-11-16核验的高峰/未命中缓存保守单价；它们用于估算，实际折扣与缓存费用以供应商账单为准。
+工作台「测试连接」只查询模型列表。`vision-check` 会向模型发送本地生成的随机数字图片并产生少量费用，输出模型名、实际尝试次数、请求结果和数字是否匹配。出现 `dns_error` 说明域名解析失败，无法判断密钥有效性。HTTP 401 或 403 才表示服务端拒绝了请求。实际书页评测见[自动留出页复测](SEMANTIC_RECONSTRUCTION.md#自动留出页复测)。
 
 ### 两页探针与反馈诊断
 

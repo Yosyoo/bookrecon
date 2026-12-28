@@ -135,7 +135,7 @@ from ..typst_engine.compiler import (
 from ..typst_engine.ir_compiler import compile_page_ir, flow_theme
 from ..typst_engine.literals import escape_plain_segment
 from ..typst_engine.palette import BookTypstPalette, build_typst_palette
-from ..util import file_hash, write_json
+from ..util import file_hash, stable_hash, write_json
 from ..verification import (
     AttributedError,
     FeedbackRouter,
@@ -3058,6 +3058,7 @@ def run_hierarchical_vlm_harness(
     max_rounds: int = 3,
     ppi: float = 144.0,
     source_pdf: str | Path | None = None,
+    calibration_excluded: Sequence[int] = (),
     whole_book_census: WholeBookCensus | None = None,
     book_spec_cache: str | Path | None = None,
     frozen_manifest: str | None = None,
@@ -3098,8 +3099,9 @@ def run_hierarchical_vlm_harness(
             tf.unlink()
 
     use_mitex = mitex_available()
-    cache_dir = (theme_directory(Path(book_spec_cache).resolve(), program.source_sha256, vlm_config.model, use_mitex)
-                 if book_spec_cache is not None else None)
+    blocked = sorted(set(calibration_excluded))
+    cache_dir = (theme_directory(Path(book_spec_cache).resolve(), program.source_sha256, vlm_config.model,
+                                 use_mitex, excluded=blocked) if book_spec_cache is not None else None)
     if frozen_manifest is not None:
         require_manifest(cache_dir, program.source_sha256, frozen_manifest)
     trusted = cache_dir is not None and valid_theme(cache_dir, program.source_sha256)
@@ -3136,8 +3138,11 @@ def run_hierarchical_vlm_harness(
         except Exception:  # noqa: BLE001
             census = None
     if census is None and source_pdf is not None and Path(source_pdf).is_file():
-        census = scan_whole_book_census(source_pdf)
+        census = scan_whole_book_census(source_pdf, excluded=blocked)
     if census is not None:
+        sampled = set(census.sampled_pages) | set(census.exemplar_pages) | {p.page_number for p in census.profiles}
+        if blocked and (census.excluded_pages != blocked or not census.sampled_pages or sampled.intersection(blocked)):
+            raise ValueError("Whole-book census does not match the calibration scope")
         census_path = out / "whole_book_census.json"
         census_path.write_text(census.model_dump_json(indent=2), encoding="utf-8")
         _append_trace(
@@ -3393,9 +3398,10 @@ def run_hierarchical_vlm_harness(
     # Prepare per-page state using V17 Multi-Template BookDesignSpec (or locked BookHierarchySpec in legacy mode)
     design_spec: BookDesignSpec | None = book_design_spec
     if v17_mode:
+        clustering_version = "17.1" if not blocked else "17.1-" + stable_hash(blocked)
         # Stage 1 (V17): Real unsupervised whole-book page-type discovery
         if evidence_store is not None:
-            cached_disc = evidence_store.load_json_artifact("clustering", expected_version="17.1")
+            cached_disc = evidence_store.load_json_artifact("clustering", expected_version=clustering_version)
             if cached_disc is not None:
                 try:
                     discovery = BookDiscoveryResult.model_validate(cached_disc)
@@ -3404,7 +3410,7 @@ def run_hierarchical_vlm_harness(
         if discovery is None:
             if source_pdf is not None and Path(source_pdf).is_file():
                 discovery = discover_book_page_types(
-                    source_pdf, max_pages=120, max_clusters=8, dpi=96.0
+                    source_pdf, max_pages=120, max_clusters=8, dpi=96.0, excluded=blocked
                 )
             else:
                 # Synthetic or in-memory run: extract layout features directly from `scan_grays`
@@ -3412,7 +3418,7 @@ def run_hierarchical_vlm_harness(
                 for prog_pg in program.content.get("pages", []):
                     p_i = int(prog_pg["page_number"])
                     sg_i = scan_grays.get(p_i)
-                    if sg_i is None or sg_i.size == 0:
+                    if p_i in blocked or sg_i is None or sg_i.size == 0:
                         continue
                     in_mem_feats.append(
                         extract_page_layout_features(
@@ -3430,7 +3436,9 @@ def run_hierarchical_vlm_harness(
                     total_pages=len(in_mem_feats),
                 )
         if evidence_store is not None and discovery is not None:
-            evidence_store.save_json_artifact("clustering", discovery.model_dump(), module_version="17.1")
+            if set(blocked).intersection(p.page_number for p in discovery.features):
+                raise ValueError("Excluded page used by layout discovery")
+            evidence_store.save_json_artifact("clustering", discovery.model_dump(), module_version=clustering_version)
             discovery_path = evidence_store.save_run_artifact("discovery.json", discovery.model_dump())
             _append_trace(
                 trace_file,
@@ -6043,7 +6051,9 @@ def run_hierarchical_vlm_harness(
     )
     quality = assess_report(result.model_dump())
     write_json(out / "quality.json", quality)
-    can_publish = not quality["diagnostic"] and vlm_is_configured(vlm_config)
+    decoded = [int(p["page_number"]) for p in program.content.get("pages", [])]
+    # A withheld target can be decoded and verified, but never used to seed its own cache.
+    can_publish = not (set(decoded) & set(blocked)) and not quality["diagnostic"] and vlm_is_configured(vlm_config)
     if cache_dir is not None and (spec_cache_hit or can_publish):
         if not spec_cache_hit:
             publish_theme(out, cache_dir, program.source_sha256)

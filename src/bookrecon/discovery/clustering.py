@@ -473,6 +473,7 @@ def discover_book_page_types(
     pdf_path: str | Path,
     *,
     page_numbers: Sequence[int] | None = None,
+    excluded: Sequence[int] = (),
     max_pages: int | None = 120,
     max_clusters: int = 8,
     min_cluster_size: int = 2,
@@ -482,6 +483,7 @@ def discover_book_page_types(
     total_pages, feats = extract_book_layout_features(
         pdf_path,
         page_numbers=page_numbers,
+        excluded=excluded,
         max_pages=max_pages,
         dpi=dpi,
     )

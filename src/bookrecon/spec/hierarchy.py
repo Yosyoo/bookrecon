@@ -84,6 +84,7 @@ class BookHierarchy(BaseModel):
     schema_version: str = "2.0"
     source_pdf: str
     pages_scanned: int
+    sampled_pages: list[int] = Field(default_factory=list)
     swatch_sheet_path: str | None = None
     margin_top_bp: float | None = None
     margin_bottom_bp: float | None = None
@@ -556,11 +557,11 @@ def invert_book_hierarchy(
     frame_headsep_bps: list[float] = []
     frame_footskip_bps: list[float] = []
 
-    pages_scanned = 0
+    sampled_pages = []
     for pnum, gray, _pw, _ph in iter_native_pages(
         src, excluded=excl, page_numbers=page_numbers, max_pages=max_pages
     ):
-        pages_scanned += 1
+        sampled_pages.append(pnum)
 
         skew = _estimate_skew_deg(gray)
         work = _rotate_gray(gray, skew) if abs(skew) >= 0.08 else gray
@@ -1025,7 +1026,8 @@ def invert_book_hierarchy(
 
     hier = BookHierarchy(
         source_pdf=str(src),
-        pages_scanned=pages_scanned,
+        pages_scanned=len(sampled_pages),
+        sampled_pages=sampled_pages,
         swatch_sheet_path=swatch_path_str,
         margin_top_bp=round(float(np.percentile(frame_top_bps, 35)), 2) if frame_top_bps else None,
         margin_bottom_bp=round(float(np.percentile(frame_bottom_bps, 35)), 2) if frame_bottom_bps else None,
