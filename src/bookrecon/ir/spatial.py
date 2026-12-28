@@ -4,6 +4,7 @@ from __future__ import annotations
 import itertools
 import math
 import re
+from collections import Counter
 from statistics import median
 
 from ..harness.text_regions import sanitize_explicit_gaps
@@ -141,5 +142,61 @@ def parallel_recovery_candidate(plan, source_page, recovered_ids):
         if peer.refs:
             continue
         lo, hi = sorted((matches[0], pos))
-        blocks[lo:hi+1] = [blocks[pos].model_copy(update={"role": f"side-{side}", "text": peer.text})]
+        blocks[lo:hi+1] = [blocks[pos].model_copy(update={"role": f"side-{side}", "text": peer.text, "source_ids": peer.source_ids})]
     return plan.model_copy(update={"blocks": blocks}) if blocks != plan.blocks else None
+
+
+def fragment_tracks(page, cells, em, *, figure=None, side="right"):
+    """Measure two model-selected tracks from paired, unmerged OCR boxes."""
+    if len(cells) != 2:
+        return None
+    cells = [norm_tokens(cell) for cell in cells]
+    matches = [[], []]
+    raw = (page or {}).get("source_fragments") or []
+    counts = Counter(norm_tokens(item.get("text", "")) for item in raw)
+    ids = Counter(item.get("id") for item in raw)
+    artifacts = [ln["source_bbox_bp"] for ln in (page or {}).get("lines", [])
+                 if ln.get("is_watermark_artifact") and ln.get("source_bbox_bp")]
+    for item in raw:
+        if not item.get("id") or ids[item["id"]] != 1:
+            continue
+        if item.get("is_watermark_artifact") or item.get("confidence", 0) < 0.90:
+            continue
+        key = norm_tokens(item.get("text", ""))
+        box = item.get("bbox_bp")
+        if len(key) < 4 or not box or len(box) != 4 or not all(math.isfinite(z) for z in box):
+            continue
+        if box[2] <= box[0] or box[3] <= box[1]:
+            continue
+        if any(a <= (box[0]+box[2])/2 <= c and b <= (box[1]+box[3])/2 <= d for a, b, c, d in artifacts):
+            continue
+        if counts[key] == 1 and sum(cell.count(key) for cell in cells) == 1:
+            matches[int(key in cells[1])].append((item["id"], box))
+    # Require two distinct baselines of uniquely paired text on BOTH sides.
+    pairs = []
+    for a, b in itertools.product(*matches):
+        left, right = (a, b) if side == "right" else (b, a)
+        l, r = left[1], right[1]
+        if min(l[3], r[3]) <= max(l[1], r[1]):
+            continue
+        if r[0] - l[2] < em/2:
+            return None
+        pairs.append((a, b))
+    if not pairs:
+        return None
+    for track in zip(*pairs):
+        centers = [(box[1]+box[3])/2 for _, box in track]
+        if max(centers) - min(centers) < em:
+            return None
+    x0 = min(b[1][0] for _, b in pairs)
+    x1 = max(b[1][2] for _, b in pairs)
+    if figure is not None:
+        x0 = min(x0, figure.box[0])
+        x1 = max(x1, figure.box[2])
+    main_left = min(a[1][0] for a, _ in pairs)
+    main_right = max(a[1][2] for a, _ in pairs)
+    gap = x0 - main_right if side == "right" else main_left - x1
+    widths = [main_right-main_left, x1-x0]
+    if gap < em/2 or gap > min(widths) or min(widths) < 2*em or min(x0, main_left) < 0:
+        return None
+    return widths, gap, list(dict.fromkeys(fid for pair in pairs for fid, _ in pair))

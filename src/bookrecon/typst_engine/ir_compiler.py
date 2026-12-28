@@ -18,7 +18,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..formula_markup import math_call, raw_latex
+from ..formula_markup import MATH_CALL, math_call, raw_latex
 from ..ir.nodes import (
     AnchoredGroupNode,
     BlankPageNode,
@@ -81,8 +81,25 @@ def flow_theme() -> str:
     )
 
 
-def _safe_content(text: str, *, is_typst_markup: bool) -> str:
-    return text if is_typst_markup else escape_plain_segment(text)
+def _render_formula(latex: str, *, display: bool, use_mitex: bool, tag: str | None = None) -> str:
+    if use_mitex:
+        expr = math_call(latex, display=display)
+    else:
+        from .math_conv import latex_math_to_typst
+
+        conv, embedded_tag = latex_math_to_typst(raw_latex(latex))
+        tag = tag or embedded_tag
+        expr = f"$ {conv} $" if display else f"${conv}$"
+    if tag:
+        return f"#eq-tag(tag: [{escape_plain_segment(tag)}])[{expr}]"
+    return expr
+
+
+def _markup(text: str, use_mitex: bool) -> str:
+    return MATH_CALL.sub(
+        lambda m: _render_formula(m[2], display=m[1] == "mitex", use_mitex=use_mitex),
+        text,
+    )
 
 
 def _has_keep_together(node: IRNode) -> bool:
@@ -94,6 +111,7 @@ def _compile_figure_group(
     figures: dict[str, Figure],
     *,
     default_caption_gap_pt: float | None = None,
+    use_mitex: bool = True,
 ) -> str:
     missing = [ref for ref in node.asset_refs if ref not in figures]
     if missing:
@@ -132,7 +150,8 @@ def _compile_figure_group(
         if len(group) != 1:
             raise ValueError("Side figure requires exactly 1 figure")
         side = "left" if node.arrangement == "side_left" else "right"
-        beside = _safe_content(node.beside_text, is_typst_markup=node.beside_is_typst_markup)
+        beside = (_markup(node.beside_text, use_mitex) if node.beside_is_typst_markup
+                  else escape_plain_segment(node.beside_text))
         fig = group[0]
         # Flow only a complete plain CJK paragraph. Rich text and captioned assets
         # retain native Typst markup in a shared top-aligned grid.
@@ -181,13 +200,16 @@ def _compile_node(
     block_gap_scale: float = 1.0,
     default_body_style_id: str = "S01",
 ) -> str:
+    def content_of(text: str) -> str:
+        return _markup(text, use_mitex) if node.is_typst_markup else escape_plain_segment(text)
+
     if isinstance(node, BlankPageNode):
         return "#blank-page()"
 
     if isinstance(node, HeadingNode):
-        content = _safe_content(node.text, is_typst_markup=node.is_typst_markup)
+        content = content_of(node.text)
         if node.is_typst_markup and node.text.lstrip().startswith(("#h1", "#h2", "#h3")):
-            out = node.text
+            out = content
         else:
             macro = f"#h{node.level}"
             if node.level == 1:
@@ -197,7 +219,7 @@ def _compile_node(
         return _maybe_wrap_style(out, node, default_body_style_id=default_body_style_id)
 
     if isinstance(node, ParagraphNode):
-        content = _safe_content(node.text, is_typst_markup=node.is_typst_markup)
+        content = content_of(node.text)
         geom = node.geometry
         if geom is not None:
             # Single-source ParagraphGeometry compilation: strip any redundant outer `#noindent[...]`
@@ -252,24 +274,15 @@ def _compile_node(
         )
 
     if isinstance(node, EquationNode):
-        if use_mitex:
-            expr = math_call(node.latex, display=node.display)
-        else:
-            from .math_conv import latex_to_typst_math
-
-            conv = latex_to_typst_math(raw_latex(node.latex))
-            expr = f"$ {conv} $" if node.display else f"${conv}$"
-        if node.tag:
-            return f"#eq-tag(tag: [{escape_plain_segment(node.tag)}])[{expr}]"
-        return expr
+        return _render_formula(node.latex, display=node.display, use_mitex=use_mitex, tag=node.tag)
 
     if isinstance(node, FigureGroupNode):
         default_cap_gap = template.figure_caption_gap_pt if template is not None else None
-        return _compile_figure_group(node, figures, default_caption_gap_pt=default_cap_gap)
+        return _compile_figure_group(node, figures, default_caption_gap_pt=default_cap_gap, use_mitex=use_mitex)
 
     if isinstance(node, TableNode):
         if node.typst_markup.strip():
-            return node.typst_markup.strip()
+            return _markup(node.typst_markup.strip(), use_mitex)
         if not node.rows:
             return ""
         n_cols = max(len(r) for r in node.rows)
@@ -284,8 +297,8 @@ def _compile_node(
         return f"#table-block({args})[{tbl}]" if args else f"#table-block[{tbl}]"
 
     if isinstance(node, TOCEntryNode):
-        title = _safe_content(node.title, is_typst_markup=node.is_typst_markup)
-        pg = _safe_content(node.page_label, is_typst_markup=node.is_typst_markup)
+        title = content_of(node.title)
+        pg = content_of(node.page_label)
         bold_s = "true" if node.bold else "false"
         fill_s = encode_typst_string_literal(node.leader_fill)
         eff_sz = node.font_size_pt if node.font_size_pt is not None else (template.toc_font_size_pt if template else None)
@@ -307,21 +320,21 @@ def _compile_node(
         return _maybe_wrap_style(out_toc, node, default_body_style_id=default_body_style_id)
 
     if isinstance(node, QuoteNode):
-        content = _safe_content(node.text, is_typst_markup=node.is_typst_markup)
+        content = content_of(node.text)
         if node.continuation and not content.lstrip().startswith("#noindent"):
             content = f"#noindent[{content}]"
         macro = "#quote-box" if node.bordered else "#blockquote"
         return _maybe_wrap_style(f"{macro}[{content}]", node, default_body_style_id=default_body_style_id)
 
     if isinstance(node, ExerciseNode):
-        content = _safe_content(node.text, is_typst_markup=node.is_typst_markup)
+        content = content_of(node.text)
         return f"#exercise-block[{content}]"
 
     if isinstance(node, ColumnsNode):
         if len(node.items) not in (2, 3):
             raise ValueError(f"ColumnsNode expects 2 or 3 items, got {len(node.items)}")
         macro = "#two-col" if len(node.items) == 2 else "#three-col"
-        cells = "".join(f"[{_safe_content(c, is_typst_markup=node.is_typst_markup)}]" for c in node.items)
+        cells = "".join(f"[{content_of(c)}]" for c in node.items)
         return f"{macro}{cells}"
 
     if isinstance(node, KVGridNode):
@@ -329,7 +342,7 @@ def _compile_node(
             return ""
         n_cols = max(len(r) for r in node.rows)
         flat = [
-            f"[{_safe_content(cell, is_typst_markup=node.is_typst_markup)}]"
+            f"[{content_of(cell)}]"
             for r in node.rows
             for cell in (r + [""] * (n_cols - len(r)))
         ]
@@ -337,7 +350,7 @@ def _compile_node(
         return f"#kv-grid(cols: {n_cols}{paired_arg}, ({', '.join(flat)},))"
 
     if isinstance(node, RichTypstNode):
-        return _maybe_wrap_style(node.markup, node, default_body_style_id=default_body_style_id)
+        return _maybe_wrap_style(_markup(node.markup, use_mitex), node, default_body_style_id=default_body_style_id)
 
     if isinstance(node, FlowGroupNode):
         inner = "\n\n".join(
@@ -379,6 +392,12 @@ def _compile_node(
         if len(weights) != node.columns or any(not math.isfinite(w) or w <= 0 for w in weights):
             raise ValueError("Grid requires one positive finite weight per column")
         cols = ", ".join(f"{w:g}fr" for w in weights)
+        if node.fixed_track_pt:
+            fixed = node.fixed_track_pt
+            if (len(fixed) != node.columns or node.track_weights or None not in fixed
+                    or any(v is not None and (not math.isfinite(v) or v <= 0) for v in fixed)):
+                raise ValueError("Grid requires valid fixed and flexible tracks")
+            cols = ", ".join("1fr" if v is None else f"{v:.2f}pt" for v in fixed)
         args = ", ".join(f"[{c}]" for c in compiled_children)
         eff_rg = max(0.0, node.row_gutter_pt * max(0.4, block_gap_scale))
         return (
@@ -434,9 +453,9 @@ def compile_page_ir(
         b_gap_scale *= float(solver_params.block_gap_scale)
 
     if page_ir.header is not None:
-        parts.append(f"#header-slot[{page_ir.header.text}]")
+        parts.append(f"#header-slot[{_markup(page_ir.header.text, use_mitex)}]")
     if page_ir.footer is not None:
-        parts.append(f"#footer-slot[{page_ir.footer.text}]")
+        parts.append(f"#footer-slot[{_markup(page_ir.footer.text, use_mitex)}]")
 
     if page_ir.layout_mode == "blank":
         parts.append("#blank-page()")

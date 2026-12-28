@@ -6,10 +6,11 @@ import base64
 import http.client
 import json
 import os
+import socket
 import time
 from pathlib import Path
 from typing import Any
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import cv2
@@ -53,8 +54,12 @@ def call_mllm_vision(
     system_prompt: str | None = None,
     max_tokens: int | None = None,
     temperature: float = 0.0,
+    diagnostics: dict[str, Any] | None = None,
 ) -> str | None:
     """Unified OpenAI-compatible multimodal chat helper honoring `VLMConfig.thinking_mode`."""
+    # Never record request headers, provider error bodies, input images or model output.
+    status = diagnostics if diagnostics is not None else {}
+    status.update(attempts=0, outcome="not_configured")
     if not vlm_is_configured(vlm_config):
         return None
     api_key = os.environ.get(vlm_config.api_key_env, "")
@@ -88,16 +93,25 @@ def call_mllm_vision(
     )
     timeout_s = getattr(vlm_config, "timeout", 120)
     for attempt in range(3):
+        status["attempts"] = attempt + 1
         try:
             with urlopen(req, timeout=timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             raw = str(data["choices"][0]["message"].get("content") or "").strip()
+            status["outcome"] = "received" if raw else "empty_response"
             return raw or None
-        except (http.client.HTTPException, OSError, URLError, TimeoutError):
-            if attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
-                continue
+        except HTTPError as exc:
+            status["outcome"] = f"http_{exc.code}"
+            exc.close()
+            if exc.code not in {408, 429} and exc.code < 500:
+                return None
+        except (http.client.HTTPException, OSError, URLError) as exc:
+            cause = getattr(exc, "reason", exc)
+            status["outcome"] = ("dns_error" if isinstance(cause, socket.gaierror)
+                                 else "timeout" if isinstance(cause, TimeoutError) else "transport_error")
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            status["outcome"] = "invalid_response"
             return None
-        except (ValueError, KeyError, IndexError):
-            return None
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
     return None

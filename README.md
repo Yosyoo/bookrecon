@@ -31,11 +31,13 @@ BookRecon 从扫描书页反推整本书的版式，生成可编辑的 Typst 源
 
 生物三页相较改动前，已检测图片保留数从 4 增至 6，平均 OCR 文字召回从 97.31% 降至 93.71%。第 105 页同时入选书级代表页。这些是已知页面回归结果，不能据此推断盲测表现。每轮独立生成，差异可能来自模型输出和代码变化。书籍、模型权重与生成产物留在本地。
 
+本轮修改的[跨书诊断与离线回放](docs/GENERALIZATION_REVIEW.md#2026-12-28-跨书诊断与离线回放)单列 OCR、排版与模型重试的证据，保留上表的真实模型结果。
+
 ## 本地可视化工作台
 
 在项目根目录运行 `.venv/bin/bookrecon studio`，然后打开 [BookRecon 工作台](http://127.0.0.1:8765/)。端口被占用时可加 `--port 8766` 并使用对应地址。服务仅监听本机，按 Ctrl+C 关闭服务会停止正在运行的任务。
 
-从 `data/books/` 选择书籍，或导入不超过 1 GB 的 PDF 到该目录。左右方向键翻页，点击「使用当前页」同步起止页码，页码从 PDF 第 1 页开始。工作台只提供多模态重建和版式普查。重建需要 VLM，版式普查可在本地抽样分析全书。在「模型设置」中可查看原 DeepSeek 地址和模型。工作台会沿用启动环境中的 `BOOKRECON_VLM_API_KEY`，也可以在界面中填写密钥并应用，密钥只保留在本次工作台进程中。「测试连接」只请求模型列表。运行多模态重建时，书页图像和文字会发送到所选服务。
+从 `data/books/` 选择书籍，或导入不超过 1 GB 的 PDF 到该目录。左右方向键翻页，点击「使用当前页」同步起止页码，页码从 PDF 第 1 页开始。工作台只提供多模态重建和版式普查。重建需要 VLM，版式普查可在本地抽样分析全书。在「模型设置」中可查看原 DeepSeek 地址和模型。工作台会优先沿用启动环境中的 `BOOKRECON_VLM_API_KEY`，其次自动加载项目根目录 `.env` 中保存的配置；在界面中填写密钥并应用时，默认长期保存到本地 `.env`（已被 Git 忽略，权限 `600`），也可取消勾选仅在本次会话生效。「测试连接」只请求模型列表。运行多模态重建时，书页图像和文字会发送到所选服务。
 
 工作台默认从第一页预览。重建时自动复用同一来源、同一模型和相同 MiTeX 模式的书级主题。工作台一次运行一个任务。关闭浏览器不会中断任务。在「运行记录」中查看结果，文件保存在 `results/runs/studio/<任务编号>/`。
 
@@ -52,7 +54,8 @@ BookRecon 从扫描书页反推整本书的版式，生成可编辑的 Typst 源
   --output results/runs/census-math
 
 # 3. 全书层级约束 VLM 重建（默认 --engine hierarchy，支持 --spec-cache 跨章锁定主题复用）
-export BOOKRECON_VLM_API_KEY="<your-key>"
+# 一次性长期保存 API 配置到本地 .env（已忽略 Git，权限 600）；也可临时 export BOOKRECON_VLM_API_KEY
+.venv/bin/bookrecon auth
 .venv/bin/bookrecon run "data/books/高等数学·上册 第七版 (同济大学数学系).pdf" \
   --config configs/vision-probe.yaml \
   --spec-cache results/runs/cache-math \

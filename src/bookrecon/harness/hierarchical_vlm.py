@@ -39,6 +39,7 @@ import json
 import re
 import shutil
 import time
+import unicodedata
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
@@ -159,6 +160,7 @@ from .master_ornament import (
     _edit_distance,
     extract_book_header_master_assets,
 )
+from .omissions import omission_crops
 from .page_metrology import (
     _RE_CJK,
     _RE_NUM_TAG,
@@ -192,9 +194,14 @@ from .prompts import (
     build_stage3a_global_calibration_prompt,
     build_stage3b_relational_qa_prompt,
     build_theme_api_doc,
+    compound_side_prompt,
     incomplete_plan_retry_prompt,
+    notation_hints,
+    omission_evidence_prompt,
     repair_plan_prompt,
+    source_fragment_prompt,
 )
+from .source_coverage import Fragment, collect_fragments, coverage, expand_references, issues
 from .standalone_spacing import STANDALONE_PAGE_TYPES, try_standalone_spacing_variant
 from .table_builder import emit_complex_table_typst, extract_complex_table_from_scan
 from .text_regions import (
@@ -431,6 +438,9 @@ class RelationalPageTelemetry(BaseModel):
     literal_dollar_leaks: int = 0
     style_violations_stripped: int = 0
     missing_lines: list[str] = Field(default_factory=list)
+    missing_ref_indices: list[int] = Field(default_factory=list)
+    fragment_issues: list[str] = Field(default_factory=list)
+    fragment_coverage: list[dict] = Field(default_factory=list)
     # Source token deficits (including multiplicity), used only within a run.
     text_deficits: dict[str, int] = Field(default_factory=dict, exclude=True)
     missing_formulas: list[str] = Field(default_factory=list)
@@ -635,10 +645,11 @@ def compile_book_theme_typst(
     linebox_ratio = measure_typst_linebox_ratio(probe_font, font_dirs_t, is_cjk=is_cjk_book)
     base_lead = max(2.2, round((raw_pitch - linebox_ratio * body_pt) * max(0.92, min(1.06, spec.body_leading_scale)), 2))
     par_spacing = round(max(base_lead, base_lead + max(0.0, spec.paragraph_gap_em) * body_pt), 2)
-    body_tracking = round(
-        max(0.0, min(0.18, float(program.spec.styles["body"].tracking_em) if "body" in program.spec.styles else 0.0)),
-        4,
-    )
+    # The discrete S3 pitch is measured in square CJK ems. Proportional
+    # Latin type uses its own advances until a script-specific fit is available.
+    body_tracking = 0.0
+    if is_cjk_book and "body" in program.spec.styles:
+        body_tracking = round(max(0.0, min(0.18, float(program.spec.styles["body"].tracking_em))), 4)
     body_wt = palette.body_weight or "regular"
     justify_str = "true" if spec.body_justify else "false"
 
@@ -671,8 +682,8 @@ def compile_book_theme_typst(
         )
     elif hdr.rule_style == "box_frame":
         hdr_body = (
-            "  align(if is_odd { right } else { left })["
-            "box(stroke: 0.5pt + black, inset: (x: 7pt, y: 2.5pt))[#content_line]]"
+            "  align(if outer_folio { center } else if is_odd { right } else { left }, "
+            "box(stroke: 0.5pt + black, inset: (x: 7pt, y: 2.5pt), content_line))"
         )
     elif hdr.rule_style == "flanking_short":
         def _flank_cols(al: str) -> str:
@@ -704,6 +715,15 @@ def compile_book_theme_typst(
             return "align(center)[#dec_title]"
         return "align(right)[#if folio != none { [#dec_title #h(1.0em) #folio] } else { dec_title }]"
 
+    # Centered and flanked headers do not include the folio in their title.
+    # Reserve symmetric outer tracks, keeping the title centered without overlay.
+    if hdr.rule_style == "flanking_short":
+        needs_outer_folio = "true"
+    else:
+        needs_outer_folio = (
+            f'if is_odd {{ {str(hdr.odd_align == "center").lower()} }} '
+            f'else {{ {str(hdr.even_align == "center").lower()} }}'
+        )
     odd_hdr_expr = _align_expr(hdr.odd_align)
     even_hdr_expr = _align_expr(hdr.even_align)
 
@@ -897,7 +917,16 @@ def compile_book_theme_typst(
         f'  set text(font: {hdr_fvar}, size: {hdr.size_pt:.2f}pt, weight: "{hdr.weight}")',
         f"  let dec_title = if is_odd {{ {odd_title_expr} }} else {{ {even_title_expr} }}",
         f"  let content_line = if is_odd {{ {odd_hdr_expr} }} else {{ {even_hdr_expr} }}",
-        hdr_body,
+        f"  let outer_folio = {needs_outer_folio}",
+        "  let band = {",
+        hdr_body if hdr.rule_style == "flanking_short" else "  content_line",
+        "  }",
+        "  let content_line = if folio != none and outer_folio {",
+        "    let l = if is_odd { hide(folio) } else { folio }",
+        "    let r = if is_odd { folio } else { hide(folio) }",
+        "    grid(columns: (auto, 1fr, auto), column-gutter: 1em, align: horizon, l, band, r)",
+        "  } else { band }",
+        "  content_line" if hdr.rule_style == "flanking_short" else hdr_body,
         "}",
         "",
         "#let page-footer(num, is_odd: true) = {",
@@ -2370,6 +2399,16 @@ def _has_formula_evidence(line: dict[str, Any]) -> bool:
     )
 
 
+def _math_markup_leaks(rendered: str) -> int:
+    """MiTeX can typeset foreign syntax as mathematical italic Unicode letters."""
+    # Only normalize for this audit. Retain original glyphs and text for all recall scores.
+    text = unicodedata.normalize("NFKC", rendered)
+    return len(re.findall(
+        r"\b(?:quad|qquad|plus\.o|noindent)\b|(?:frac|overline|limits)\("
+        r"|bold\(upright\(|(?:sub|sup)set\.eq|in\.not\b", text,
+    ))
+
+
 def _verify_page_structural(
     pdf_path: Path,
     page_number: int,
@@ -2382,6 +2421,7 @@ def _verify_page_structural(
     image_xobjects: int,
     violations_stripped: int,
     *,
+    fragments: Sequence[Fragment] = (),
     require_blockquote: bool = False,
     expected_tables: int = 0,
     output_page_indices: Sequence[int] | None = None,
@@ -2403,17 +2443,21 @@ def _verify_page_structural(
     ov_meas = measure_pdf_overflow_pt(pdf_path) if actual_pages > 1 and output_page_indices is None else None
     overflow_pt = float(ov_meas.overflow_pt) if ov_meas is not None else 0.0
 
+    ledger = coverage(fragments, glyphs)
     ext_cjk_stream = "".join(_RE_CJK.findall(ext_all))
     ext_compact = re.sub(r"\s+", "", ext_all)
-    literal_dollars = ext_all.count("$")
-    bare_math_leaks = len(re.findall(r"\b(?:quad|qquad|frac\(|overline\(|limits\(|plus\.o|noindent)\b", ext_all))
+    # A source-supported currency or code symbol is not a leaked math delimiter.
+    literal_dollars = max(0, ext_all.count("$") - sum(line.count("$") for line in ref_lines))
+    bare_math_leaks = _math_markup_leaks(ext_all)
 
+    missing_ref_indices: list[int] = []
     # Intentional blank page with zero non-watermark reference content is valid (not content loss!)
     if is_blank_page and not ref_cjk and not ref_lines:
         cjk_recall = bigram_recall = 1.0
         missing_lines: list[str] = []
         num_token_recall = 1.0
     else:
+        ext_latin = Counter(re.findall(r"[a-z]{2,}", ext_all.lower()))
         # CJK & bigram recall (with automatic Latin word-token recall on non-CJK / English pages!)
         if len(ref_cjk) >= 12:
             rc, ec = _cjk_bigrams(ref_cjk), _cjk_bigrams(ext_cjk_stream)
@@ -2423,9 +2467,8 @@ def _verify_page_structural(
         else:
             ref_words = re.findall(r"[A-Za-z]{2,}", " ".join(ref_lines).lower())
             if ref_words:
-                ext_words = Counter(re.findall(r"[A-Za-z]{2,}", ext_all.lower()))
                 ref_wc = Counter(ref_words)
-                w_rec = round(sum(min(v, ext_words[k]) for k, v in ref_wc.items()) / max(len(ref_words), 1), 4)
+                w_rec = round(sum(min(v, ext_latin[k]) for k, v in ref_wc.items()) / max(len(ref_words), 1), 4)
                 cjk_recall = bigram_recall = w_rec
             elif ref_cjk:
                 c_ref = {ch: ref_cjk.count(ch) for ch in set(ref_cjk)}
@@ -2438,18 +2481,25 @@ def _verify_page_structural(
         missing_lines = []
         ref_num_tags: list[str] = []
         ext_bg = _cjk_bigrams(ext_cjk_stream)
-        for rl in ref_lines:
+        for ref_idx, rl in enumerate(ref_lines):
             ref_num_tags.extend(_RE_NUM_TAG.findall(rl))
             rl_cjk = "".join(_RE_CJK.findall(rl))
             if len(rl_cjk) >= 4:
                 rl_bg = _cjk_bigrams(rl_cjk)
                 hit_bg = sum(min(cnt, ext_bg[bg]) for bg, cnt in rl_bg.items())
-                if (hit_bg / max(sum(rl_bg.values()), 1)) < 0.55 and rl_cjk[:6] not in ext_cjk_stream:
-                    missing_lines.append(rl[:95])
+                missing = hit_bg / max(sum(rl_bg.values()), 1) < 0.55 and rl_cjk[:6] not in ext_cjk_stream
             else:
                 toks = _RE_NUM_TAG.findall(rl)
-                if toks and all(t not in ext_compact for t in toks):
-                    missing_lines.append(rl[:95])
+                words = Counter(re.findall(r"[a-z]{2,}", rl.lower()))
+                # A Latin prose line may have no numeric tags. Require a multi-word
+                # reference and majority loss, never a single OCR token or variable.
+                missing = (bool(toks) and all(t not in ext_compact for t in toks)) or (
+                    len(words) >= 3 and len(re.findall(r"(?<!\S)[A-Za-z]{2,}", rl)) >= 3
+                    and 2 * (words & ext_latin).total() < words.total()
+                )
+            if missing:
+                missing_lines.append(rl[:95])
+                missing_ref_indices.append(ref_idx)
 
         num_token_recall = (
             round((Counter(ref_num_tags) & Counter(_RE_NUM_TAG.findall(ext_all))).total() / len(ref_num_tags), 4)
@@ -2506,6 +2556,8 @@ def _verify_page_structural(
         literal_dollar_leaks=literal_dollars,
         style_violations_stripped=violations_stripped,
         missing_lines=missing_lines,
+        missing_ref_indices=missing_ref_indices,
+        fragment_coverage=ledger, fragment_issues=issues(ledger),
         text_deficits=dict(deficits),
         missing_formulas=missing_formulas[:5],
         missing_figures=missing_figures,
@@ -2556,6 +2608,7 @@ def _needs_fresh_composition(tel: RelationalPageTelemetry, ref_lines: list[str])
 def _content_regressed(tel: RelationalPageTelemetry, prev: RelationalPageTelemetry) -> bool:
     return (
         tel.missing_tables > prev.missing_tables
+        or bool(Counter(tel.fragment_issues) - Counter(prev.fragment_issues))
         or bool(Counter(tel.text_deficits) - Counter(prev.text_deficits))
         or bool(Counter(tel.missing_lines) - Counter(prev.missing_lines))
         or bool(Counter(tel.missing_formulas) - Counter(prev.missing_formulas))
@@ -2563,6 +2616,8 @@ def _content_regressed(tel: RelationalPageTelemetry, prev: RelationalPageTelemet
         or bool(Counter(tel.unverified_figures + tel.missing_figures)
                 - Counter(prev.unverified_figures + prev.missing_figures))
         or len(tel.unverified_figures) > len(prev.unverified_figures)
+        or tel.bare_math_leaks > prev.bare_math_leaks
+        or tel.literal_dollar_leaks > prev.literal_dollar_leaks
         or tel.missing_blockquote > prev.missing_blockquote
         or tel.formula_recall < prev.formula_recall
         or tel.figure_recall < prev.figure_recall
@@ -2710,8 +2765,19 @@ def _prefer_candidate_with_reason(
     # The same partial order applies in either arrival order. A spill is
     # diagnostic, but dropping recovered material is never a layout fix.
     if _content_regressed(prev, tel) and (
-        tel.page_count != prev.page_count or tel.missing_figures != prev.missing_figures
+        (tel.page_count != prev.page_count and _content_regressed(
+            prev.model_copy(update={"fragment_issues": []}), tel
+        ))
+        or tel.missing_figures != prev.missing_figures
         or tel.missing_lines != prev.missing_lines or tel.text_deficits != prev.text_deficits
+        or (tel.fragment_issues != prev.fragment_issues and (
+            not prev.fragment_coverage or any(
+                row["state"] == "observed" and any(
+                    old["ids"] == row["ids"] and old["state"] in {"missing", "duplicate"}
+                    for old in prev.fragment_coverage
+                ) for row in tel.fragment_coverage
+            )
+        ))
         or tel.missing_tables != prev.missing_tables or tel.missing_formulas != prev.missing_formulas
     ):
         return True, "content_restored"
@@ -2869,7 +2935,7 @@ def _classify_page_status(tel: RelationalPageTelemetry) -> PageReconstructionSta
         or tel.image_xobjects > 0
     ):
         return "diagnostic"
-    if tel.lost_dark_region:
+    if tel.lost_dark_region or tel.fragment_issues:
         return "review_required"
     if tel.is_blank_page:
         return "verified" if tel.visual_verified else "reconstructed"
@@ -2879,6 +2945,8 @@ def _classify_page_status(tel: RelationalPageTelemetry) -> PageReconstructionSta
         or tel.cjk_recall < 0.96
         or tel.bigram_recall < 0.93
         or tel.missing_formulas
+        or tel.bare_math_leaks
+        or tel.literal_dollar_leaks
         or tel.formula_recall < 1.0
         or tel.missing_blockquote
         or geom_trig
@@ -3319,15 +3387,8 @@ def run_hierarchical_vlm_harness(
         for logo_svg in (cache_dir / "assets").glob("master_header_logo_*.svg"):
             shutil.copy2(logo_svg, asset_dir / logo_svg.name)
 
-    bold_vec_hint = (
-        "Use solid bold upright math letters (`bold(upright(R))`, `bold(upright(F))`, `bold(upright(C))`) — NOT blackboard `RR`/`CC`."
-        if spec.bold_vector_style == "bold_upright"
-        else "Use blackboard double-struck math letters (`RR`, `CC`, `NN`, `ZZ`) where shown in the scan."
-    )
-    period_hint = (
-        f"Book Period Convention (2D verified): ALWAYS use `{spec.period_char}` for Chinese sentence-ending periods "
-        "(keep decimal points like `3.14` intact)."
-    )
+    period_char = spec.period_char if _detect_book_language(program) == "zh" else None
+    bold_vec_hint, period_hint = notation_hints(spec.bold_vector_style, period_char, use_mitex)
 
     # Prepare per-page state using V17 Multi-Template BookDesignSpec (or locked BookHierarchySpec in legacy mode)
     design_spec: BookDesignSpec | None = book_design_spec
@@ -4030,6 +4091,7 @@ def run_hierarchical_vlm_harness(
                 )
             template_assignments["frame_estimates"][str(pnum)] = frame_est.model_dump()
         line_fonts = classify_page_lines_onnx(prog_page, scan_g)
+        ref_to_source: dict[int, int] = {}
         manifest_txt, ref_cjk, ref_lines = _build_page_reference_manifest(
             prog_page,
             palette,
@@ -4044,6 +4106,7 @@ def run_hierarchical_vlm_harness(
             clean_header_title=clean_hdr,
             text_regions=text_regions or None,
             top_header_hint=top_header_hint,
+            ref_to_source=ref_to_source,
         )
         par_indent_truth, has_quote_blocks = parse_manifest_paragraph_truth(manifest_txt)
         ref_formulas = [
@@ -4053,9 +4116,11 @@ def run_hierarchical_vlm_harness(
         ]
         if len(formula_refs) > len(ref_formulas):
             ref_formulas = [item.latex for item in formula_refs]
+        fragments = collect_fragments(prog_page, page_layout_boxes or []) if v17_mode else []
+        manifest_txt += source_fragment_prompt(fragments)
         figures = figure_catalog(prog_page, asset_dir)
         if v17_mode and figures:
-            manifest_txt += "\n" + spatial_hints(prog_page, figures)
+            manifest_txt += "\n" + compound_side_prompt() + "\n" + spatial_hints(prog_page, figures)
         expected_figs = collect_expected_figures(prog_page, asset_dir)
         expected_tables = len(re.findall(r"\[TABLE #\d+\]", manifest_txt))
 
@@ -4142,6 +4207,8 @@ def run_hierarchical_vlm_harness(
                 "has_quote_blocks": has_quote_blocks,
                 "ref_cjk": ref_cjk,
                 "ref_lines": ref_lines,
+                "ref_to_source": ref_to_source,
+                "fragments": fragments,
                 "ref_formulas": ref_formulas,
                 "expected_figs": expected_figs,
                 "figures": figures,
@@ -4351,7 +4418,7 @@ def run_hierarchical_vlm_harness(
 
         cand_body, violations, s_err = enforce_page_hierarchy_constraints(
             fix_spacing_call(raw_compiled),
-            period_char=spec.period_char,
+            period_char=period_char,
             slanted_ineq=(spec.ineq_style == "slanted"),
             allow_blockquote=bool(st.get("has_quote_blocks", True)),
             par_indent_truth=st.get("par_indent_truth"),
@@ -4447,7 +4514,7 @@ def run_hierarchical_vlm_harness(
                                 img_xobjs,
                                 v,
                                 require_blockquote=bool(st.get("has_quote_blocks", False)),
-                                expected_tables=st["expected_tables"],
+                                fragments=st["fragments"], expected_tables=st["expected_tables"],
                                 template_id=st.get("template_id"),
                             ),
                             content_regressed=_content_regressed,
@@ -4494,7 +4561,7 @@ def run_hierarchical_vlm_harness(
                         def _enforce_for_solver(raw_b: str) -> str:
                             eb, _v, _e = enforce_page_hierarchy_constraints(
                                 fix_spacing_call(raw_b),
-                                period_char=spec.period_char,
+                                period_char=period_char,
                                 slanted_ineq=(spec.ineq_style == "slanted"),
                                 allow_blockquote=bool(st.get("has_quote_blocks", True)),
                                 par_indent_truth=st.get("par_indent_truth"),
@@ -4505,14 +4572,14 @@ def run_hierarchical_vlm_harness(
                         solver_base = _verify_page_structural(
                             Path(res.pdf_path), st["pnum"], st["ref_cjk"], st["ref_lines"], st["ref_formulas"],
                             st["expected_figs"], cand_body, res.page_count, res.total_image_xobjects, violations,
-                            expected_tables=st["expected_tables"],
+                            fragments=st["fragments"], expected_tables=st["expected_tables"],
                         )
 
                         def _solver_recall(path: Path, body: str, base=solver_base) -> tuple[float, float, bool]:
                             check = _verify_page_structural(
                                 path, st["pnum"], st["ref_cjk"], st["ref_lines"], st["ref_formulas"],
                                 st["expected_figs"], body, len(PdfReader(str(path)).pages), 0, 0,
-                                expected_tables=st["expected_tables"],
+                                fragments=st["fragments"], expected_tables=st["expected_tables"],
                             )
                             return check.cjk_recall, check.figure_recall, not _content_regressed(check, base)
 
@@ -4612,6 +4679,7 @@ def run_hierarchical_vlm_harness(
                     try:
                         revised = plan.patch(unwrap_plan_response(reply))
                         if v17_mode:
+                            revised = expand_references(revised, st["fragments"]).separate_figure_text()
                             page_ir = st["trial_page_ir"] = _plan_to_grounded_ir(st, revised)
                             fixed = fix_spacing_call(
                                 compile_page_ir(
@@ -4632,7 +4700,7 @@ def run_hierarchical_vlm_harness(
                     plan = st["trial_plan"] = revised
                     cand_body, v_fix, s_err = enforce_page_hierarchy_constraints(
                         fixed,
-                        period_char=spec.period_char,
+                        period_char=period_char,
                         slanted_ineq=(spec.ineq_style == "slanted"),
                         allow_blockquote=bool(st.get("has_quote_blocks", True)),
                         par_indent_truth=st.get("par_indent_truth"),
@@ -4675,7 +4743,7 @@ def run_hierarchical_vlm_harness(
             comp_res.total_image_xobjects,
             violations,
             require_blockquote=bool(st.get("has_quote_blocks", False)),
-            expected_tables=st["expected_tables"],
+            fragments=st["fragments"], expected_tables=st["expected_tables"],
             is_blank_page=is_blank,
             template_id=st.get("template_id"),
         )
@@ -4754,6 +4822,7 @@ def run_hierarchical_vlm_harness(
                 "selected": selected,
                 "selection_reason": selection_reason,
                 "missing_line_count": len(tel.missing_lines),
+                "fragment_issues": tel.fragment_issues,
                 "missing_token_count": sum(tel.text_deficits.values()),
                 "bigram_recall": tel.bigram_recall,
                 "fallback": fallback,
@@ -4846,8 +4915,18 @@ def run_hierarchical_vlm_harness(
                 if patch
                 else PagePlan.compose(records, st["figures"], st.get("text_regions"))
             )
+            if v17_mode:
+                # Invalid source IDs must not enter figure/region recovery as literal text.
+                plan = expand_references(plan, st["fragments"])
             try:
                 if v17_mode:
+                    separated = plan.separate_figure_text()
+                    if separated is not plan:
+                        _append_trace(trace_file, {
+                            "stage": "figure_text_separated", "page": st["pnum"], "round": rnd,
+                            "blocks": len(separated.blocks) - len(plan.blocks),
+                        })
+                        plan = separated
                     _pir_check = _plan_to_grounded_ir(st, plan)
                     compile_page_ir(
                         _pir_check,
@@ -5346,6 +5425,14 @@ def run_hierarchical_vlm_harness(
                 continue
             tel: RelationalPageTelemetry = st["cur_tel"]
 
+            crops, bands = omission_crops(
+                st["scan_g"], st["source_page"], st["ref_to_source"], tel.missing_ref_indices,
+                fragments=st["fragments"], fragment_issues=tel.fragment_issues,
+            ) if v17_mode and not tel.compiled_via_fallback else ([], [])
+            if bands:
+                _append_trace(trace_file, {
+                    "stage": "omission_crops", "page": st["pnum"], "round": rnd, "bands": bands,
+                })
             if _needs_fresh_composition(tel, st["ref_lines"]):
                 _append_trace(trace_file, {
                     "stage": "fresh_composition", "page": st["pnum"], "round": rnd,
@@ -5358,11 +5445,15 @@ def run_hierarchical_vlm_harness(
                 )
                 if not tel.compiled_via_fallback:
                     retry_prompt += incomplete_plan_retry_prompt()
-                raw = call_mllm_vision(retry_prompt, [st["scan_clean_bgr"]], vlm_config,
+                retry_prompt += source_fragment_prompt(st["fragments"], tel.fragment_issues)
+                retry_prompt += omission_evidence_prompt(bands)
+                raw = call_mllm_vision(retry_prompt, [st["scan_clean_bgr"], *crops], vlm_config,
                                        max_tokens=4096, temperature=0.0)
                 compose(st, raw, rnd)
                 continue
             hard_issues: list[str] = []
+            if tel.fragment_issues:
+                hard_issues.append(f"check source multiplicity: {tel.fragment_issues}")
             if tel.lost_dark_region:
                 hard_issues.append("unaccounted_dark_region")
             if tel.missing_blockquote:
@@ -5383,7 +5474,7 @@ def run_hierarchical_vlm_harness(
                 hard_issues.append(f"possible overlaps: {tel.char_overlap_collisions}")
             if tel.bare_math_leaks or tel.literal_dollar_leaks:
                 hard_issues.append("possible unrendered math")
-            if tel.missing_formulas or tel.formula_recall < 0.85:
+            if tel.missing_formulas or tel.formula_recall < 1.0:
                 hard_issues.append(f"formula candidates: {tel.missing_formulas}")
             if tel.missing_lines or tel.cjk_recall < 0.96 or tel.bigram_recall < 0.93:
                 hard_issues.append(f"possible omissions: {tel.missing_lines}")
@@ -5407,7 +5498,14 @@ def run_hierarchical_vlm_harness(
                 and tel.visual_verified
             ):
                 continue
-            raw_qa = call_mllm_vision(qa_prompt, [st["cur_panel"], *st["spills"]], vlm_config, max_tokens=4096, temperature=0.0)
+            if v17_mode and st["figures"]:
+                qa_prompt += "\n" + compound_side_prompt()
+            qa_prompt += source_fragment_prompt(st["fragments"], tel.fragment_issues)
+            qa_prompt += omission_evidence_prompt(bands)
+            raw_qa = call_mllm_vision(
+                qa_prompt, [st["cur_panel"], *st["spills"], *crops], vlm_config,
+                max_tokens=4096, temperature=0.0,
+            )
             st["last_qa_render_sha256"] = str(st.get("render_sha256") or "")
             if not (raw_qa or "").strip():
                 compose(st, raw_qa, rnd, patch=True)
@@ -5480,8 +5578,10 @@ def run_hierarchical_vlm_harness(
                 rem_hard.append(f"missing_tables:{tel.missing_tables}")
             if tel.char_overlap_collisions >= 15:
                 rem_hard.append(f"overlaps:{tel.char_overlap_collisions}")
-            if tel.missing_lines or tel.cjk_recall < 0.96 or tel.bigram_recall < 0.93:
+            if tel.fragment_issues or tel.missing_lines or tel.cjk_recall < 0.96 or tel.bigram_recall < 0.93:
                 rem_hard.append("content_omission")
+            if tel.bare_math_leaks or tel.literal_dollar_leaks or tel.missing_formulas or tel.formula_recall < 1.0:
+                rem_hard.append("math_unresolved")
             if rem_hard:
                 tel.visual_verify_blocker = f"hard_issues:{rem_hard}"
                 continue
@@ -5583,11 +5683,11 @@ def run_hierarchical_vlm_harness(
                 tel.image_xobjects, tel.style_violations_stripped,
                 output_page_indices=range(offset, offset + tel.page_count),
                 require_blockquote=bool(st.get("has_quote_blocks", False)),
-                expected_tables=st["expected_tables"], is_blank_page=tel.is_blank_page,
+                fragments=st["fragments"], expected_tables=st["expected_tables"], is_blank_page=tel.is_blank_page,
                 pdf_reader=book_pdf_reader, asset_sha_cache=asset_sha_cache,
             )
             for field in ("cjk_recall", "bigram_recall", "num_token_recall", "missing_lines",
-                          "text_deficits", "char_overlap_collisions", "figure_recall", "missing_figures",
+                          "missing_ref_indices", "fragment_coverage", "fragment_issues", "text_deficits", "char_overlap_collisions", "figure_recall", "missing_figures",
                           "unverified_figures", "figure_verifications", "bare_math_leaks", "literal_dollar_leaks"):
                 setattr(tel, field, getattr(final_check, field))
             ren = cv2.imread(final_compile.page_images[offset], cv2.IMREAD_GRAYSCALE)
@@ -5658,6 +5758,13 @@ def run_hierarchical_vlm_harness(
                         "compiled_body": st["best_body"],
                     },
                 )
+            if st["fragments"]:
+                write_json(out / f"source-p{st['pnum']:04d}.json", {
+                    "page_number": st["pnum"], "output_start": offset+1, "output_count": tel.page_count,
+                    "fragments": [{"id": f.id, "bbox_bp": f.box, "role": f.role, "region": f.region,
+                                   "confidence": f.confidence} for f in st["fragments"]],
+                    "coverage": tel.fragment_coverage, "issues": tel.fragment_issues,
+                })
             for output_page in pdf.pages[offset:offset + tel.page_count]:
                 output_page.close()
             cmp_p = out / f"compare-p{st['pnum']:04d}.png"

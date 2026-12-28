@@ -878,3 +878,99 @@ def test_live_vlm_root_cause_regressions() -> None:
     toc_ir = page_plan_to_ir(toc_plan, page_number=5, source_page=toc_src, margin_top_pt=75.0, margin_bottom_pt=85.0)
     compiled_toc = compile_page_ir(toc_ir, use_mitex=False)
     assert "#v(" in compiled_toc
+
+
+@pytest.mark.parametrize("kept", [1, 3])
+def test_omission_crops_reach_composition_and_patch(tmp_path, monkeypatch, kept):
+    """Simulate an incomplete first reply. Exercise the real Typst and final PDF checks."""
+    texts = ["春风吹过山谷", "海面泛起浪花", "夜空星辰闪烁", "远处灯光明亮"]
+    lines = [
+        {"line_id": f"L{i}", "text": text, "style_id": "body", "x_bp": 52,
+             "source_bbox_bp": [52, 100 + i*20, 128, 111 + i*20], "baseline_y_bp": 110 + i*20}
+        for i, text in enumerate(texts)
+    ]
+    pg = {"page_number": 1, "width_bp": 440, "height_bp": 640, "lines": lines, "nontext_blocks": []}
+    scan = _synth_scan_with_glyphs(440, 640, lines)
+    program, template = _make_template_and_program([pg], page_w=440, page_h=640)
+    cache = _seed_theme_cache(tmp_path / "cache", program, template)
+    calls = []
+
+    def reply(prompt, images, *args, **kwargs):
+        calls.append((prompt, images))
+        if len(calls) == 1:
+            return "@@paragraph\n" + "".join(texts[:kept])
+        if len(calls) == 2:
+            return ("@@paragraph\n" if kept == 1 else "@@B1 paragraph\n") + "".join(texts)
+        return "NO DEFECTS"
+
+    monkeypatch.setattr(hvlm, "call_mllm_vision", reply)
+    monkeypatch.setattr(hvlm, "vlm_is_configured", lambda cfg: True)
+    out = tmp_path / "run"
+    result = run_hierarchical_vlm_harness(
+        program, template, {1: scan}, out, vlm_config=VLMConfig(model="synthetic-v17"),
+        max_rounds=2, ppi=96, book_spec_cache=cache,
+    )
+    trace = [json.loads(row) for row in (out / "trace.jsonl").read_text().splitlines()]
+    event, = [row for row in trace if row["stage"] == "omission_crops"]
+    band, = event["bands"]
+    assert band["line_ids"] == [ln["line_id"] for ln in lines[kept:]]
+    assert any(row["stage"] == "fresh_composition" for row in trace) == (kept == 1)
+    prompt, imgs = calls[1]
+    assert "suspected omissions" in prompt and len(imgs) == 2
+    y0, y1 = band["y_bp"]
+    assert np.array_equal(imgs[-1], scan[int(2*y0):int(2*y1)])
+    tel, = result.page_telemetry
+    assert tel.compiled_via_ir and not tel.compiled_via_fallback
+    assert tel.cjk_recall == 1 and not tel.missing_lines
+    with pdfplumber.open(out / "book.pdf") as pdf:
+        page, = pdf.pages
+        restored = "".join(c["text"] for c in page.chars)
+        assert all(restored.count(t) == 1 for t in texts)
+
+
+def test_missing_independent_caption_in_merged_row(tmp_path, monkeypatch):
+    """Repair a masked omission without treating the entire merged row as missing."""
+    body = "雨后的山林清新明亮远处的河水缓缓流过山谷"
+    caption = "树木年轮"
+    lines = [{"line_id": "L1", "text": body+caption, "style_id": "body",
+              "source_bbox_bp": [45, 112, 380, 122], "baseline_y_bp": 121, "x_bp": 45}]
+    raw = [{"id": "T1", "text": body, "bbox_bp": [45, 112, 290, 122], "confidence": 1},
+           {"id": "T2", "text": caption, "bbox_bp": [332, 112, 380, 122], "confidence": 1}]
+    page = {"page_number": 1, "width_bp": 440, "height_bp": 640, "lines": lines, "source_fragments": raw,
+            "nontext_blocks": []}
+    program, template = _make_template_and_program([page], page_w=440, page_h=640)
+    cache = _seed_theme_cache(tmp_path / "cache", program, template)
+    layout = [{"role": label, "label": label, "bbox_bp": frag["bbox_bp"], "score": 0.98}
+              for label, frag in zip(["text", "caption"], raw, strict=True)]
+    monkeypatch.setattr(hvlm, "run_doclayout_bp", lambda *a, **k: layout)
+    monkeypatch.setattr(hvlm, "vlm_is_configured", lambda cfg: True)
+    calls = []
+
+    def reply(prompt, images, *args, **kwargs):
+        calls.append(prompt)
+        if len(calls) == 1:
+            return "@@paragraph\n{{T1}}"
+        if len(calls) == 2:
+            return "@@B1 columns\n{{T1}}\n||\n{{T2}}"
+        return "NO DEFECTS"
+
+    monkeypatch.setattr(hvlm, "call_mllm_vision", reply)
+    out = tmp_path / "out"
+    result = run_hierarchical_vlm_harness(
+        program, template, {1: _synth_scan_with_glyphs(440, 640, lines)}, out,
+        vlm_config=VLMConfig(model="synthetic-v17"), max_rounds=2, ppi=96, book_spec_cache=cache,
+    )
+    assert "T2 caption" in calls[0] and "missing:T2" in calls[1]
+    events = [json.loads(row) for row in (out / "trace.jsonl").read_text().splitlines()]
+    first = next(e for e in events if e["stage"] == "page_verified")
+    event, = [e for e in events if e["stage"] == "omission_crops"]
+    band, = event["bands"]
+    assert band["fragment_ids"] == ["T2"] and not band["line_ids"]
+    assert first["missing_line_count"] == 0 and first["fragment_issues"] == ["missing:T2"]
+    tel, = result.page_telemetry
+    assert tel.compiled_via_ir and not tel.fragment_issues
+    evidence = json.loads((out / "source-p0001.json").read_text())
+    assert [r["state"] for r in evidence["coverage"]] == ["observed", "observed"]
+    with pdfplumber.open(out / "book.pdf") as pdf:
+        pg, = pdf.pages
+        assert "".join(c["text"] for c in pg.chars) == body+caption

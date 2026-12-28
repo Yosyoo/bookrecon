@@ -1,4 +1,4 @@
-"""Session-only VLM settings shared by the workbench and its CLI jobs."""
+"""Local and session VLM settings shared by the workbench and its CLI jobs."""
 
 import os
 from dataclasses import dataclass, field
@@ -9,6 +9,7 @@ import yaml
 
 from ..config import ReconstructionConfig
 from ..content.formula_onnx import _find_formula_model_dir
+from ..env_store import read_env_file, resolve_env_file, update_env_file
 from ..glyphs.font_detector_onnx import _find_model_dir
 from ..local_vl import default_vl_model_dir
 from ..measure.dewarp import _find_uvdoc_model_path
@@ -30,9 +31,50 @@ class ModelSettings:
 
     @classmethod
     def from_environment(cls):
-        vlm = ReconstructionConfig.load(CONFIG).vlm
-        key = os.environ.get(vlm.api_key_env, "").strip()
-        return cls(vlm.base_url, vlm.model, key, "environment" if key else "")
+        original = original_config().vlm
+        env_file = read_env_file()
+        base_url = (
+            os.environ.get("BOOKRECON_VLM_BASE_URL")
+            or env_file.get("BOOKRECON_VLM_BASE_URL")
+            or os.environ.get("OPENAI_BASE_URL")
+            or env_file.get("OPENAI_BASE_URL")
+            or original.base_url
+        ).strip()
+        model = (
+            os.environ.get("BOOKRECON_VLM_MODEL")
+            or env_file.get("BOOKRECON_VLM_MODEL")
+            or os.environ.get("OPENAI_MODEL")
+            or env_file.get("OPENAI_MODEL")
+            or original.model
+        ).strip()
+        key_var = original.api_key_env
+        shell_key = os.environ.get(key_var, "").strip()
+        file_key = env_file.get(key_var, "").strip()
+        if not shell_key and not file_key:
+            shell_key = os.environ.get("OPENAI_API_KEY", "").strip()
+            file_key = env_file.get("OPENAI_API_KEY", "").strip()
+        if shell_key:
+            return cls(base_url, model, shell_key, "environment")
+        if file_key:
+            return cls(base_url, model, file_key, "file")
+        return cls(base_url, model, "", "")
+
+    def save(self, path: str | Path | None = None) -> "ModelSettings":
+        key_var = original_config().vlm.api_key_env
+        update_env_file(
+            {
+                "BOOKRECON_VLM_BASE_URL": self.base_url,
+                "BOOKRECON_VLM_MODEL": self.model,
+                key_var: self.api_key or None,
+            },
+            path=path,
+        )
+        return ModelSettings(
+            self.base_url,
+            self.model,
+            self.api_key,
+            "file" if self.api_key else "",
+        )
 
     @property
     def ready(self):
@@ -120,9 +162,11 @@ def original_config():
 def settings_info(settings: ModelSettings):
     original = original_config().vlm
     paddle = default_vl_model_dir()
+    env_path = resolve_env_file(for_write=True)
     return {
         "active": settings.public(),
         "original": {"base_url": original.base_url, "model": original.model},
+        "env_file": str(env_path) if env_path is not None else None,
         "local_models": {
             paddle.name: (paddle / "model.safetensors").is_file(),
             "YuzuMarker 字体识别": _find_model_dir() is not None,

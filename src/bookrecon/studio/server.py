@@ -224,6 +224,7 @@ class Jobs:
                     original_config().vlm.api_key_env,
                 ):
                     env.pop(var, None)
+                env["BOOKRECON_ENV_FILE"] = ""
             folder.mkdir(parents=True)
             if data["mode"] == "hierarchy":
                 config_path = settings.prepare_job(folder, env)
@@ -332,6 +333,8 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/model-settings":
                 with self.server.settings_lock:
                     settings = self.server.settings.update(data)
+                    if data.get("persist", True):
+                        settings = settings.save()
                     self.server.settings = settings
                 return self.reply(settings.public())
             if url.path == "/model-settings/test":

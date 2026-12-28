@@ -1285,9 +1285,14 @@ def test_v16_dynamic_linebox_language_detection_and_latin_recall(tmp_path: Path)
         }
     ]
     assert _detect_book_language(prog) == "en"
+    prog.spec.styles["body"].tracking_em = 0.075
     en_theme = compile_book_theme_typst(BookHierarchySpec(), pal, tmpl, prog, use_mitex=False)
     assert 'lang: "en"' in en_theme
     assert 'region: "cn"' not in en_theme
+    assert "#let BODY_TRACKING = 0.0000em" in en_theme
+    prog.content["pages"] = [{"lines": [{"text": "甲乙丙丁" * 8}]}]
+    zh_theme = compile_book_theme_typst(BookHierarchySpec(), pal, tmpl, prog, use_mitex=False)
+    assert "#let BODY_TRACKING = 0.0750em" in zh_theme
 
     # 3. Non-CJK page recall genuinely measures Latin word retention (catches dropped English text!)
     en_doc = '#set page(width: 300pt, height: 120pt, margin: 20pt)\nVector spaces admit basis.\n'
@@ -1422,3 +1427,39 @@ def test_operators_alone_do_not_require_math_typesetting() -> None:
     assert _has_formula_evidence({"text": "x=y", "is_formula": True})
     assert _has_formula_evidence({"text": r"\frac{a}{b}"})
     assert _has_formula_evidence({"text": "$a=b$"})
+
+
+def test_centered_header_keeps_explicit_folio_on_outer_edge(tmp_path: Path) -> None:
+    import pdfplumber
+
+    from bookrecon.harness.hierarchical_vlm import (
+        BookHierarchySpec,
+        HeaderMasterSpec,
+        compile_book_theme_typst,
+    )
+    from bookrecon.typst_engine.palette import BookTypstPalette
+
+    prog, tmpl = _make_minimal_book_context()
+    for rule in ("none", "full_below", "double_below", "flanking_short", "box_frame"):
+        spec = BookHierarchySpec(header=HeaderMasterSpec(
+            rule_style=rule, odd_align="center", even_align="center", has_folio=True,
+        ))
+        pal = BookTypstPalette()
+        theme = compile_book_theme_typst(spec, pal, tmpl, prog, use_mitex=False)
+        src = theme + """
+#set page(width: 340pt, height: 170pt, margin: 20pt)
+#page-header([Title], folio: [027])
+#page-header([Title], folio: [028], is_odd: false)
+#page-header([Title])
+"""
+        res = compile_book_typst(src, pal, tmp_path / rule, ppi=96)
+        with pdfplumber.open(res.pdf_path) as pdf:
+            page, = pdf.pages
+            words = page.extract_words()
+            assert len(words) == 5
+            titles = [w for w in words if w["text"] == "Title"]
+            odd, = [w for w in words if w["text"] == "027"]
+            even, = [w for w in words if w["text"] == "028"]
+            assert len(titles) == 3
+            assert even["x1"] < titles[1]["x0"] and odd["x0"] > titles[0]["x1"]
+            assert all(abs((w["x0"] + w["x1"]) / 2 - 170) < 1 for w in titles)

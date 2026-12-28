@@ -691,11 +691,12 @@ def _build_page_reference_manifest(
     clean_header_title: str | None = None,
     text_regions: dict[str, TextRegion] | None = None,
     top_header_hint: dict[str, Any] | None = None,
+    ref_to_source: dict[int, int] | None = None,
 ) -> tuple[str, str, list[str]]:
     """Build concise, high-recall content + prebuilt vector figure & `#table` asset manifest."""
     asset_staging_dir.mkdir(parents=True, exist_ok=True)
     parts: list[str] = [
-        f"=== PAGE PHYSICAL BUDGET: usable body height ~ {body_h_bp:.0f}pt (MUST fit on 1 page!) ==="
+        f"=== PAGE PHYSICAL BUDGET: usable body height ~ {body_h_bp:.0f}pt ==="
     ]
     ref_texts: list[str] = []
     ref_lines: list[str] = []
@@ -818,7 +819,7 @@ def _build_page_reference_manifest(
     if formula_refs:
         parts.append(
             "\n=== LOCAL ONNX DISPLAY FORMULA REFERENCE "
-            "(PP-FormulaNet+ LaTeX — cross-check with scan; you may pass LaTeX directly into `#mitex(...)` / `#mi(...)` or Typst `$ ... $`, keeping exact `\\\\` line breaks!) ==="
+            "(PP-FormulaNet+ LaTeX drafts with `\\\\` line breaks!) ==="
         )
         for fi, fref in enumerate(formula_refs, 1):
             fb = fref.bbox_bp if hasattr(fref, "bbox_bp") else fref["bbox_bp"]
@@ -957,6 +958,7 @@ def _build_page_reference_manifest(
         parsed_lines.append(
             {
                 "txt": txt,
+                "source_index": orig_idx,
                 "x0": x0,
                 "y0": y0,
                 "x1": x1,
@@ -1122,6 +1124,8 @@ def _build_page_reference_manifest(
     for idx, pl in enumerate(parsed_lines):
         txt = pl["txt"]
         ref_texts.append(txt)
+        if ref_to_source is not None:
+            ref_to_source[len(ref_lines)] = pl["source_index"]
         ref_lines.append(txt)
         x0, y0, x1, lw = pl["x0"], pl["y0"], pl["x1"], pl["lw"]
         l_gap = x0 - body_x0

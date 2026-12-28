@@ -372,12 +372,16 @@ function updateKeyHelp() {
   $("model-key").placeholder = reusesKey
     ? "留空沿用当前密钥"
     : "输入该服务的 API Key";
-  const source =
-    activeModel.key_source === "environment"
-      ? "已读取启动环境中的密钥。"
-      : "当前会话已配置密钥。";
-  $("model-key-note").textContent =
-    (reusesKey ? source : "") + "新输入的密钥仅保存在本次工作台会话中。";
+  const sourceMap = {
+    environment: "已读取启动环境中的密钥。",
+    file: "已从本地 .env 加载长期保存的密钥。",
+    session: "当前会话已配置密钥。",
+  };
+  const source = sourceMap[activeModel.key_source] || "";
+  const persistNote = $("model-persist").checked
+    ? "保存后将写入本地 .env（仅当前用户可读），CLI 与工作台均可长期复用。"
+    : "仅保存在本次工作台会话中，关闭服务后失效。";
+  $("model-key-note").textContent = (reusesKey ? source : "") + persistNote;
 }
 async function openModelSettings() {
   try {
@@ -409,12 +413,15 @@ $("models-preset").onclick = () => {
   $("model-message").textContent = "已填入原来的 DeepSeek 地址和模型。";
 };
 $("model-url").oninput = updateKeyHelp;
+$("model-persist").onchange = updateKeyHelp;
 async function submitSettings(test) {
   if (!$("models-form").reportValidity()) return;
+  const persist = $("model-persist").checked;
   const fields = {
     base_url: $("model-url").value,
     model: $("model-name").value,
     api_key: $("model-key").value,
+    persist,
   };
   const message = $("model-message");
   $("models-test").disabled = $("models-save").disabled = true;
@@ -427,9 +434,13 @@ async function submitSettings(test) {
       activeModel = result;
       fillModelInputs(activeModel);
       render();
-      message.textContent = activeModel.ready
-        ? "配置已应用，可以运行多模态重建。"
-        : "地址和模型已应用，填写密钥后可运行。";
+      if (activeModel.ready) {
+        message.textContent = persist
+          ? "已长期保存到本地 .env，下次启动自动生效。"
+          : "配置已应用（仅本次会话有效）。";
+      } else {
+        message.textContent = "地址和模型已应用，填写密钥后可运行。";
+      }
     }
   } catch (e) {
     message.textContent = e.message;

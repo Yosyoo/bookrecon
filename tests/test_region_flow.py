@@ -87,3 +87,80 @@ def test_sparse_glyphs_skip_unrankable_search():
     assert has_font_evidence(SimpleNamespace(entries=entries))
     entries.pop("甲")
     assert not has_font_evidence(SimpleNamespace(entries=entries))
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("page_width,size,repeat,asset_width", [(260, 10, 3, 52), (380, 12, 6, 70)])
+def test_compound_side_real_pdf(tmp_path, side, page_width, size, repeat, asset_width):
+    from bookrecon.harness.hierarchical_vlm import enforce_page_hierarchy_constraints
+    from bookrecon.harness.page_plan import recover_plan_references
+    from bookrecon.ir import PageIR
+
+    Image.new("RGB", (100, 50), "black").save(tmp_path / "panel.png")
+    mx, sx = (0, 140) if side == "right" else (100, 0)
+    main = "阳光洒满原野大河奔向海洋" + "春夏秋冬" * repeat
+    before, after = "林间鸟鸣", "山谷清风"
+    rows = [
+        ("阳光洒满原野", mx, 0, 120), (before, sx, 0, 80),
+        ("大河奔向海洋", mx, 60, 120), (after, sx, 60, 80),
+    ]
+    page = {"source_fragments": [
+        {"id": f"T{i}", "text": text, "confidence": 1, "bbox_bp": [x, y, x+w, y+10]}
+        for i, (text, x, y, w) in enumerate(rows, 1)
+    ]}
+    fig = Figure(path="panel.png", box=(sx, 18, sx+asset_width, 18+asset_width/2), caption="")
+    plan = PagePlan.compose(f"@@side-{side} F1\n{main}\n||\n{before}\n{{{{figure}}}}\n{after}\n@@paragraph\n结束",
+                            {"F1": fig})
+    ir = page_plan_to_ir(plan, source_page=page)
+    ir = PageIR.model_validate_json(ir.model_dump_json())
+    node = ir.root_nodes[0]
+    assert node.column_gutter_pt == 20 and 80 in node.fixed_track_pt
+    assert sorted(node.evidence_refs) == ["F1", "T1", "T2", "T3", "T4"]
+    assert node.children[int(side == "right")].type == "flow_group"
+    assert sum(n.type == "figure_group" for n in ir.iter_nodes()) == 1
+    markup = compile_page_ir(ir, figures=plan.figures)
+    markup, _, err = enforce_page_hierarchy_constraints(markup)
+    assert not err and markup.count("panel.png") == 1
+    doc = (
+        f'#set page(width: {page_width}pt,height: 310pt,margin:10pt)\n'
+        f'#set text(font:"Source Han Serif",size:{size}pt,lang:"zh")\n'
+        '#let block-figure(fig:none,width:auto)=align(center,image(fig,width:width))\n' + markup
+    )
+    path = tmp_path / "grid.typ"
+    path.write_text(doc)
+    with pdfplumber.open(io.BytesIO(typst.compile(str(path), font_paths=["fonts"]))) as pdf:
+        pg, = pdf.pages
+        asset, = pg.images
+        assert asset["x1"]-asset["x0"] == pytest.approx(asset_width, abs=0.1)
+        assert (asset["x0"] < page_width/2) == (side == "left")
+        assert "".join(c["text"] for c in pg.chars) == (
+            (before+after+main if side == "left" else main+before+after) + "结束")
+        assert pg.chars[-1]["top"] > asset["bottom"]
+        for c in pg.chars:
+            assert (c["bottom"] <= asset["top"] or c["top"] >= asset["bottom"]
+                    or c["x1"] <= asset["x0"] or c["x0"] >= asset["x1"])
+    sparse = page_plan_to_ir(plan, source_page={"source_fragments": page["source_fragments"][:2]})
+    assert asset_width in sparse.root_nodes[0].fixed_track_pt
+    bad = plan.model_copy(update={"figures": {}})
+    repaired, _ = recover_plan_references(bad)
+    assert all(t in repaired.blocks[0].text for t in (before, main, after))
+    assert "{{figure}}" not in repaired.blocks[0].text and "||" not in repaired.blocks[0].text
+
+
+def test_independent_column_boxes_need_two_unique_matches_per_track():
+    rows = [("aaaa", 0, 10, 80), ("bbbb", 100, 10, 160), ("cccc", 0, 30, 80), ("dddd", 100, 30, 160)]
+    fragments = [
+        {"id": f"T{i}", "text": text, "confidence": 1, "bbox_bp": [x, y, x+w, y+10]}
+        for i, (text, x, y, w) in enumerate(rows, 1)
+    ]
+    plan = PagePlan.compose("@@columns\naaaacccc\n||\nbbbbdddd", {})
+    ir = page_plan_to_ir(plan, source_page={"source_fragments": fragments})
+    assert ir.root_nodes[0].track_weights == [80, 160]
+    assert ir.root_nodes[0].column_gutter_pt == 20
+    for extra in ({"lines": [{"source_bbox_bp": [0, 10, 80, 20], "is_watermark_artifact": True}]},
+                  {"source_fragments": [*fragments, dict(fragments[0], id="T5")]}):
+        page = {"source_fragments": fragments, **extra}
+        assert "#two-col" in compile_page_ir(page_plan_to_ir(plan, source_page=page))
+    fragments[0]["text"] = "cccc"
+    fragments[0]["bbox_bp"] = fragments[2]["bbox_bp"]
+    assert "#two-col" in compile_page_ir(page_plan_to_ir(plan, source_page={"source_fragments": fragments}))

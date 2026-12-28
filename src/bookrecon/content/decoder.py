@@ -107,11 +107,24 @@ class DecodedRule(BaseModel):
     stroke_width_bp: float
 
 
+def source_fragments(boxes: list[RawLineBox], scale: float) -> list[dict[str, Any]]:
+    """Snapshot OCR evidence before physical rows join adjacent columns."""
+    return [
+        {
+            "id": f"T{i}", "text": box.text,
+            "bbox_bp": [round(x * scale, 3) for x in (box.x0, box.y0, box.x1, box.y1)],
+            "confidence": round(box.mean_conf, 4),
+        }
+        for i, box in enumerate(boxes, 1)
+    ]
+
+
 class DecodedPage(BaseModel):
     page_number: int
     width_bp: float
     height_bp: float
     skew_deg: float
+    source_fragments: list[dict[str, Any]] = Field(default_factory=list)
     lines: list[DecodedLine] = Field(default_factory=list)
     rules: list[DecodedRule] = Field(default_factory=list)
     nontext_blocks: list[dict[str, Any]] = Field(default_factory=list)
@@ -162,6 +175,27 @@ def detect_horizontal_rules_px(
 
     rules.sort(key=lambda r: r[1])
     return rules
+
+
+def _restore_word_spaces(slots: list[WordSlot], transcript: str) -> list[WordSlot]:
+    """Transfer explicit OCR boundaries only when the visible glyph sequence agrees."""
+    if not slots or not any(c.isspace() for c in transcript):
+        return slots
+    if "".join(transcript.split()) != "".join(w.char for w in slots):
+        return slots
+    result = []
+    cursor = 0
+    for token in transcript.split():
+        if cursor:
+            left, right = slots[cursor-1], slots[cursor]
+            if not (_is_cjk_ideograph(left.char) and _is_cjk_ideograph(right.char)):
+                # Word polygons can overlap. A boundary has no measured ink.
+                mid = (left.x1 + right.x0) / 2
+                result.append(WordSlot(" ", min(left.conf, right.conf),
+                                       min(left.x1, mid), left.y0, max(right.x0, mid), left.y1))
+        result.extend(slots[cursor:cursor + len(token)])
+        cursor += len(token)
+    return result
 
 
 def _extract_ocr_boxes(work_gray: np.ndarray) -> list[RawLineBox]:
@@ -216,6 +250,8 @@ def _extract_ocr_boxes(work_gray: np.ndarray) -> list[RawLineBox]:
         if not slots:
             continue
         slots.sort(key=lambda w: w.x0)
+        if texts is not None and idx < len(texts) and texts[idx] and not any(w.char.isspace() for w in slots):
+            slots = _restore_word_spaces(slots, str(texts[idx]))
         raw_lines.append(
             RawLineBox(
                 words=slots,
@@ -224,7 +260,7 @@ def _extract_ocr_boxes(work_gray: np.ndarray) -> list[RawLineBox]:
                 x1=max(w.x1 for w in slots),
                 y1=max(w.y1 for w in slots),
                 text="".join(w.char for w in slots),
-                mean_conf=float(np.mean([w.conf for w in slots])),
+                mean_conf=float(np.mean([w.conf for w in slots if not w.char.isspace()])),
             )
         )
     return raw_lines
@@ -1122,6 +1158,9 @@ def _decode_line_slots(
         return False
 
     for idx, w in enumerate(words):
+        if w.char.isspace():
+            chars_out.append(w.char)
+            continue
         # Check if this slot overlaps an S4 atlas outlier
         is_outlier = False
         if outlier_boxes:
@@ -1336,6 +1375,7 @@ def decode_page_array(
                 filtered_raw.append(box)
         raw_boxes = filtered_raw
 
+    fragments = source_fragments(raw_boxes, s)
     assembled_raw = assemble_physical_lines(raw_boxes, body_pitch_px=body_pitch_px)
     assembled, crop_boxes_px, has_vfrag_flags = _absorb_vertical_math_fragments(
         assembled_raw, body_pitch_px=body_pitch_px
@@ -1921,6 +1961,7 @@ def decode_page_array(
         width_bp=round(w * s, 3),
         height_bp=round(h * s, 3),
         skew_deg=round(skew, 4),
+        source_fragments=fragments,
         lines=decoded_lines,
         rules=decoded_rules,
         nontext_blocks=nontext_out,
@@ -2022,6 +2063,7 @@ def decode_book_to_program(
                 "width_bp": dp.width_bp,
                 "height_bp": dp.height_bp,
                 "lines": lines_out,
+                "source_fragments": dp.source_fragments,
                 "rules": [r.model_dump() for r in dp.rules],
                 "nontext_blocks": dp.nontext_blocks,
             }

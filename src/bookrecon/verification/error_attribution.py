@@ -165,7 +165,8 @@ def attribute_page_errors(
         )
 
     cjk_rec = float(tel.get("cjk_recall", 1.0))
-    if not is_intentional_blank and (cjk_rec < 0.96 or tel.get("missing_lines")):
+    fragment_issues = tel.get("fragment_issues") or []
+    if fragment_issues or (not is_intentional_blank and (cjk_rec < 0.96 or tel.get("missing_lines"))):
         errors.append(
             AttributedError(
                 scope="content",
@@ -173,8 +174,9 @@ def attribute_page_errors(
                 error_type="content_loss",
                 confidence=0.95,
                 route="vlm_semantic_repair",
-                evidence={"cjk_recall": cjk_rec, "missing_lines_count": len(tel.get("missing_lines") or [])},
-                recommendation="Recover dropped source lines or OCR omissions without altering intact blocks.",
+                evidence={"cjk_recall": cjk_rec, "missing_lines_count": len(tel.get("missing_lines") or []),
+                          "fragment_issues": fragment_issues},
+                recommendation="Check omitted or repeated source passages without altering intact blocks.",
             )
         )
 

@@ -295,7 +295,7 @@ def plan_protocol(*, edits: bool, use_mitex: bool) -> str:
         "Return ordered blocks. You may start with an optional @@page-type <body|frontmatter|title|copyright|colophon|toc|index|backmatter|blank|code|other> line. "
         "Begin EACH block with its own marker line @@<role> [figure or region IDs]."
     )
-    math = " equation = raw display LaTeX without delimiters." if use_mitex else ""
+    math = " equation = raw display LaTeX without delimiters. Never put Typst math syntax inside LaTeX." if use_mitex else ""
     return (
         f"{mode} Do not fence the reply. Markers use lowercase roles. Body follows on subsequent lines. "
         "For printed source code, use a dedicated @@code block (preserving exact indentation; special characters are escaped automatically). "
@@ -319,6 +319,7 @@ def plan_protocol(*, edits: bool, use_mitex: bool) -> str:
         "On headerless/footerless standalone pages (frontmatter, title, copyright, colophon, backmatter), "
         "declare @@page-type and bind distinct text groups with R<id>; never write manual coordinates or vertical #v(...) spacing. "
         "row groups horizontally adjacent figures, figure places a standalone figure, both with empty bodies. "
+        "Group lines belonging to one title in one heading call to avoid repeated spacing. "
         "Use every listed asset exactly once, including small symbols. Neighbour snippets are spatial hints only. "
         "Check the scan for ownership. For a figure beside text, use side-left or side-right "
         "(side names the figure), one F ID and only the text in its band. Start a new block where full width resumes. "
@@ -326,8 +327,27 @@ def plan_protocol(*, edits: bool, use_mitex: bool) -> str:
         "and then below an uncaptioned figure, use wrap-left or wrap-right with one F ID and the whole unbroken "
         "paragraph, no markup. The typesetter computes the split. Keep independent side notes parallel to their prose "
         "using columns or #wrap-box. Return to full width for the next band. "
-        "Never write figure paths, image calls, figure sizes or figure captions. The renderer binds figure geometry and captions. "
+        "Never write figure paths, image calls or figure sizes. Captions listed on an asset are rendered automatically. "
+        "Include any other visible captions and source notes once as text, even beside or below figures. "
         "Preserve parallel items as columns rather than variable horizontal spaces."
+    )
+
+
+def compound_side_prompt() -> str:
+    return (
+        "For side-left/right, if a figure shares its own column with notes, put the main prose first, then a line containing "
+        "only ||, then the side column with {{figure}} alone on its own line among the notes. "
+    )
+
+
+def omission_evidence_prompt(bands: list[dict]) -> str:
+    if not bands:
+        return ""
+    ranges = ", ".join(f"{b['y_bp'][0]}–{b['y_bp'][1]}" for b in bands)
+    return (
+        f"\nThe last {len(bands)} images enlarge suspected omissions at source y ranges {ranges} pt, "
+        "in that order. They overlap the original scan. Verify against the whole page, preserve "
+        "each passage once, and keep independent text groups distinct. Never omit content to fit."
     )
 
 
@@ -492,6 +512,17 @@ def format_region_block_feedback(feedback: list[Any] | None) -> str:
     return "\n".join(lines) + "\n\n"
 
 
+def notation_hints(vector_style: str, period_char: str | None, use_mitex: bool) -> tuple[str, str]:
+    style = "upright bold" if vector_style == "bold_upright" else "double-struck"
+    if use_mitex:
+        syntax = r"\mathbf" if vector_style == "bold_upright" else r"\mathbb"
+        math = f"Use LaTeX {syntax} for {style} symbols. Use LaTeX commands for Greek letters and relations."
+    else:
+        math = f"Use native Typst math for {style} symbols."
+    period = f"Use {period_char} for Chinese sentence endings only." if period_char else ""
+    return math, period
+
+
 def build_stage2_compose_prompt(
     *,
     pnum: int,
@@ -537,7 +568,7 @@ def build_stage2_compose_prompt(
         f"You are a Book Typesetter reconstructing PDF page {pnum} "
         f"(printed parity: {'ODD' if is_odd else 'EVEN'}) under a locked `book_theme.typ` contract.\n"
         "Base typography (fonts, margins, leading, tracking) is locked by code. Focus on:\n"
-        "1. Open-World Layout & Semantic Fidelity: match the scan's actual visual structure faithfully using the "
+        "Preserve all content even if a spill page is needed.\n1. Open-World Layout & Semantic Fidelity: match the scan's actual visual structure faithfully using the "
         "book theme macros (`#h1`–`#h3`, `#theorem-box`, `#theorem-inline`, `#example-block`, `#lead`, `#quote-box`, "
         "`#callout-box`, `#table-block`, `#exercise-block`, `#qed`, `#fn`, `#uwave`) AND orthogonal layout primitives "
         "(`#leader-row` for dotted/aligned rows such as TOCs, `#hanging` for hanging-indent lists such as references, "
@@ -776,3 +807,38 @@ def build_style_dictionary_interpretation_prompt(
         '{"S01": {"semantic_role": "body", "hierarchy_level": null, "inherits_from": null, '
         '"script_class": "songti", "font_weight": "regular", "alignment": "justify", "confidence": 0.92, "reasoning": "..."}}'
     )
+
+
+def source_fragment_prompt(fragments, issues: list[str] | None = None) -> str:
+    """Keep independent OCR streams visible even if the physical row merged them."""
+    if not fragments:
+        return ""
+    requested = {fid for item in issues or [] for fid in item.split(":")[1].split(",")}
+    rows = []
+    for f in sorted(fragments, key=lambda f: (f.region, f.box[1], f.box[0])):
+        x, y, right, bottom = f.box
+        if issues is None:
+            adjacent = any(
+                (g.box[2] <= x or g.box[0] >= right) and min(bottom, g.box[3]) > max(y, g.box[1])
+                for g in fragments
+            )
+            if not adjacent and f.role == "text":
+                continue
+        elif f.id not in requested:
+            continue
+        name = f.id if f.confidence >= 0.90 else "uncertain"
+        rows.append(f"{name} {f.role} x={x:.0f}..{right:.0f} y={y:.0f} {json.dumps(f.text, ensure_ascii=False)}")
+    if not rows:
+        return ""
+    return (
+        "\nIndependent OCR fragments from the same scan. Verify text, grouping and reading order visually. "
+        "Do not count merged rows twice. In prose only, optionally enclose space-separated T IDs in double "
+        "braces on a line of their own to join verified fragments into continuous editable text. Use each once. "
+        "Transcribe corrections and math directly. Never use T IDs on marker lines.\n"
+        + "\n".join(rows)
+    )
+
+
+
+def vision_probe_prompt() -> str:
+    return "Read the digits from the image. Return only those digits in their original order."

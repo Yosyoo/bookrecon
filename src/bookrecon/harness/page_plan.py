@@ -265,12 +265,18 @@ class Block(BaseModel):
         "anchored-bottom",
     ]
     refs: list[str] = Field(default_factory=list)
+    source_ids: list[str] = Field(default_factory=list)
     text: str = ""
 
     @field_validator("text")
     @classmethod
     def _normalize_equation(cls, value: str, info: ValidationInfo) -> str:
-        return raw_latex(value) if info.data.get("role") == "equation" else value
+        role = info.data.get("role")
+        if role == "equation":
+            return raw_latex(value)
+        if role in {"code", "blank", "figure", "row"}:
+            return value
+        return MATH_CALL.sub(lambda m: math_call(m[2], display=m[1] == "mitex"), value)
 
     def formulas(self) -> list[tuple[bool, str]]:
         """Read logical formula slots without invoking the legacy page compiler."""
@@ -330,6 +336,8 @@ class Block(BaseModel):
                     raise ValueError("Unexpected figure text")
                 return f"#block-figure({group[0].args})"
             side = self.role.split("-")[-1]
+            if "{{figure}}" in self.text:
+                raise ValueError("Compound side figure requires the hierarchy IR compiler")
             return f"#side-figure(side: {side}, {group[0].args})[{self.text}]"
         # Validate optional region reference on bindable text blocks; reject refs elsewhere.
         self.region_ref(regions)
@@ -507,6 +515,17 @@ class PagePlan(BaseModel):
             r"\1",
             "\n\n".join(parts),
         )
+
+    def separate_figure_text(self) -> PagePlan:
+        """An asset-only node cannot carry prose. Keep it editable without assuming ownership."""
+        blocks = []
+        for block in self.blocks:
+            if block.role in {"row", "figure"} and block.text.strip():
+                blocks.append(block.model_copy(update={"text": ""}))
+                blocks.append(Block(role="paragraph", text=block.text))
+            else:
+                blocks.append(block)
+        return self.model_copy(update={"blocks": blocks}) if len(blocks) != len(self.blocks) else self
 
     def with_recovered_figures(self, roots) -> PagePlan:
         """Expose injected assets to numbered VLM edits while retaining page slots."""
@@ -770,7 +789,11 @@ def recover_plan_references(plan: PagePlan) -> tuple[PagePlan, list[str]]:
 
             if not kept_refs:
                 if b.text.strip():
-                    repaired_blocks.append(Block(role="paragraph", refs=[], text=b.text))
+                    prose = b.text
+                    if b.role.startswith("side-") and "{{figure}}" in prose:
+                        prose = re.sub(r"(?m)^(?:\|\||\{\{figure\}\})[ \t]*$", "", prose).strip()
+                    if prose:
+                        repaired_blocks.append(Block(role="paragraph", refs=[], text=prose, source_ids=b.source_ids))
                     notes.append(f"downgraded_figure_block_to_paragraph:{b.role}")
                 continue
             if b.role in {"figure", "row"} and b.text.strip():

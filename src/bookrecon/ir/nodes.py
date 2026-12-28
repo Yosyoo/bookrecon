@@ -208,6 +208,8 @@ class GridGroupNode(BaseIRNode):
     region_ref: str | None = None
     columns: int = Field(default=1, ge=1, le=4)
     track_weights: list[float] = Field(default_factory=list)
+    # An independent side stack reserves its physical width. The prose track reflows.
+    fixed_track_pt: list[float | None] = Field(default_factory=list)
     row_gutter_pt: float = 4.0
     column_gutter_pt: float = 12.0
     children: list[IRNode] = Field(default_factory=list)

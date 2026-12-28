@@ -42,3 +42,134 @@ def test_default_ocr_needs_no_provider_token_and_rejects_retired_route():
     assert config.missing_credentials(include_vlm=False) == []
     with pytest.raises(ValidationError):
         ReconstructionConfig.model_validate({"ocr": {"provider": "hybrid"}})
+
+
+def test_env_store_persistence_and_precedence(tmp_path, monkeypatch):
+    from bookrecon.env_store import read_env_file, update_env_file
+
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "# User comment\nUNRELATED_FLAG=keep-me\nexport BOOKRECON_VLM_MODEL='old-model'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BOOKRECON_ENV_FILE", str(env_path))
+    monkeypatch.delenv("BOOKRECON_VLM_API_KEY", raising=False)
+    monkeypatch.delenv("BOOKRECON_VLM_BASE_URL", raising=False)
+    monkeypatch.delenv("BOOKRECON_VLM_MODEL", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+
+    saved = update_env_file(
+        {
+            "BOOKRECON_VLM_BASE_URL": "https://api.example.test/v1",
+            "BOOKRECON_VLM_MODEL": "vision-model",
+            "BOOKRECON_VLM_API_KEY": "synthetic-persisted-key",
+        }
+    )
+    assert saved == env_path
+    assert (env_path.stat().st_mode & 0o777) == 0o600
+    raw = env_path.read_text(encoding="utf-8")
+    assert "# User comment" in raw
+    assert "UNRELATED_FLAG=keep-me" in raw
+    assert read_env_file()["BOOKRECON_VLM_MODEL"] == "vision-model"
+
+    # Config loads persisted values from .env when shell env is absent.
+    cfg = ReconstructionConfig.load()
+    assert cfg.vlm.base_url == "https://api.example.test/v1"
+    assert cfg.vlm.model == "vision-model"
+    assert cfg.missing_credentials(include_ocr=False) == []
+
+    # Explicit shell env overrides persisted .env values.
+    monkeypatch.setenv("BOOKRECON_VLM_MODEL", "shell-override-model")
+    cfg2 = ReconstructionConfig.load()
+    assert cfg2.vlm.model == "shell-override-model"
+
+
+def test_cli_auth_save_show_and_clear(tmp_path, monkeypatch):
+    env_path = tmp_path / ".env"
+    monkeypatch.setenv("BOOKRECON_ENV_FILE", str(env_path))
+    monkeypatch.delenv("BOOKRECON_VLM_API_KEY", raising=False)
+    monkeypatch.delenv("BOOKRECON_VLM_BASE_URL", raising=False)
+    monkeypatch.delenv("BOOKRECON_VLM_MODEL", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    runner = CliRunner()
+    secret = "synthetic-cli-auth-secret"
+    res = runner.invoke(
+        app,
+        [
+            "auth",
+            "--base-url",
+            "https://api.example.test/v1",
+            "--model",
+            "demo-vlm",
+            "--api-key",
+            secret,
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert secret not in res.output
+    data = json.loads(res.output)
+    assert data["saved"] is True
+    assert data["api_key_configured"] is True
+    assert data["api_key_source"] == "file"
+    assert data["base_url"] == "https://api.example.test/v1"
+    assert data["model"] == "demo-vlm"
+
+    show_res = runner.invoke(app, ["auth", "--show"])
+    assert show_res.exit_code == 0
+    assert secret not in show_res.output
+    show_data = json.loads(show_res.output)
+    assert show_data["api_key_configured"] is True
+    assert show_data["api_key_source"] == "file"
+
+    clear_res = runner.invoke(app, ["auth", "--clear"])
+    assert clear_res.exit_code == 0
+    clear_data = json.loads(clear_res.output)
+    assert clear_data["cleared"] is True
+    assert clear_data["api_key_configured"] is False
+    assert secret not in env_path.read_text(encoding="utf-8")
+
+
+def test_vision_check_uses_image_and_reports_failure(monkeypatch, tmp_path):
+    import socket
+    from urllib.error import HTTPError, URLError
+
+    from bookrecon import vlm_client
+
+    monkeypatch.setenv("BOOKRECON_VLM_API_KEY", "synthetic")
+    monkeypatch.setenv("BOOKRECON_VLM_MODEL", "vision")
+    monkeypatch.setenv("BOOKRECON_VLM_BASE_URL", "https://example.test")
+    monkeypatch.setattr("secrets.randbelow", lambda _: 123456)
+    monkeypatch.setattr(vlm_client.time, "sleep", lambda _: None)
+
+    def request(req, **kwargs):
+        parts = json.loads(req.data)["messages"][0]["content"]
+        assert "223456" not in parts[0]["text"]
+        assert parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+        raise URLError(socket.gaierror("secret detail"))
+
+    monkeypatch.setattr(vlm_client, "urlopen", request)
+    response = CliRunner().invoke(app, ["vision-check"])
+    assert response.exit_code == 2 and "secret detail" not in response.output
+    assert json.loads(response.output) == {
+        "model": "vision", "outcome": "dns_error", "vision_verified": False, "attempts": 3,
+    }
+
+    def refused(*args, **kwargs):
+        raise HTTPError("example", 401, "secret detail", {}, None)
+
+    monkeypatch.setattr(vlm_client, "urlopen", refused)
+    response = CliRunner().invoke(app, ["vision-check"])
+    assert response.exit_code == 2 and "secret detail" not in response.output
+    assert json.loads(response.output)["attempts"] == 1
+    assert json.loads(response.output)["outcome"] == "http_401"
+
+    def reply(*args, **kwargs):
+        import io
+        return io.BytesIO(b'{"choices":[{"message":{"content":"223456"}}]}')
+
+    monkeypatch.setattr(vlm_client, "urlopen", reply)
+    response = CliRunner().invoke(app, ["vision-check"])
+    assert response.exit_code == 0 and json.loads(response.output)["vision_verified"]

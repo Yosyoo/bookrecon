@@ -572,6 +572,170 @@ def cmd_audit_errors(
     emit(payload)
 
 
+@app.command("vision-check")
+def cmd_vision_check(config: ConfigOption = None) -> None:
+    """用随机数字图片核实真实视觉推理，会产生小额模型调用费用。"""
+    import secrets
+
+    import cv2
+    import numpy as np
+
+    from .harness.prompts import vision_probe_prompt
+    from .vlm_client import call_mllm_vision
+
+    cfg = _load_config(config or Path("configs/vision-probe.yaml")).vlm
+    challenge = str(100000 + secrets.randbelow(900000))
+    image = np.full((140, 480, 3), 255, np.uint8)
+    cv2.putText(image, challenge, (48, 104), cv2.FONT_HERSHEY_SIMPLEX, 3, (0, 0, 0), 6, cv2.LINE_AA)
+    status = {}
+    answer = call_mllm_vision(vision_probe_prompt(), [image], cfg, max_tokens=256, diagnostics=status)
+    emit({"model": cfg.model, "vision_verified": answer == challenge, **status})
+    if answer != challenge:
+        raise typer.Exit(2)
+
+
+@app.command("auth")
+def cmd_auth(
+    api_key: Annotated[
+        str | None,
+        typer.Option("--api-key", help="VLM API Key（留空则在交互模式下隐藏输入）"),
+    ] = None,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="OpenAI 兼容接口地址，例如 https://api.deepseek.com"),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="多模态模型名称，例如 deepseek-flash"),
+    ] = None,
+    show: Annotated[
+        bool,
+        typer.Option("--show", help="查看当前已生效的 VLM 配置状态（不显示明文密钥）"),
+    ] = False,
+    clear: Annotated[
+        bool,
+        typer.Option("--clear", help="清除保存在本地 .env 中的 VLM 配置与密钥"),
+    ] = False,
+    config: ConfigOption = None,
+) -> None:
+    """将 VLM API Key、接口地址和模型名称长期保存到本地 .env（已被 Git 忽略，权限 600）。"""
+    import os
+
+    from .env_store import read_env_file, resolve_env_file, update_env_file
+
+    default_cfg_path = config if config is not None else Path("configs/vision-probe.yaml")
+    if default_cfg_path.is_file():
+        import yaml
+
+        base_cfg = ReconstructionConfig.model_validate(
+            yaml.safe_load(default_cfg_path.read_text(encoding="utf-8")) or {}
+        )
+    else:
+        base_cfg = ReconstructionConfig()
+
+    key_var = base_cfg.vlm.api_key_env
+    env_file_values = read_env_file()
+    env_path = resolve_env_file(for_write=True)
+
+    def _effective_status() -> dict[str, object]:
+        cur_file = read_env_file()
+        shell_key = bool(os.environ.get(key_var, "").strip() or os.environ.get("OPENAI_API_KEY", "").strip())
+        file_key = bool(cur_file.get(key_var, "").strip() or cur_file.get("OPENAI_API_KEY", "").strip())
+        source = "environment" if shell_key else "file" if file_key else None
+        eff_url = (
+            os.environ.get("BOOKRECON_VLM_BASE_URL")
+            or cur_file.get("BOOKRECON_VLM_BASE_URL")
+            or os.environ.get("OPENAI_BASE_URL")
+            or cur_file.get("OPENAI_BASE_URL")
+            or base_cfg.vlm.base_url
+            or None
+        )
+        eff_model = (
+            os.environ.get("BOOKRECON_VLM_MODEL")
+            or cur_file.get("BOOKRECON_VLM_MODEL")
+            or os.environ.get("OPENAI_MODEL")
+            or cur_file.get("OPENAI_MODEL")
+            or base_cfg.vlm.model
+            or None
+        )
+        return {
+            "env_file": str(env_path) if env_path is not None else None,
+            "base_url": eff_url,
+            "model": eff_model,
+            "api_key_configured": bool(source),
+            "api_key_source": source,
+        }
+
+    if show:
+        emit(_effective_status())
+        return
+
+    if clear:
+        saved_path = update_env_file(
+            {
+                key_var: None,
+                "BOOKRECON_VLM_BASE_URL": None,
+                "BOOKRECON_VLM_MODEL": None,
+            }
+        )
+        emit({"cleared": True, "env_file": str(saved_path), **_effective_status()})
+        return
+
+    updates: dict[str, str | None] = {}
+    interactive = api_key is None and base_url is None and model is None
+    if interactive:
+        cur_url = env_file_values.get("BOOKRECON_VLM_BASE_URL") or base_cfg.vlm.base_url or ""
+        cur_model = env_file_values.get("BOOKRECON_VLM_MODEL") or base_cfg.vlm.model or ""
+        base_url = typer.prompt("API 地址 (BOOKRECON_VLM_BASE_URL)", default=cur_url)
+        model = typer.prompt("模型名称 (BOOKRECON_VLM_MODEL)", default=cur_model)
+        api_key = typer.prompt(
+            f"API Key ({key_var}，输入不会回显，留空则保持原值)",
+            default="",
+            hide_input=True,
+            show_default=False,
+        )
+
+    if base_url is not None:
+        cleaned_url = base_url.strip().rstrip("/")
+        if cleaned_url:
+            import httpx
+
+            try:
+                parsed = httpx.URL(cleaned_url)
+            except httpx.InvalidURL as exc:
+                raise typer.BadParameter("请输入有效的 API 地址") from exc
+            if (not parsed.host or parsed.userinfo or parsed.query or parsed.fragment
+                    or not (parsed.scheme == "https" or (
+                        parsed.scheme == "http" and parsed.host in {"127.0.0.1", "::1", "localhost"}
+                    ))):
+                raise typer.BadParameter("请使用不含凭据的 HTTPS 地址或本机 HTTP 地址")
+            from .studio.settings import origin
+
+            previous = env_file_values.get("BOOKRECON_VLM_BASE_URL") or base_cfg.vlm.base_url
+            if not (api_key or "").strip() and origin(previous) != origin(cleaned_url):
+                updates[key_var] = None
+            updates["BOOKRECON_VLM_BASE_URL"] = cleaned_url
+
+    if model is not None:
+        cleaned_model = model.strip()
+        if cleaned_model:
+            updates["BOOKRECON_VLM_MODEL"] = cleaned_model
+
+    if api_key is not None:
+        cleaned_key = api_key.strip()
+        if cleaned_key:
+            if not cleaned_key.isascii() or not cleaned_key.isprintable() or any(c.isspace() for c in cleaned_key):
+                raise typer.BadParameter("API Key 不能包含空格、换行或非 ASCII 字符")
+            updates[key_var] = cleaned_key
+
+    if not updates:
+        emit({"saved": False, **_effective_status()})
+        return
+
+    saved_path = update_env_file(updates)
+    emit({"saved": True, "env_file": str(saved_path), **_effective_status()})
+
+
 @app.command()
 def studio(port: int = 8765) -> None:
     """启动本地书籍重建工作台。"""

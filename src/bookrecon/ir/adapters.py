@@ -18,6 +18,7 @@ from .nodes import (
     EquationNode,
     ExerciseNode,
     FigureGroupNode,
+    FlowGroupNode,
     FooterSlotNode,
     GridGroupNode,
     HeaderSlotNode,
@@ -30,7 +31,7 @@ from .nodes import (
     TableNode,
     TOCEntryNode,
 )
-from .spatial import measured_tracks
+from .spatial import fragment_tracks, measured_tracks
 from .spatial import norm_tokens as _norm_tokens
 
 if TYPE_CHECKING:
@@ -357,7 +358,7 @@ def page_plan_to_ir(
     for idx, block in enumerate(plan.blocks, 1):
         nid = f"B{idx}"
         rid = block.region_ref(plan.regions)
-        ev_refs = [rid] if rid else []
+        ev_refs = ([rid] if rid else []) + block.source_ids
         source_ids = set(plan.regions[rid].evidence_line_ids) if rid else None
 
         if block.role == "header":
@@ -510,6 +511,8 @@ def page_plan_to_ir(
             elif len(cells) in (2, 3) and (not rid or (source_ids and plan.regions[rid].reliable)):
                 # Only use lines that belong to the containing frame.
                 measurement = measured_tracks(cells, source_page, body_size_pt, source_ids)
+            if not measurement and not rid:
+                measurement = fragment_tracks(source_page, cells, body_size_pt)
             if measurement:
                 weights, gutter, refs = measurement
                 root_nodes.append(GridGroupNode(
@@ -563,6 +566,8 @@ def page_plan_to_ir(
             )
             continue
         if block.role in {"figure", "row", "side-left", "side-right", "wrap-left", "wrap-right"}:
+            if block.role in {"row", "figure"} and block.text.strip():
+                raise ValueError("Unexpected figure text")
             arr_map = {
                 "figure": "block",
                 "row": "row",
@@ -573,6 +578,45 @@ def page_plan_to_ir(
             }
             wrap = block.role.startswith("wrap-")
             asset = plan.figures.get(block.refs[0]) if block.refs else None
+            if block.role.startswith("side-") and (
+                "{{figure}}" in block.text or re.search(r"(?m)^[ \t]*\|\|[ \t]*$", block.text)
+            ):
+                lanes = re.split(r"(?m)^[ \t]*\|\|[ \t]*$", block.text)
+                if len(block.refs) != 1 or asset is None:
+                    raise ValueError("Unknown figure reference")
+                if len(lanes) != 2 or not lanes[0].strip() or block.text.count("{{figure}}") != 1:
+                    raise ValueError("Expected one independent side track")
+                primary, stack = lanes
+                around = re.split(r"(?m)^[ \t]*\{\{figure\}\}[ \t]*$", stack)
+                if len(around) != 2:
+                    raise ValueError("Expected standalone figure marker in side track")
+                side = block.role.split("-")[1]
+                measurement = fragment_tracks(
+                    source_page, [primary, " ".join(around)], body_size_pt, figure=asset, side=side,
+                )
+                width, gutter, track_refs = asset.box[2] - asset.box[0], 12.0, []
+                if measurement:
+                    widths, gutter, track_refs = measurement
+                    width = widths[1]
+                main = ParagraphNode(id=f"{nid}.main", text=primary.strip(),
+                                     is_typst_markup=True, semantic_role="paragraph")
+                items = []
+                for k, group in enumerate(around):
+                    if k:
+                        items.append(FigureGroupNode(id=f"{nid}.fig", asset_refs=block.refs,
+                                                     caption_gap_pt=cap_gap, evidence_refs=block.refs))
+                    if group.strip():
+                        items.append(RichTypstNode(id=f"{nid}.side{k}", markup=group.strip(),
+                                                   semantic_role="side_text"))
+                lane = FlowGroupNode(id=f"{nid}.stack", semantic_role="side_stack", children=items)
+                root_nodes.append(GridGroupNode(
+                    id=nid, columns=2, semantic_role="compound_side",
+                    children=[main, lane] if side == "right" else [lane, main],
+                    fixed_track_pt=[None, width] if side == "right" else [width, None],
+                    column_gutter_pt=gutter,
+                    evidence_refs=list(dict.fromkeys([*block.refs, *block.source_ids, *track_refs])),
+                ))
+                continue
             depths = []
             if wrap and asset is not None and not asset.caption:
                 depths = asset.left_depths if block.role == "wrap-left" else asset.right_depths
@@ -587,7 +631,7 @@ def page_plan_to_ir(
                     arrangement=arr_map[block.role],  # type: ignore[arg-type]
                     beside_text=block.text,
                     beside_is_typst_markup=True,
-                    evidence_refs=list(block.refs),
+                    evidence_refs=[*block.refs, *block.source_ids],
                 )
             )
             continue

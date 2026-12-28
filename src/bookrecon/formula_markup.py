@@ -13,9 +13,45 @@ def raw_latex(value: str) -> str:
         body = match[2].strip()
     if not body or "`" in body or re.search(r"#(?:mi|mitex)\s*\(", body):
         raise ValueError("Expected raw LaTeX")
-    return body
+    return normalize_math_dialect(body)
 
 
 def math_call(value: str, *, display: bool) -> str:
     name = "mitex" if display else "mi"
     return f"#{name}(`{raw_latex(value)}`)"
+
+
+# Typst tokens that MiTeX would silently render as a chain of Latin letters.
+# Only normalize standalone grammar constructs in command-free math. Do not
+# reinterpret LaTeX commands, identifiers in prose, or text/operator arguments.
+_TYPST_RELATIONS = {
+    "subset.eq": r"\subseteq", "supset.eq": r"\supseteq", "in.not": r"\notin",
+    "->": r"\to", ">=": r"\geq", "<=": r"\leq", "!=": r"\neq",
+}
+_RELATION = re.compile(
+    r"(?<![A-Za-z.])(" + "|".join(map(re.escape, _TYPST_RELATIONS)) + r")(?![A-Za-z.])"
+)
+_GREEK = re.compile(
+    r"(?<![A-Za-z])(?:alpha|beta|gamma|delta|epsilon|zeta|eta|theta|iota|kappa|lambda|mu|nu|"
+    r"xi|pi|rho|sigma|tau|upsilon|phi|chi|psi|omega|Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|"
+    r"Upsilon|Phi|Psi|Omega)(?![A-Za-z])"
+)
+_BOLD_UPRIGHT = re.compile(r"\bbold\(\s*upright\(\s*([A-Za-z])\s*\)\s*\)")
+_ACCENT = re.compile(r"\b(overline|underline|hat|tilde)\(([A-Za-z]+)\)")
+
+
+def normalize_math_dialect(body: str) -> str:
+    """Recover a restricted Typst grammar inside a LaTeX slot, never arbitrary markup."""
+    if re.search(r'[\\`"#$%{}]', body):
+        return body
+    body = _BOLD_UPRIGHT.sub(r"\\mathbf{\1}", body)
+    body = _ACCENT.sub(r"\\\1{\2}", body)
+    body = _RELATION.sub(lambda m: _TYPST_RELATIONS[m[0]], body)
+    body = re.sub(r"([_^])perp(?![A-Za-z])", r"\1{\\perp}", body)
+    # Short names can equally be products of two scalar variables. Do not
+    # reinterpret those unless a distinct math construct confirms the dialect.
+    if "\\" in body or re.search(r"\s+in\s+", body):
+        body = _GREEK.sub(lambda m: "\\" + m[0], body)
+    elif _GREEK.fullmatch(body) and len(body) >= 4:
+        body = "\\" + body
+    return re.sub(r"(?<=\S)\s+in\s+(?=\S)", r" \\in ", body)

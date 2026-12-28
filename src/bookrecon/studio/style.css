@@ -658,6 +658,23 @@ em {
   margin: 12px 0 6px;
   font-weight: 500;
 }
+#models-form label.models-persist {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-weight: 400;
+  font-size: 13px;
+  color: #526079;
+  cursor: pointer;
+}
+#models-form label.models-persist input {
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  margin: 0;
+  flex: none;
+}
 #model-message {
   color: #3151a7;
   min-height: 20px;

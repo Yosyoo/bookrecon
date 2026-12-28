@@ -92,6 +92,54 @@ def test_model_settings_preserve_original_credentials_without_exposing_them(tmp_
     assert settings.api_key not in repr(settings)
 
 
+def test_model_settings_persist_to_env_file_and_reload(tmp_path, monkeypatch):
+    from bookrecon.studio.settings import ModelSettings
+
+    env_path = tmp_path / ".env"
+    monkeypatch.setenv("BOOKRECON_ENV_FILE", str(env_path))
+    monkeypatch.delenv("BOOKRECON_VLM_API_KEY", raising=False)
+    monkeypatch.delenv("BOOKRECON_VLM_BASE_URL", raising=False)
+    monkeypatch.delenv("BOOKRECON_VLM_MODEL", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+
+    initial = ModelSettings.from_environment()
+    assert not initial.ready
+
+    updated = initial.update(
+        {
+            "base_url": "https://api.example.test/v1",
+            "model": "vision-pro",
+            "api_key": "synthetic-saved-key",
+        }
+    ).save()
+    assert updated.ready
+    assert updated.source == "file"
+    assert (env_path.stat().st_mode & 0o777) == 0o600
+
+    reloaded = ModelSettings.from_environment()
+    assert reloaded.ready
+    assert reloaded.source == "file"
+    assert reloaded.base_url == "https://api.example.test/v1"
+    assert reloaded.model == "vision-pro"
+    assert reloaded.api_key == "synthetic-saved-key"
+
+    # Switching origin without a new key clears the persisted key instead of leaking it.
+    switched = reloaded.update(
+        {
+            "base_url": "https://other.example.test/v1",
+            "model": "other-vision",
+            "api_key": "",
+        }
+    ).save()
+    assert not switched.ready
+    reloaded_after = ModelSettings.from_environment()
+    assert not reloaded_after.ready
+    assert reloaded_after.base_url == "https://other.example.test/v1"
+    assert "synthetic-saved-key" not in env_path.read_text(encoding="utf-8")
+
+
 def test_model_connection_is_a_list_request(monkeypatch):
     from contextlib import contextmanager
 

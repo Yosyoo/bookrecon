@@ -154,6 +154,8 @@ def build_page_verification_dimensions(
             c_blockers.append(f"formula_recall:{d.get('formula_recall')}")
         if d.get("bare_math_leaks") or d.get("literal_dollar_leaks"):
             c_blockers.append("math_markup_leak")
+    if d.get("fragment_issues"):
+        c_blockers.append(f"source_fragment_issues:{len(d['fragment_issues'])}")
     if lost_dark_region:
         c_unknown.append("unaccounted_dark_region")
     content_v = DimensionVerdict(
@@ -166,6 +168,7 @@ def build_page_verification_dimensions(
             "num_token_recall": d.get("num_token_recall"),
             "formula_recall": d.get("formula_recall"),
             "missing_lines_count": len(d.get("missing_lines") or []),
+            "fragment_issues": d.get("fragment_issues", []),
         },
         unknown=c_unknown,
         blockers=c_blockers,

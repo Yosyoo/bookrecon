@@ -12,7 +12,7 @@ REQUIRED = {"hierarchy_spec.json", "font_palette.json", "book_theme.typ"}
 
 
 def theme_directory(root: Path, source_hash: str, model: str, mitex: bool) -> Path:
-    return root / stable_hash(["page-plan-v3", source_hash, model, mitex])
+    return root / stable_hash(["page-plan-v4", source_hash, model, mitex])
 
 
 def valid_theme(folder: Path, source_hash: str) -> bool:

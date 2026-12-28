@@ -123,7 +123,7 @@ uv run bookrecon upright results/validation/probe-hybrid/math/book.json \
 | `vlm.*_price_per_million`、 `ocr.price_per_page` | 用于预算与估算的同币种价格 |
 
 
-也兼容 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL` 环境变量。程序不自动加载 `.env`，不在配置文件保存密钥。使用 DeepSeek 时，可用无回显提示读取凭据，只保留在当前进程：
+也兼容 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL` 环境变量。程序会按「当前终端环境变量 > 项目根目录 `.env`（已被 Git 忽略，权限 `600`）> YAML 配置文件」的优先级自动加载，且不在受跟踪的配置文件中保存密钥。可通过 `.venv/bin/bookrecon auth` 交互式保存、`.venv/bin/bookrecon auth --show` 查看状态、`.venv/bin/bookrecon auth --clear` 清除，也可在工作台「模型设置」中勾选长期保存。使用 DeepSeek 时，也可用无回显提示临时读取凭据：
 
 ```bash
 uv run python scripts/private_runtime.py --check-provider

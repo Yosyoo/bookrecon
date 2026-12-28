@@ -59,6 +59,8 @@ def assess_report(report: dict[str, Any]) -> dict:
             )
         ):
             warnings.append("文字或数字待核")
+        if tel.get("fragment_issues"):
+            warnings.append("原文片段疑似遗漏或重复")
         if tel.get("char_overlap_collisions"):
             warnings.append("字符疑似重叠")
         if tel.get("bare_math_leaks") or tel.get("literal_dollar_leaks"):
