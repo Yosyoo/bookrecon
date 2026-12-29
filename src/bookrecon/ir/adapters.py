@@ -303,7 +303,9 @@ def _resolve_block_style_ref(
                 evidence_refs.extend(refs[sid])
             return sid
         return None
-    if prose or semantic_role == "code":
+    # A single observed heading style does not establish the appearance of
+    # other tiers. Without corresponding evidence retain the locked macro.
+    if prose or semantic_role in {"code", "heading"}:
         return None
     cands = [st for st in style_dict.styles if st.status != "unknown" and st.semantic_role in allowed]
     return cands[0].style_id if len(cands) == 1 else None
@@ -472,6 +474,8 @@ def page_plan_to_ir(
             )
             continue
         if block.role == "heading":
+            tier = re.match(r"\s*#h([123])\b", block.text)
+            level = int(tier[1]) if tier else 2
             sref = _resolve_block_style_ref(
                 block.text, "heading", page_number=page_number, source_page=source_page,
                 style_dict=style_dict, evidence_refs=ev_refs, source_line_ids=source_ids,
@@ -480,7 +484,7 @@ def page_plan_to_ir(
                 HeadingNode(
                     id=nid,
                     semantic_role="heading",
-                    level=2,
+                    level=level,
                     text=block.text,
                     is_typst_markup=True,
                     region_ref=rid,

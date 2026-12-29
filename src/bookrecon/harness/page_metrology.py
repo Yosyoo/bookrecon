@@ -986,22 +986,15 @@ def _build_page_reference_manifest(
     ]
     pitch_est = float(np.median(dys)) if dys else 1.55 * body_pt_est
 
-    # Identify sustained 2em-left-shifted blockquotes (e.g. Kaiti/Fangsong archival quotes):
-    # A run of lines at `x0 >= body_x0 + 1.25em` is a blockquote ONLY when at least one line in the run
-    # reaches the right edge MID-SENTENCE (not terminated by sentence-ending punctuation!) AND the very next
-    # wrapped line STAYS shifted at `>= 1.25em` (excluding bold lead-in items that happen to be 1 line long!).
+    # Detect sustained shared insets and secondary type from physical evidence.
+    # A line prefix does not establish a new item, note, or caption.
     is_quote_line = [False] * len(parsed_lines)
     _non_quote_lay = frozenset(
         {"toc", "reference", "table", "title", "caption", "footnote", "source_note", "formula_number"}
     )
-    _line_lay_roles = [_layout_role_for_box(p["x0"], p["y0"], p["x1"], p["y1"]) for p in parsed_lines]
-    _fn_starts = ("①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩")
-    _sent_end = ("。", "．", ".", "！", "!", "？", "?", "：", ":")
-    _re_leadin = re.compile(
-        r"^(?:例\s*\d+|解\b|答\b|证明\b|证\b|定理\b|引理\b|推论\b|定义\b|命题\b|性质\b|注\b|评注\b|小结\b"
-        r"|Theorem\b|Lemma\b|Proposition\b|Definition\b|Corollary\b|Proof\b|Remark\b|Example\b|Solution\b"
-        r"|\d{1,2}\.\s)"
-    )
+    _line_lay_roles = [
+        _layout_role_for_box(p["x0"], p["y0"], p["x1"], p["y1"]) or p["role"] for p in parsed_lines
+    ]
     i = 0
     while i < len(parsed_lines):
         cur = parsed_lines[i]
@@ -1009,7 +1002,6 @@ def _build_page_reference_manifest(
             cur["is_margin"]
             or cur["is_formula"]
             or _line_lay_roles[i] in _non_quote_lay
-            or cur["txt"].startswith(_fn_starts)
             or (cur["x0"] - body_x0) < 1.25 * body_pt_est
         ):
             i += 1
@@ -1021,7 +1013,6 @@ def _build_page_reference_manifest(
                 not nxt["is_margin"]
                 and not nxt["is_formula"]
                 and _line_lay_roles[j + 1] not in _non_quote_lay
-                and not nxt["txt"].startswith(_fn_starts)
                 and (nxt["x0"] - body_x0) >= 1.25 * body_pt_est
                 and 0.0 < (nxt["y0"] - parsed_lines[j]["y0"]) <= 2.0 * pitch_est
             ):
@@ -1040,11 +1031,9 @@ def _build_page_reference_manifest(
             and 0.0 < (parsed_lines[j + 1]["y0"] - parsed_lines[j]["y0"]) <= 1.75 * pitch_est
         ):
             j -= 1
-        # Check if any line k in [i..j-1] wrapped MID-SENTENCE from right edge into line k+1 STILL at >=1.25em
+        # Require the next line to remain in the inset after a full-width row.
         has_shifted_wrap = any(
             parsed_lines[k]["x1"] >= (body_x1 - 3.2 * body_pt_est)
-            and not parsed_lines[k]["txt"].rstrip().endswith(_sent_end)
-            and not _re_leadin.match(parsed_lines[k + 1]["txt"])
             and 0.0 < (parsed_lines[k + 1]["y0"] - parsed_lines[k]["y0"]) <= 1.75 * pitch_est
             for k in range(i, j)
         )
@@ -1066,10 +1055,6 @@ def _build_page_reference_manifest(
         i = max(i + 1, j + 1)
 
     # Also detect unindented multi-line secondary-font (distinct from body_script) blockquotes via ONNX pixels!
-    _re_source_cap = re.compile(
-        r"^(?:资料来源|数据来源|来源|出处|摘自|注\s*[:：]|图\s*\d|表\s*\d|Source\s*:|Note\s*:|Fig\.?\s*\d|Figure\s*\d|Table\s*\d)",
-        re.IGNORECASE,
-    )
     if line_fonts:
         k_run = 0
         while k_run < len(parsed_lines):
@@ -1079,8 +1064,6 @@ def _build_page_reference_manifest(
                 and not pl_k["is_margin"]
                 and not pl_k["is_formula"]
                 and _line_lay_roles[k_run] not in _non_quote_lay
-                and not pl_k["txt"].startswith(_fn_starts)
-                and not _re_source_cap.match(pl_k["txt"])
                 and pl_k["onnx_script"] in ("kaiti", "fangsong")
                 and pl_k["onnx_script"] != body_script
                 and pl_k["onnx_conf"] >= 0.78
@@ -1092,8 +1075,6 @@ def _build_page_reference_manifest(
                         not nxt_k["is_margin"]
                         and not nxt_k["is_formula"]
                         and _line_lay_roles[k_end + 1] not in _non_quote_lay
-                        and not nxt_k["txt"].startswith(_fn_starts)
-                        and not _re_source_cap.match(nxt_k["txt"])
                         and nxt_k["onnx_script"] in ("kaiti", "fangsong")
                         and nxt_k["onnx_script"] != body_script
                         and nxt_k["onnx_conf"] >= 0.72
@@ -1195,8 +1176,7 @@ def _build_page_reference_manifest(
                         prev_body["y1"] - 2.0 <= fy0 and fy1 <= y0 + 2.0 and (fx1 - fx0) >= 0.45 * body_w_est
                         for fx0, fy0, fx1, fy1 in nt_boxes
                     )
-                    starts_new_item = bool(re.match(r"^(?:\d{1,2}\.\s|例\s*\d+|解\b|证明\b|定理\b|（[一二三四五六七八九十]）|[一二三四五六七八九十]+、)", txt))
-                    if (reached_right or wrapped_by_fig) and not blocked_between and not starts_new_item:
+                    if (reached_right or wrapped_by_fig) and not blocked_between:
                         is_wrapped = True
             al_tag = "" if is_wrapped else "[PAR-FLUSH-0em]"
         else:
@@ -1204,7 +1184,7 @@ def _build_page_reference_manifest(
             al_tag = ""
 
         al_s = f" {al_tag}" if al_tag else ""
-        lay_role = _layout_role_for_box(x0, y0, x1, pl["y1"])
+        lay_role = _line_lay_roles[idx]
         _lay_tag_map = {
             "title": "[LAYOUT:Title]",
             "footnote": "[LAYOUT:Footnote]",
@@ -1268,9 +1248,6 @@ def parse_manifest_paragraph_truth(manifest_txt: str) -> tuple[list[tuple[str, s
             continue
         kind = "indent_2em" if m.group(1) == "PAR-INDENT-2em" else "flush_0em"
         txt = re.sub(r"^(?:\[(?:LAYOUT|SCRIPT):[^\]]+\]\s*)+", "", m.group(2).strip()).strip()
-        # Exclude footnote lines (`①...`) so footnote text never collides with body prose matching
-        if txt.startswith(("①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩")):
-            continue
         cjk = "".join(_RE_CJK.findall(txt))
         if len(cjk) >= 3:
             par_truth.append((cjk[:12], kind))

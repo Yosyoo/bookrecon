@@ -255,6 +255,24 @@ GridGroupNode.model_rebuild()
 AnchoredGroupNode.model_rebuild()
 
 
+class FlowGap(BaseModel):
+    """Additional separation at a semantic boundary, relative to natural flow."""
+
+    before_id: str
+    after_id: str | None = None
+    space_pt: float = Field(gt=0, allow_inf_nan=False)
+    source_ids: list[str] = Field(min_length=1)
+
+
+class ProseStream(BaseModel):
+    """Ordered semantic paragraphs sharing a natural line-breaking policy."""
+
+    node_ids: list[str] = Field(min_length=1)
+    region_ids: list[str] = Field(min_length=1)
+    linebreaks: Literal["simple", "optimized"]
+    tracking_delta_em: float = Field(ge=-0.025, le=0.035)
+
+
 class PageIR(BaseModel):
     """Complete hierarchical semantic & spatial representation of one reconstructed page."""
 
@@ -269,6 +287,8 @@ class PageIR(BaseModel):
     header: HeaderSlotNode | None = None
     footer: FooterSlotNode | None = None
     root_nodes: list[IRNode] = Field(default_factory=list)
+    flow_gaps: list[FlowGap] = Field(default_factory=list)
+    prose_streams: list[ProseStream] = Field(default_factory=list)
     constraints: list[SpatialConstraint] = Field(default_factory=list)
     evidence_refs: list[str] = Field(default_factory=list)
 
@@ -290,6 +310,24 @@ class PageIR(BaseModel):
         """Return a list of structural integrity issues (empty list means valid IR tree)."""
         errors: list[str] = []
         nodes = self.iter_nodes()
+
+        boundaries = {node.id: self.root_nodes[i-1].id if i else None
+                      for i, node in enumerate(self.root_nodes) if node.id}
+        seen_boundaries = set()
+        assigned = set()
+        for stream in self.prose_streams:
+            roots = [node for node in self.root_nodes if node.id in stream.node_ids]
+            if (self.layout_mode != "flow" or [n.id for n in roots] != stream.node_ids
+                    or assigned.intersection(stream.node_ids)
+                    or any(not isinstance(n, ParagraphNode) or not n.region_ref for n in roots)
+                    or list(dict.fromkeys(n.region_ref for n in roots)) != stream.region_ids):
+                errors.append("invalid_prose_stream")
+            assigned.update(stream.node_ids)
+        for gap in self.flow_gaps:
+            if (self.layout_mode != "flow" or gap.before_id not in boundaries
+                    or boundaries[gap.before_id] != gap.after_id or gap.before_id in seen_boundaries):
+                errors.append(f"invalid_flow_boundary:{gap.before_id}")
+            seen_boundaries.add(gap.before_id)
 
         # Check duplicate non-empty IDs
         seen_ids: set[str] = set()

@@ -19,6 +19,7 @@ ExperimentMode = Literal[
 FailureScope = Literal["book", "template", "page", "region", "solver", "compiler", "vlm"]
 FailureCategory = Literal[
     "empty_response",
+    "truncated",
     "protocol_error",
     "invalid_reference",
     "compile_error",

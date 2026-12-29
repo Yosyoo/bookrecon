@@ -412,7 +412,7 @@ def format_plan_failure_feedback(failure: Any | None) -> str:
         return ""
     data = failure.model_dump() if hasattr(failure, "model_dump") else dict(failure)
     cat = str(data.get("category") or "")
-    if not cat or cat == "empty_response":
+    if not cat or cat in {"empty_response", "truncated"}:
         return ""
     code = str(data.get("code") or "")
     stage = str(data.get("stage") or "")

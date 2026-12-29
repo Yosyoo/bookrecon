@@ -159,3 +159,26 @@ def test_style_comparison_uses_same_source_letters_and_abstains():
     assert r["bold"]["before"]["mismatches"] == r["italic"]["after"]["mismatches"] == 5
     assert compare(source, after, before)["italic"]["before"] == r["italic"]["after"]
     assert compare(source, before, after[:3])["bold"] is None
+
+
+@pytest.mark.parametrize("scale", [0.5, 1, 3])
+def test_latin_breaks_require_unique_adjacent_prose_across_scales(scale):
+    measure = audit_module["_latin_breaks"]
+    first, second = "The sky above", "the open water"
+    lines = [
+        {"text": text, "style_id": "body", "layout_block_id": 4,
+             "source_bbox_bp": [scale*x for x in (10, y, 200, y+12)]}
+        for y, text in [(10, first), (26, second)]
+    ]
+    page = {"lines": lines}
+    assert measure(page, lines)["error_rate"] == 0
+    moved = measure(page, [{"text": first+" the"}, {"text": "open water"}])
+    assert moved == {"eligible": 1, "matched": 1, "preserved": 0, "error_rate": 1}
+    for output in ([], lines * 2):
+        assert measure(page, output)["error_rate"] == 1
+        assert measure(page, output)["matched"] == 0
+    assert measure({"lines": lines * 2}, lines)["error_rate"] is None
+    for change in ({"layout_block_id": 5}, {"style_id": "header"},
+                   {"text": "123 * 456"}, {"layout_label": "display_formula"}):
+        other = {"lines": [lines[0], dict(lines[1], **change)]}
+        assert measure(other, lines)["eligible"] == 0

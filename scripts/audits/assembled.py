@@ -10,6 +10,7 @@ the inferred frame, with no occlusion or semantic placement judgment.
 """
 
 import argparse
+import itertools
 import json
 import re
 import unicodedata
@@ -54,6 +55,45 @@ def _ranges(pages, telemetry, source_count, output_count):
 
 def _compact(text):
     return "".join(ch for ch in unicodedata.normalize("NFKC", text).casefold() if ch.isalnum())
+
+
+def _latin_breaks(page, pdf_lines):
+    """Audit Latin prose wraps independently of the production CJK metric.
+
+    The two sides must be adjacent in the source block and globally unique.
+    Keep missing and ambiguous output in the denominator. Ignoring spaces
+    here makes this a boundary measure only, separate from word recall.
+    """
+    lines = page.get("lines", [])
+    source = [_compact(line.get("text") or "") for line in lines]
+    reference = "".join(source)
+    rendered = [_compact(line["text"]) for line in pdf_lines]
+    stream = "".join(rendered)
+    ends = set(itertools.accumulate(map(len, rendered)))
+    eligible = matched = preserved = 0
+    for i, (a, b) in enumerate(itertools.pairwise(lines)):
+        if a.get("layout_block_id") is None or a["layout_block_id"] != b.get("layout_block_id"):
+            continue
+        if any(row.get("style_id") != "body" or row.get("layout_label") not in (None, "text")
+               or not row.get("source_bbox_bp") for row in (a, b)):
+            continue
+        x, y = a["source_bbox_bp"], b["source_bbox_bp"]
+        height = max(x[3] - x[1], y[3] - y[1])
+        if not (x[1] < y[1] <= x[1] + 2 * height and x[0] < y[2] and y[0] < x[2]):
+            continue
+        left, right = source[i][-6:], source[i + 1][:6]
+        key = left + right
+        if not re.fullmatch("[a-z]{12}", key) or reference.find(key) != reference.rfind(key):
+            continue
+        eligible += 1
+        start = stream.find(key)
+        if start >= 0 and start == stream.rfind(key):
+            matched += 1
+            preserved += int(start + len(left) in ends)
+    return {
+        "eligible": eligible, "matched": matched, "preserved": preserved,
+        "error_rate": 1 - preserved / eligible if eligible else None,
+    }
 
 
 def _alignment(reference: str, glyphs: str, extracted: str) -> dict | None:
@@ -168,9 +208,11 @@ def _audit_page(page, tel, indices, source, target, text, pdf, folder, output, d
             gray = np.asarray(scan.convert("L"))
             target_gray = np.asarray(render.convert("L"))
             projection = _ink_projection(gray, target_gray)
+            pdf_lines = pg.extract_text_lines(return_chars=True)
+            latin_breaks = _latin_breaks(page, pdf_lines)
             layout = compare_layout(
                 measure_layout(gray), measure_layout(target_gray),
-                page, pg.extract_text_lines(return_chars=True), pg.chars,
+                page, pdf_lines, pg.chars,
                 page_count=len(indices), scan_gray=gray,
             )
         glyphs.extend(ch["text"] for ch in pg.chars)
@@ -203,6 +245,7 @@ def _audit_page(page, tel, indices, source, target, text, pdf, folder, output, d
         "source_text_layer": _alignment(layer, "".join(glyphs), "\n".join(extracted)),
         "reading_order_verified": None,
         "first_output_layout": layout.model_dump(),
+        "first_output_latin_breaks": latin_breaks,
         "first_output_ink_projection": projection,
         "figures": _figures(blocks, indices, pdf),
         "figure_placement_verified": None,

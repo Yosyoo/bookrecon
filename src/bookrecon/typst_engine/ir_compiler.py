@@ -598,7 +598,12 @@ def compile_page_ir(
         active_rid = None
         region_buf = []
 
+    gaps = {gap.before_id: gap.space_pt for gap in page_ir.flow_gaps}
+    streams = {key: stream for stream in page_ir.prose_streams for key in stream.node_ids}
     for node in page_ir.root_nodes:
+        if node.id in gaps:
+            _flush_region()
+            parts.append(f"#v({gaps[node.id]:.3f}pt, weak: false)")
         rid = getattr(node, "region_ref", None)
         compiled = _compile_node(
             node,
@@ -609,6 +614,14 @@ def compile_page_ir(
             block_gap_scale=b_gap_scale,
             default_body_style_id=default_body_style_id,
         )
+        if policy := streams.get(node.id):
+            # Scope the setting to prose. Never reset a shared font, size or the
+            # leading of adjacent equations, headings, notes or side regions.
+            compiled = (
+                f'#context {{ set par(linebreaks: "{policy.linebreaks}"); '
+                f'set text(tracking: BODY_TRACKING + ({policy.tracking_delta_em:+.4f}em)); '
+                f'[{compiled}] }}'
+            )
         if rid and rid in regs and not isinstance(node, FlowGroupNode):
             if rid == active_rid:
                 region_buf.append(compiled)

@@ -309,7 +309,7 @@ def test_withheld_inputs_rejected_before_calibration(tmp_path, monkeypatch):
             )
 
 
-@pytest.mark.parametrize("outcome", ["empty_response", "http_401"])
+@pytest.mark.parametrize("outcome", ["empty_response", "http_401", "truncated"])
 def test_required_page_inference_failure_never_compiles_ocr(tmp_path, monkeypatch, outcome):
     import json
 
@@ -350,12 +350,13 @@ def test_required_page_inference_failure_never_compiles_ocr(tmp_path, monkeypatc
 
     def reply(prompt, images, *args, diagnostics, **kwargs):
         assert images
-        calls.append(prompt)
+        calls.append(kwargs["max_tokens"])
         diagnostics["outcome"] = outcome
 
     monkeypatch.setattr(engine, "call_mllm_vision", reply)
     run = tmp_path / "run"
-    with pytest.raises(RuntimeError, match="http_401" if outcome == "http_401" else "empty_reply"):
+    code = {"empty_response": "empty_reply", "truncated": "output_limit"}.get(outcome, outcome)
+    with pytest.raises(RuntimeError, match=code):
         engine.run_hierarchical_vlm_harness(
             program, tmpl, {1: np.full((690, 444), 255, dtype=np.uint8)}, run,
             vlm_config=cfg, max_rounds=3, book_spec_cache=cache, calibration_excluded=[1],
@@ -364,9 +365,11 @@ def test_required_page_inference_failure_never_compiles_ocr(tmp_path, monkeypatc
     assert len(calls) == (1 if outcome == "http_401" else 3)
     events = [json.loads(row) for row in (run / "trace.jsonl").read_text().splitlines()]
     assert not any(row["stage"] == "page_verified" for row in events)
-    if outcome == "empty_response":
+    if outcome == "truncated":
+        assert calls == [4096, 8192, 8192]
+    if outcome in {"empty_response", "truncated"}:
         failures = json.loads((run / "evaluation/failures.json").read_text())
-        assert failures["by_category"] == {"empty_response": 1}
+        assert failures["by_category"] == {outcome: 1}
         assert [r["round"] for r in events if r["stage"] == "fresh_composition"] == [2, 3]
     assert not list(run.rglob("*.pdf"))
 

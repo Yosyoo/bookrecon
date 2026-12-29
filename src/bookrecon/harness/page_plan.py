@@ -13,6 +13,7 @@ from .text_regions import TextRegion
 
 PlanErrorCategory = Literal[
     "empty_response",
+    "truncated",
     "format_or_role",
     "invalid_reference",
     "duplicate_slot_or_figure",
@@ -39,6 +40,7 @@ def classify_plan_error(
     stage: Literal["compose", "patch", "compile"],
     round_num: int,
     raw_empty: bool = False,
+    truncated: bool = False,
     available_figures: list[str] | None = None,
     available_regions: list[str] | None = None,
     valid_block_targets: list[str] | None = None,
@@ -47,10 +49,10 @@ def classify_plan_error(
     figs = sorted(available_figures or [])
     regs = sorted(available_regions or [])
     targets = list(valid_block_targets or [])
-    if raw_empty:
+    if raw_empty or truncated:
         return PlanFailureFeedback(
-            category="empty_response",
-            code="empty_reply",
+            category="truncated" if truncated else "empty_response",
+            code="output_limit" if truncated else "empty_reply",
             stage=stage,
             round=round_num,
             available_figures=figs,

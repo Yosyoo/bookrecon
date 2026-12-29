@@ -119,6 +119,7 @@ from ..solver import (
     TypographyParams,
     solve_page_ir_with_real_typst,
 )
+from ..solver.flow_spacing import fit_gaps, measure_anchors, stream_trials
 from ..spec.book_census import (
     WholeBookCensus,
     build_whole_book_detail_crops,
@@ -4391,18 +4392,23 @@ def run_hierarchical_vlm_harness(
                     calibrate_code_size(node, st["source_page"], family, tuple(palette.font_dirs))
         return pir
 
-    def _page_call(st: dict[str, Any], prompt: str, images: list[np.ndarray], rnd: int, budget: int = 4096) -> str | None:
+    def _page_call(st: dict[str, Any], prompt: str, images: list[np.ndarray], rnd: int, budget: int | None = None) -> str | None:
         """Discard token-limited replies before a valid-looking prefix can become a candidate."""
         status: dict[str, Any] = {}
         retry = st.pop("truncated", False)
         if retry:
             prompt += "\n" + truncated_plan_prompt()
-        raw = call_mllm_vision(prompt, images, vlm_config, max_tokens=min(budget, vlm_config.max_tokens),
+        if budget is None:
+            budget = st.get("plan_token_limit", 4096)
+        limit = min(budget, vlm_config.max_tokens)
+        raw = call_mllm_vision(prompt, images, vlm_config, max_tokens=limit,
                                temperature=0.2 if retry else 0.0, diagnostics=status)
         outcome = status.get("outcome")
         if outcome == "truncated":
             st["truncated"] = True
-            _append_trace(trace_file, {"stage": "vlm_truncated", "page": st["pnum"], "round": rnd})
+            st["plan_token_limit"] = min(2 * limit, vlm_config.max_tokens)
+            _append_trace(trace_file, {"stage": "vlm_truncated", "page": st["pnum"],
+                                       "round": rnd, "limit": limit})
             return None
         if outcome and outcome not in {"received", "empty_response"}:
             _append_trace(trace_file, {"stage": "vlm_unavailable", "page": st["pnum"],
@@ -4747,6 +4753,7 @@ def run_hierarchical_vlm_harness(
         rnd: int,
         qa_defects: int = 0,
         retry_recovered: bool = False,
+        probing: bool = False,
     ) -> None:
         with pdfium.PdfDocument(comp_res.pdf_path) as trial_pdf:
             renders = _render_pdf_range(trial_pdf, 0, comp_res.page_count, ppi)
@@ -4783,8 +4790,10 @@ def run_hierarchical_vlm_harness(
             if (is_blank and not st["ref_lines"])
             else st["source_layout"]
         )
+        glyphs = []
         with pdfplumber.open(comp_res.pdf_path) as pdf:
             if pdf.pages:
+                glyphs = [(c["text"], (c["top"] + c["bottom"]) / 2) for c in pdf.pages[0].chars]
                 tel.layout = compare_layout(
                     eff_src_layout,
                     measure_layout(ren_g),
@@ -4842,8 +4851,8 @@ def run_hierarchical_vlm_harness(
         _append_trace(
             trace_file,
             {
-                "stage": "page_verified",
-                "selected": selected,
+                "stage": "flow_measured" if probing else "page_verified",
+                "selected": selected and not probing,
                 "selection_reason": selection_reason,
                 "missing_line_count": len(tel.missing_lines),
                 "fragment_issues": tel.fragment_issues,
@@ -4889,6 +4898,7 @@ def run_hierarchical_vlm_harness(
                 st["page_ir"] = trial_ir
                 st["selected_regions"] = st.get("trial_regions")
             st["best_body"] = cand_body
+            st["flow_glyphs"] = glyphs
             st["best_setup"] = setup
             st["best_tel"] = tel
 
@@ -4908,6 +4918,7 @@ def run_hierarchical_vlm_harness(
                 stage=mode,
                 round_num=rnd,
                 raw_empty=True,
+                truncated=st.get("truncated", False),
                 available_figures=avail_figs,
                 available_regions=avail_regs,
                 valid_block_targets=valid_targets,
@@ -4923,7 +4934,7 @@ def run_hierarchical_vlm_harness(
                     "category": fb_empty.category,
                     "code": fb_empty.code,
                     "retry_after_failure": had_prior_failure,
-                    "outcome": "empty_response",
+                    "outcome": fb_empty.category,
                 },
             )
             return
@@ -5409,11 +5420,118 @@ def run_hierarchical_vlm_harness(
                 spec_path.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
                 theme_path.write_text(theme_typ, encoding="utf-8")
 
+    def _flow_source(st, ir):
+        raw = compile_page_ir(
+            ir, figures=st["figures"], regions=st.get("selected_regions"),
+            use_mitex=use_mitex, template=st.get("template"), solver_params=st.get("solver_params"),
+            default_body_style_id=style_dict.body_style_id if style_dict else "S01",
+        )
+        return enforce_page_hierarchy_constraints(
+            fix_spacing_call(raw), period_char=period_char, slanted_ineq=spec.ineq_style == "slanted",
+            allow_blockquote=bool(st.get("has_quote_blocks", False)),
+            par_indent_truth=st.get("par_indent_truth"), page_type=ir.semantic_role,
+        )
+
+    def _probe_flow(st, candidate, event):
+        prev = st["best_tel"]
+        try:
+            body, violations, error = _flow_source(st, candidate)
+            if error or not body:
+                _append_trace(trace_file, dict(event, reason="invalid_body"))
+                return None
+            _, _, clean = _split_page_slots(body)
+            result = compile_book_typst(
+                theme_typ + "\n" + _scoped_page(st["pnum"], st["best_setup"], clean),
+                palette, st["p_work"], ppi=ppi,
+            )
+        except (RuntimeError, ValueError, OSError) as exc:
+            _append_trace(trace_file, dict(event, reason=typst_error(exc)))
+            return None
+        if result.page_count != 1:
+            _append_trace(trace_file, dict(event, reason="spill", pages=result.page_count))
+            return False
+        trial = dict(st, best_tel=None, trial_plan=st["plan"], trial_page_ir=candidate,
+                     trial_regions=st.get("selected_regions"))
+        _evaluate_and_update_state(trial, body, st["best_setup"], result, violations,
+                                   prev.rounds_executed, probing=True)
+        tel = trial["best_tel"]
+        cmp, reason = _compare_char_positions(tel, prev)
+        br = tel.layout.preserved_breaks - prev.layout.preserved_breaks
+        gain = cmp > 0 or (reason == "position_tied_or_within_noise" and br > 0)
+        accepted = (gain and not _content_regressed(tel, prev)
+                    and tel.char_overlap_collisions <= prev.char_overlap_collisions
+                    and tel.image_xobjects <= prev.image_xobjects and br >= 0
+                    and tel.cjk_recall >= prev.cjk_recall and tel.bigram_recall >= prev.bigram_recall
+                    and not (tel.lost_dark_region and not prev.lost_dark_region))
+        _append_trace(trace_file, dict(event, reason=reason, accepted=accepted,
+                                       preserved_breaks=tel.layout.preserved_breaks,
+                                       p50=tel.layout.char_pos.p50_pt if tel.layout.char_pos else None,
+                                       p95=tel.layout.char_pos.p95_pt if tel.layout.char_pos else None))
+        if accepted:
+            st.update(trial)
+        return True
+
+    def _fit_flow(st):
+        prev, ir = st.get("best_tel"), st.get("page_ir")
+        if (not prev or not ir or prev.page_count != 1 or ir.layout_mode != "flow"
+                or ir.flow_gaps or prev.visual_verified or not prev.layout or not prev.layout.char_pos):
+            return
+        seen = st.setdefault("flow_probes", set())
+        digest = st.get("render_sha256")
+        if not digest or digest in seen:
+            return
+        seen.add(digest)
+        # Only probe an IR that reproduces the selected editable source exactly.
+        # A previous syntax repair or spacing edit must never be silently undone.
+        try:
+            original, _, error = _flow_source(st, ir)
+        except (RuntimeError, ValueError) as exc:
+            _append_trace(trace_file, {"stage": "flow_skipped", "page": st["pnum"], "reason": typst_error(exc)})
+            return
+        if error or original != st["best_body"]:
+            _append_trace(trace_file, {"stage": "flow_skipped", "page": st["pnum"], "reason": "body_changed"})
+            return
+        if (not st.get("stream_searched") and prev.layout.eligible_breaks >= 3
+                and (prev.layout.line_break_error_rate or 0) >= 0.25):
+            for stream in stream_trials(ir, st.get("selected_regions") or {}, SolverParameterBounds(),
+                                        body_style_id=style_dict.body_style_id if style_dict else "S01"):
+                st["stream_searched"] = True
+                _probe_flow(st, ir.model_copy(update={"prose_streams": [stream]}),
+                            {"stage": "stream_trial", "page": st["pnum"], "accepted": False,
+                             "stream": stream.model_dump()})
+        ir = st["page_ir"]
+        anchors = measure_anchors(ir, st["source_page"].get("source_fragments") or [], st["flow_glyphs"])
+        # Adding an early gap shifts the rest of the stream too. Bound
+        # cumulative displacement by the largest budget Typst actually fits.
+        gaps = fit_gaps(ir, anchors)
+        lower, upper = 0.0, sum(g.space_pt for g in gaps)
+        budget = upper
+        tested = set()
+        for _ in range(6):
+            gaps = fit_gaps(ir, anchors, budget)
+            key = tuple((g.before_id, g.space_pt) for g in gaps)
+            if key in tested or not gaps:
+                break
+            tested.add(key)
+            fits = _probe_flow(st, ir.model_copy(update={"flow_gaps": gaps}),
+                               {"stage": "flow_trial", "page": st["pnum"], "capacity_pt": budget,
+                                "gaps": [g.model_dump() for g in gaps], "accepted": False})
+            if fits is None:
+                break
+            if fits:
+                lower = budget
+            else:
+                upper = budget
+            if upper - lower < 1.0:
+                break
+            budget = (lower + upper) / 2
+
     # === TIER B (Rounds 2..N): Per-Page Relational & Spatial Visual QA (ZERO Red/Blue Diff!) ===
     for rnd in range(2, max(1, max_rounds) + 1):
         for st in page_states:
             if st["done"]:
                 continue
+            _fit_flow(st)
             tel: RelationalPageTelemetry | None = st["cur_tel"]
 
             crops, bands = omission_crops(
@@ -5526,7 +5644,8 @@ def run_hierarchical_vlm_harness(
             code = failure.code if failure else "no_compilable_plan"
             failures.append(FailureRecord(
                 page_number=state["pnum"], stage="compose", scope="page", code=code,
-                category={"empty_response": "empty_response", "invalid_reference": "invalid_reference",
+                category={"empty_response": "empty_response", "truncated": "truncated",
+                          "invalid_reference": "invalid_reference",
                           "compile_failed": "compile_error"}.get(failure.category, "protocol_error")
                 if failure else "protocol_error",
                 metrics={"rounds": max_rounds},
@@ -5539,6 +5658,7 @@ def run_hierarchical_vlm_harness(
 
     # Trial on the selected body only. Never rewrite cells or call the VLM for a spacing proposal.
     for st in page_states:
+        _fit_flow(st)
         prev = st["best_tel"]
         if not prev or not prev.layout or st["expected_tables"] != 1:
             continue
