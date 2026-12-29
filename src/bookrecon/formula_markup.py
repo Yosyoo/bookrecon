@@ -11,7 +11,16 @@ def raw_latex(value: str) -> str:
     match = MATH_CALL.fullmatch(body)
     if match:
         body = match[2].strip()
-    if not body or "`" in body or re.search(r"#(?:mi|mitex)\s*\(", body):
+    # MiTeX already enters math mode. Delimiters left here would also trigger
+    # Typst math rewriting inside the raw argument during hierarchy enforcement.
+    for start, end in ((r"\[", r"\]"), (r"\(", r"\)"), ("$$", "$$"), ("$", "$")):
+        if body.startswith(start):
+            if not body.endswith(end) or len(body) <= len(start) + len(end):
+                raise ValueError("Expected raw LaTeX with a single complete formula")
+            body = body[len(start):-len(end)].strip()
+            break
+    if (not body or "`" in body or re.search(r"#(?:mi|mitex)\s*\(", body)
+            or re.search(r"(?<!\\)(?:\\[][()]|\$)", body)):
         raise ValueError("Expected raw LaTeX")
     return normalize_math_dialect(body)
 

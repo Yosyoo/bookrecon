@@ -12,7 +12,11 @@ from ..typst_engine.literals import escape_plain_segment
 
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 _TEXT = {"text", "title", "aside", "caption", "footnote", "source_note", "vertical_text", "reference", "abstract"}
-_REF = re.compile(r"\{\{(T[1-9]\d*(?:[ \t]+T[1-9]\d*)*)\}\}")
+_REF_START = re.compile(r"\{\{\s*T(?:\d|\b|<)", re.IGNORECASE)
+_REF_LINE = re.compile(
+    r"(?P<wrapper>#(?:noindent|center-line|right-line)\[)?[ \t]*"
+    r"\{\{[ \t]*(?P<ids>T[1-9]\d*(?:[ \t]+T[1-9]\d*)*)[ \t]*\}\}[ \t]*(?(wrapper)\])"
+)
 
 
 @dataclass(frozen=True)
@@ -120,16 +124,17 @@ def expand_references(plan, fragments: list[Fragment]):
         if used.intersection(block.source_ids):
             raise ValueError("Repeated source reference")
         used.update(block.source_ids)
-        if not re.search(r"(?m)^[ \t]*\{\{T\d", block.text):
+        if not _REF_START.search(block.text):
             blocks.append(block)
             continue
-        if block.role not in {"paragraph", "rich", "columns", "exercise", "heading", "side-left", "side-right"}:
+        if block.role not in {"paragraph", "rich", "columns", "exercise", "heading", "side-left", "side-right",
+                              "blockquote", "indent-quote"}:
             raise ValueError("Source reference requires a prose block")
         ids = list(block.source_ids)
 
         def expand(match, ids=ids):
             parts = []
-            for fid in match[1].split():
+            for fid in match["ids"].split():
                 if fid not in by_id or fid in used:
                     raise ValueError("Unknown or repeated source reference")
                 f = by_id[fid]
@@ -145,11 +150,13 @@ def expand_references(plan, fragments: list[Fragment]):
 
         lines = []
         for line in block.text.splitlines():
-            if re.match(r"\{\{T\d", line.strip()):
-                match = _REF.fullmatch(line.strip())
+            if _REF_START.search(line):
+                match = _REF_LINE.fullmatch(line.strip())
                 if not match:
-                    raise ValueError("Malformed source reference")
+                    raise ValueError("Use a complete source reference on its own line or inside one alignment macro")
                 line = expand(match)
+                if match["wrapper"]:
+                    line = match["wrapper"] + line + "]"
             lines.append(line)
         text = "\n".join(lines)
         blocks.append(block.model_copy(update={"text": text, "source_ids": ids}))

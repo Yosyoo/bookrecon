@@ -201,6 +201,7 @@ from .prompts import (
     margin_strip_prompt,
     notation_hints,
     omission_evidence_prompt,
+    page_theme_summary,
     repair_plan_prompt,
     source_fragment_prompt,
     truncated_plan_prompt,
@@ -2394,9 +2395,15 @@ def _has_formula_evidence(line: dict[str, Any]) -> bool:
 
 def _math_markup_leaks(rendered: str) -> int:
     """MiTeX can typeset foreign syntax as mathematical italic Unicode letters."""
+    # Dotted operators can abut variables on both sides. Require mathematics
+    # glyphs so ordinary filenames, domain names and code stay literal.
+    dotted = sum(
+        len(re.findall(r"dots?\.[chvd]", unicodedata.normalize("NFKC", run)))
+        for run in re.findall(r"[\U0001D400-\U0001D7FFℎ.]+", rendered) if "." in run
+    )
     # Only normalize for this audit. Retain original glyphs and text for all recall scores.
     text = unicodedata.normalize("NFKC", rendered)
-    return len(re.findall(
+    return dotted + len(re.findall(
         r"\b(?:quad|qquad|plus\.o|noindent)\b|(?:frac|overline|limits)\("
         r"|bold\(upright\(|(?:sub|sup)set\.eq|in\.not\b", text,
     ))
@@ -5045,14 +5052,9 @@ def run_hierarchical_vlm_harness(
 
     # === ROUND 1: VLM selects block roles, order and figure groups. ===
     for st in page_states:
-        spec_summary = (
-            f"Book Spec Summary: header={spec.header.model_dump()}, footer={spec.footer.model_dump()}, "
-            f"qed={spec.proof_block.qed_style}, example_rules=({spec.example_block.has_top_rule}, {spec.example_block.has_bottom_rule})."
-        )
         compose_kwargs = {
             "pnum": st["pnum"],
             "is_odd": st["is_odd"],
-            "spec_summary": spec_summary,
             "bold_vec_hint": bold_vec_hint,
             "period_hint": period_hint,
             "header_absent": rule_geom.get("page_has_header", {}).get(st["pnum"]) is False,
@@ -5064,7 +5066,7 @@ def run_hierarchical_vlm_harness(
             "header_hint": st.get("top_header_hint"),
         }
         st["compose_prompt_kwargs"] = compose_kwargs
-        prompt_r1 = build_stage2_compose_prompt(**compose_kwargs)
+        prompt_r1 = build_stage2_compose_prompt(**compose_kwargs, spec_summary=page_theme_summary(spec))
         raw = _page_call(st, prompt_r1, [st["scan_clean_bgr"]], 1)
         compose(st, raw, 1)
     _mark_timing("stage3_round1_compose")
@@ -5430,6 +5432,7 @@ def run_hierarchical_vlm_harness(
                 # Retry from the original scan within the existing round budget.
                 retry_prompt = build_stage2_compose_prompt(
                     **st["compose_prompt_kwargs"],
+                    spec_summary=page_theme_summary(spec),
                     prior_failure=st.get("last_plan_failure"),
                 )
                 if tel is not None:
@@ -5453,6 +5456,7 @@ def run_hierarchical_vlm_harness(
                 custom_api_summary=spec.custom_api_summary,
                 prior_failure=st.get("last_plan_failure"),
                 region_feedback=tel.region_feedback,
+                spec_summary=page_theme_summary(spec, st["plan"]),
             )
             if (
                 st.get("render_sha256")

@@ -138,6 +138,8 @@ def test_math_italic_syntax_leak_blocks_acceptance():
 
     assert _math_markup_leaks("𝑥𝑠𝑢𝑏𝑠𝑒𝑡.𝑒𝑞𝑦 𝑜𝑣𝑒𝑟𝑙𝑖𝑛𝑒(𝑎)") == 2
     assert _math_markup_leaks("𝛼 ∈ ℝ") == 0
+    assert _math_markup_leaks("𝑎𝑑𝑜𝑡.𝑐𝑏 + 𝑑𝑜𝑡𝑠.𝑐 + 𝑑𝑜𝑡𝑠.𝑣") == 3
+    assert _math_markup_leaks("dot.c dots.com 𝑎·𝑏 ⋯") == 0
     ok = RelationalPageTelemetry(page_number=1, compiled=True, visual_verified=True,
                                  cjk_recall=1, bigram_recall=1)
     bad = ok.model_copy(update={"bare_math_leaks": 2})

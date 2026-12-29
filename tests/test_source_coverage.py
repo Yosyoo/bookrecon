@@ -103,7 +103,24 @@ def test_reference_repair_retains_editability_and_pdf_range(tmp_path):
     assert fixed.patch("@@B2 paragraph\n修订").blocks[1].source_ids == []
 
 
-@pytest.mark.parametrize("body", ["{{T2 T2}}", "{{T90}}", "{{T1", "{{T1}}\n@@paragraph\n{{T1}}"])
+@pytest.mark.parametrize("macro", ["noindent", "right-line", "center-line"])
+def test_aligned_reference_preserves_macro_and_fragment_order(macro):
+    fs = fragments()
+    wrapper = "#" + macro + "["
+    raw = PagePlan.compose("@@paragraph\n" + wrapper + "{{ T3 T2 }}]", {})
+    plan = expand_references(raw, fs)
+    assert plan.blocks[0].text == wrapper + fs[2].text + fs[1].text + "]"
+    ir = page_plan_to_ir(plan)
+    assert ir.root_nodes[0].evidence_refs == ["T3", "T2"]
+    assert "{{T" not in compile_page_ir(ir)
+    assert expand_references(plan, fs) == plan
+
+
+@pytest.mark.parametrize("body", [
+    "{{T2 T2}}", "{{T90}}", "{{T1", "{{T1}}\n@@paragraph\n{{T1}}",
+    "#noindent[{{T1}}", "#noindent[{{T2}}]\n{{T2}}", "#text(\"{{T1}}\")",
+    "前缀{{T1}}", "#center-line[{{T1 T90}}]", "{{T1}}]", "#noindent[{{ T1, T2 }}]",
+])
 def test_reject_invalid_or_duplicate_ids(body):
     with pytest.raises(ValueError):
         expand_references(PagePlan.compose("@@paragraph\n" + body, {}), fragments())

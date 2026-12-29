@@ -43,6 +43,29 @@ def test_literal_listing_cannot_be_patched_as_math():
         plan.patch("@@B1.M1 latex\nb")
 
 
+@pytest.mark.parametrize("outer", [r"\[%s\]", r"\(%s\)", "$$%s$$", "$%s$", r"#mitex(`\[%s\]`)"])
+def test_math_slot_delimiters_do_not_trigger_typst_rewriting(outer):
+    latex = r"u\cdot v \leq \sum_{k=1}^n w_k"
+    wrapped = outer % ("\n" + latex + "\n")
+    plan = PagePlan.compose("@@equation\n" + wrapped, {})
+    for candidate in (plan, plan.patch("@@B1.M1 latex\n" + r"\[" + latex + r"\]")):
+        assert candidate.evidence()["formulas"][0]["latex"] == latex
+        compiled = compile_page_ir(page_plan_to_ir(candidate))
+        body, violations, error = harness.enforce_page_hierarchy_constraints(compiled, slanted_ineq=True)
+        assert not violations and not error
+        assert body == f"#mitex(`{latex}`)"
+
+
+def test_equation_delimiters_preserve_tex_row_spacing_and_escaped_currency():
+    from bookrecon.formula_markup import raw_latex
+
+    inner = r"\begin{matrix} a \\[2pt] b \end{matrix} + \text{\$}"
+    assert raw_latex(r"\[" + inner + r"\]") == inner
+    for bad in [r"\[a\)", "$$x$", r"\[x\]\[y\]", "$x$ $y$", r"\(\)"]:
+        with pytest.raises(ValueError, match="Expected raw LaTeX"):
+            raw_latex(bad)
+
+
 
 @pytest.mark.parametrize("first", ["bench.layout", "ir", "v2_pipeline", "typst_engine.ir_compiler"])
 def test_direct_imports_are_cycle_free(first):
@@ -97,3 +120,33 @@ def test_theme_containers_are_markup_with_stable_patch_ids():
     for raw in ["@@unknown[\ntext]", "@@example-block[\ntext", "@@example-block(code: true)[\ntext]"]:
         with pytest.raises(ValueError):
             PagePlan.compose(raw, {})
+
+
+@pytest.mark.parametrize(("role", "bold", "indent"), [("heading", True, 2.0), ("body", False, 0.5)])
+def test_live_theme_summary_matches_statement_scope(role, bold, indent):
+    from bookrecon.harness.prompts import build_stage3b_relational_qa_prompt, page_theme_summary
+
+    spec = harness.BookHierarchySpec()
+    spec.theorem_inline = harness.TheoremInlineSpec(font_role=role, whole_bold=bold, indent_em=indent)
+    before = spec.model_dump()
+    hint = page_theme_summary(spec)
+    qa = build_stage3b_relational_qa_prompt(
+        rnd=2, pnum=1, hard_issues=[], cur_body="", include_blockquote=False, spec_summary=hint,
+    )
+    assert hint in qa and f"{role} font, {'bold' if bold else 'regular'} weight" in hint
+    assert f"{indent:g}em" in hint and spec.model_dump() == before
+
+
+@pytest.mark.parametrize("lead", ["lead", "strong"])
+def test_inherited_weight_feedback_points_to_live_blocks_only(lead):
+    from bookrecon.harness.prompts import page_theme_summary
+
+    nested = f"#theorem-inline[#{lead}[Label] #emph[Statement]]"
+    plan = PagePlan.compose(f"@@code\n{nested}\n@@rich\n{nested}\n@@rich\n#theorem-inline[Plain]", {})
+    spec = harness.BookHierarchySpec()
+    spec.theorem_inline.whole_bold = True
+    before = plan.numbered()
+    assert "Inspect B2 against" in page_theme_summary(spec, plan)
+    spec.theorem_inline.whole_bold = False
+    assert "Inspect B2" not in page_theme_summary(spec, plan)
+    assert before == plan.numbered()

@@ -4,6 +4,7 @@ import itertools
 import runpy
 from pathlib import Path
 
+import numpy as np
 import pytest
 import typst
 from PIL import Image
@@ -14,6 +15,21 @@ audit_module = runpy.run_path(str(Path(__file__).parents[1] / "scripts/audits/as
 audit = audit_module["audit"]
 alignment = audit_module["_alignment"]
 ranges = audit_module["_ranges"]
+
+
+@pytest.mark.parametrize(("dy", "dx"), [(0, 0), (-8, 16), (8, -4)])
+def test_projection_separates_page_scale_and_ink_displacement(dy, dx):
+    compare = audit_module["_ink_projection"]
+    a = np.full((64, 128), 255, dtype=np.uint8)
+    assert compare(a, a) is None
+    a[16:40, 32:80] = 55
+    b = np.roll(a, (dy, dx), (0, 1))
+    b[b == 55] = 155
+    stats = compare(a, np.repeat(np.repeat(b, 2, axis=0), 2, axis=1))
+    assert stats["mean_darkness_ratio"] == pytest.approx(0.5)
+    for axis, shift in (("x", dx / 128), ("y", dy / 64)):
+        assert stats[axis + "_w1"] == pytest.approx(abs(shift))
+        assert stats[axis + "_centroid_shift"] == pytest.approx(shift)
 
 
 @pytest.mark.parametrize("source,render", [
@@ -126,3 +142,20 @@ def test_interruption_requires_compiler_digest_and_complete_source_maps(tmp_path
     assert result["details"][0]["reported"]["visual_verified"] is None
     assert len(result["details"][0]["outputs"]) == 2
     assert not (tmp_path / "quality.json").exists() and not (tmp_path / "book.pdf").exists()
+
+
+def test_style_comparison_uses_same_source_letters_and_abstains():
+    module = runpy.run_path(str(Path(__file__).parents[1] / "scripts/audits/paired_typography.py"))
+    compare = module["compare_styles"]
+    style = module["_style"]
+    regular, bold, italic = style("CMR10"), style("AAA+Family-Bold"), style("CMTI10")
+    assert regular == (False, False) and bold == (True, False) and italic == (False, True)
+    assert style("unclassified") is None and style("FamilyMath-Regular") is None
+    source = [(char, regular) for char in "abcdefgh"]
+    before = [(char, bold) for char, _ in source]
+    after = [(char, italic) for char, _ in source[:5]]
+    r = compare(source, before, after)
+    assert (r["matched_before"], r["matched_after"], r["common"]) == (8, 5, 5)
+    assert r["bold"]["before"]["mismatches"] == r["italic"]["after"]["mismatches"] == 5
+    assert compare(source, after, before)["italic"]["before"] == r["italic"]["after"]
+    assert compare(source, before, after[:3])["bold"] is None

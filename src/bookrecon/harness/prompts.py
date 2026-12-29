@@ -15,6 +15,7 @@ Zero concrete test-book strings, section titles, captions, or OCR garbles belong
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 
@@ -81,7 +82,8 @@ def build_theme_api_doc(
         "   - `#h3(align: center | left, indent: 0em | 2em)[<Subsection Heading>]`\n"
         "   - `#center-line[...]` / `#right-line[...]` — Centered or flush-right standalone line\n"
         "   - `#theorem-box(title: [<Title>])[<Body>]` — Bordered theorem / definition box\n"
-        "   - `#theorem-inline[<Body>]` — Unboxed theorem / definition / corollary paragraph\n"
+        "   - `#theorem-inline[<Body>]` — Only for uniform statement styling per Book Spec. For a bold label "
+        "followed by lighter prose use @@paragraph with local #strong and optional #emph.\n"
         "   - `#example-block(top-rule: true|false, bottom-rule: true|false)[<Body>]` — Example container\n"
         "   - `#lead[<Label>]` — Bold/heading-font inline lead-in (e.g. proof / solution / example label)\n"
         "   - `#qed` — Flush-right end-of-proof marker\n"
@@ -539,6 +541,36 @@ def notation_hints(vector_style: str, period_char: str | None, use_mitex: bool) 
     return math, period
 
 
+def page_theme_summary(spec: Any, plan: Any = None) -> str:
+    """Tell the model what the compiled container changes across its entire scope."""
+    statement = spec.theorem_inline
+    weight = "bold" if statement.whole_bold else "regular"
+    feedback = ""
+    if plan is not None and statement.whole_bold:
+        # Nested emphasis changes slant but still inherits the outer bold weight.
+        ids = [
+            f"B{i}" for i, block in enumerate(plan.blocks, 1)
+            if block.role != "code" and re.search(r"(?<!\\)#theorem-inline\[\s*#(?:strong|lead)\[", block.text)
+        ]
+        if ids:
+            feedback = (
+                f"\nInspect {', '.join(ids)} against the scan. The label is marked separately but ALL following "
+                "text inside that container is also bold, even inside #emph. If only the label is bold on the "
+                "left, replace the block with a paragraph retaining the label, emphasis, math and region IDs. "
+                "Remove only the outer #theorem-inline wrapper. Keep it if the entire statement is bold."
+            )
+    return (
+        f"Book Spec Summary: header={spec.header.model_dump()}, footer={spec.footer.model_dump()}, "
+        f"qed={spec.proof_block.qed_style}, example_rules=({spec.example_block.has_top_rule}, "
+        f"{spec.example_block.has_bottom_rule}).\n"
+        f"#theorem-inline applies {statement.font_role} font, {weight} weight to the entire statement "
+        f"and indents it by {statement.indent_em:g}em. Compare the label and following prose separately. "
+        "Use this container only if the whole span matches. If only the lead-in is bold, use a paragraph "
+        "with local strong markup on that span and preserve any visible italics on the rest."
+        + feedback
+    )
+
+
 def build_stage2_compose_prompt(
     *,
     pnum: int,
@@ -645,6 +677,7 @@ def build_stage3b_relational_qa_prompt(
     custom_api_summary: str = "",
     prior_failure: Any | None = None,
     region_feedback: list[Any] | None = None,
+    spec_summary: str = "",
 ) -> str:
     """Balanced, zero-overfit prompt for Stage 3B per-page side-by-side visual QA."""
     api_doc = build_theme_api_doc(
@@ -687,7 +720,7 @@ def build_stage3b_relational_qa_prompt(
         "or unescaped math expression. Check prominent lettering independently of OCR, including light type on dark artwork.\n\n"
         f"{format_plan_failure_feedback(prior_failure)}"
         f"{format_region_block_feedback(region_feedback)}"
-        f"{geometry}{mech_block}"
+        f"{geometry}{mech_block}{spec_summary}\n"
         f"Available figure references: {figure_ids}\n"
         + (f"Available text region references: {region_ids}\n" if region_ids else "")
         + f"Current blocks:\n{cur_body}\n\n"
@@ -843,6 +876,7 @@ def source_fragment_prompt(fragments, issues: list[str] | None = None) -> str:
         "\nIndependent OCR fragments from the same scan. Verify text, grouping and reading order visually. "
         "Group numbers indicate detected boxes, not reading order or R IDs. Prefer verified prose references: "
         "write {{T<id> T<id> ...}} on a line by itself with actual IDs in reading order for each paragraph. "
+        "You may enclose the entire reference in #noindent, #center-line or #right-line brackets. "
         "Use each ID once. Do not repeat the text of those fragments or merged OCR rows. "
         "Transcribe corrections and math directly. Never use T IDs on marker lines.\n"
         + "\n".join(rows)

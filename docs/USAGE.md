@@ -26,3 +26,19 @@
 ## 实验
 
 留出命令、校准隔离和主题冻结见[多模态重建与验收](SEMANTIC_RECONSTRUCTION.md)。当前本地书籍均为开发集。评测分组和历史失败见[泛化复核](GENERALIZATION_REVIEW.md)。
+
+## 区分物理幅面与页内分布
+
+独立合订审计保留等物理比例的对照图。先对照 `source_trim_bp`、`program_trim_bp` 和各输出的 `trim_bp`。再看 `first_output_ink_projection`，它对首张输出和原图分别按自身宽高归一化，以反相灰度作为质量，计算各轴累积分布差的绝对值积分（1024 个中点近似）。`x_w1` 和 `y_w1` 的单位是页宽和页高的比例。重心偏移取输出减原图，向右和向下为正。`mean_darkness_ratio` 是平均反相灰度之比。任一图全白时返回空值。
+
+该检查不改变排版或验收。纸色、插图和续页都会影响统计。即使两轴投影完全相同，局部内容也可能互换。续页仍需逐张检查。
+
+## 配对核查拉丁字母字重和斜体
+
+如果原书有可用文字层，分别将两个任务的独立合订审计写入各自的 `assembled/`，再执行下列命令。两次输出须来自同一本书和同一组物理页。输出文件须为新文件。
+
+```sh
+.venv/bin/python scripts/audits/paired_typography.py "$SCAN" "$BEFORE" "$AFTER" --output "$REPORT"
+```
+
+脚本检查三个 PDF 的摘要和页映射，按原书物理页收集全部续页。它以 PDF 绘制顺序对齐连续匹配的至少四个 ASCII 字母，仅在两版都匹配且字体名称可解释的同一批源字符上比较粗体和斜体。结合 `source_letters`、`source_with_style`、`matched_before`、`matched_after` 和 `common` 查看覆盖范围。字体名仅提供字形风格线索。短片段、数学字体、不可识别名称或空文字层可能无法评估。不得用此报告替代扫描件检验，也不得将文字层送入重建。

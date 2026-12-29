@@ -102,6 +102,36 @@ def _pair(source, render, path):
     panel.save(path)
 
 
+def _ink_projection(scan, render):
+    """Marginal Wasserstein distances in fractions of each page axis, independent of trim.
+
+    Integrate normalized cumulative darkness at 1024 midpoint samples. Uniform
+    scaling and contrast changes should not look like displaced text. Artwork,
+    paper tone and clipping also influence the profiles. Equal projections do
+    not guarantee equal 2-D layout, text, or reading order.
+    """
+    def profile(gray):
+        ink = 255.0 - gray.astype(np.float64)
+        if not ink.any():
+            return None
+        result = {"darkness": float(ink.mean() / 255)}
+        for axis, name in enumerate(("x", "y")):
+            mass = ink.sum(axis=axis)
+            edges = np.linspace(0, 1, len(mass) + 1)
+            cdf = np.r_[0, mass.cumsum() / mass.sum()]
+            result[name] = np.interp((np.arange(1024) + 0.5) / 1024, edges, cdf)
+        return result
+
+    a, b = profile(scan), profile(render)
+    if a is None or b is None:
+        return None
+    return {
+        "mean_darkness_ratio": b["darkness"] / a["darkness"],
+        **{f"{axis}_w1": float(np.abs(a[axis] - b[axis]).mean()) for axis in ("x", "y")},
+        **{f"{axis}_centroid_shift": float((a[axis] - b[axis]).mean()) for axis in ("x", "y")},
+    }
+
+
 def _figures(blocks, indices, pdf):
     refs = [b for b in blocks if b.get("asset_path") and b.get("kind") != "table"]
     expected = [f"assets/{Path(b['asset_path']).name}" for b in refs]
@@ -136,8 +166,10 @@ def _audit_page(page, tel, indices, source, target, text, pdf, folder, output, d
         _pair(scan, render, output / name)
         if idx == indices.start:
             gray = np.asarray(scan.convert("L"))
+            target_gray = np.asarray(render.convert("L"))
+            projection = _ink_projection(gray, target_gray)
             layout = compare_layout(
-                measure_layout(gray), measure_layout(np.asarray(render.convert("L"))),
+                measure_layout(gray), measure_layout(target_gray),
                 page, pg.extract_text_lines(return_chars=True), pg.chars,
                 page_count=len(indices), scan_gray=gray,
             )
@@ -171,6 +203,7 @@ def _audit_page(page, tel, indices, source, target, text, pdf, folder, output, d
         "source_text_layer": _alignment(layer, "".join(glyphs), "\n".join(extracted)),
         "reading_order_verified": None,
         "first_output_layout": layout.model_dump(),
+        "first_output_ink_projection": projection,
         "figures": _figures(blocks, indices, pdf),
         "figure_placement_verified": None,
         "detected_table_count": sum(b["kind"] == "table" for b in blocks),
