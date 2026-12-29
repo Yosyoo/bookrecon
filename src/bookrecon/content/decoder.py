@@ -1285,7 +1285,6 @@ def decode_page_array(
     deskew: bool = True,
     vl_runner: Any = None,
     assets_dir: str | Path | None = None,
-    vlm_config: Any = None,
     rgb: np.ndarray | None = None,
     source_pdf_path: str | Path | None = None,
 ) -> DecodedPage:
@@ -1884,7 +1883,6 @@ def decode_page_array(
                         fig_path,
                         caption=cap_text,
                         caption_bbox_bp=cap_bbox_fig,
-                        vlm_config=vlm_config,
                         cjk_font_path=scorer.font.path,
                         cjk_font_face_index=scorer.font.face_index,
                     )

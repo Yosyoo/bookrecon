@@ -82,6 +82,12 @@ def flow_theme() -> str:
 
 
 def _render_formula(latex: str, *, display: bool, use_mitex: bool, tag: str | None = None) -> str:
+    if display and (match := re.search(r"\\tag\{([^{}]+)\}\s*$", latex)):
+        embedded = match[1].strip()
+        if not embedded or (tag and tag != embedded) or r"\tag{" in latex[:match.start()]:
+            raise ValueError("Conflicting equation tags")
+        tag = embedded
+        latex = raw_latex(latex[:match.start()])
     if use_mitex:
         expr = math_call(latex, display=display)
     else:
@@ -456,6 +462,31 @@ def compile_page_ir(
         parts.append(f"#header-slot[{_markup(page_ir.header.text, use_mitex)}]")
     if page_ir.footer is not None:
         parts.append(f"#footer-slot[{_markup(page_ir.footer.text, use_mitex)}]")
+
+    for strip in page_ir.margins:
+        if page_ir.layout_mode == "blank":
+            raise ValueError("Blank page cannot contain marginalia")
+        # Position a single measured region. Typst wraps each text group, with
+        # horizontal digit groups kept intact. Recheck clearance after solver edits.
+        groups = ", ".join(
+            f"box({encode_typst_string_literal(g)})" if g.isdecimal()
+            else f"block(width: 1.05em, {encode_typst_string_literal(g)})"
+            for g in strip.groups
+        )
+        clearance = ("x + extent.width/2 < ml" if strip.side == "left" else
+                     "x - extent.width/2 > page.width - mr")
+        parts.append(
+            f"#context {{ let x = {strip.center_pt:.3f}pt; let y = {strip.top_pt:.3f}pt; "
+            "let m = page.margin; let edge(k) = if type(m) == dictionary { m.at(k) } else { m }; "
+            'let ml = edge("left").length; let mr = edge("right").length; let mt = edge("top").length; '
+            f"set text(size: {strip.size_pt:.3f}pt, tracking: 0em); "
+            "set par(first-line-indent: 0pt, justify: false, leading: 0.15em); "
+            f"let label = stack(dir: ttb, spacing: 0.4em, {groups}); "
+            "let extent = measure(label); "
+            f'assert({clearance} and x >= extent.width/2 and x + extent.width/2 <= page.width '
+            'and y + extent.height <= page.height, message: "margin strip outside clearance"); '
+            "place(top + left, dx: x - extent.width/2 - ml, dy: y - mt, label) }"
+        )
 
     if page_ir.layout_mode == "blank":
         parts.append("#blank-page()")

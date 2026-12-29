@@ -102,7 +102,6 @@ def _make_tel(
     layout: LayoutDelta | None,
     *,
     compiled: bool = True,
-    compiled_via_fallback: bool = False,
     page_count: int = 1,
     cjk_recall: float = 1.0,
     bigram_recall: float = 1.0,
@@ -116,7 +115,6 @@ def _make_tel(
     return RelationalPageTelemetry(
         page_number=1,
         compiled=compiled,
-        compiled_via_fallback=compiled_via_fallback,
         page_count=page_count,
         cjk_recall=cjk_recall,
         bigram_recall=bigram_recall,
@@ -130,8 +128,8 @@ def _make_tel(
     )
 
 
-def test_prefer_candidate_guards_uncompiled_fallback_content_and_blind_qa_tie() -> None:
-    """Uncompiled/fallback/content-regressed candidates and blind qa_defects ties must never win."""
+def test_prefer_candidate_guards_uncompiled_content_and_blind_qa_tie() -> None:
+    """Uncompiled/content-regressed candidates and blind qa_defects ties must never win."""
     ir = _blank_ir()
     base_layout = LayoutDelta(source=ir, render=ir)
     incumbent = _make_tel(base_layout, qa_defects_found=0)
@@ -143,13 +141,6 @@ def test_prefer_candidate_guards_uncompiled_fallback_content_and_blind_qa_tie() 
     sel_inc, reason_inc = _prefer_candidate_with_reason(uncompiled, incumbent)
     assert sel_inc is False and reason_inc == "uncompiled_candidate"
     assert _prefer_candidate(incumbent, uncompiled) is True
-
-    # Normal semantic plan beats diagnostic fallback; fallback never beats normal
-    fallback = _make_tel(base_layout, compiled_via_fallback=True)
-    sel_sem, reason_sem = _prefer_candidate_with_reason(incumbent, fallback)
-    assert sel_sem is True and reason_sem == "semantic_over_fallback"
-    sel_fb, reason_fb = _prefer_candidate_with_reason(fallback, incumbent)
-    assert sel_fb is False and reason_fb == "fallback_rejected"
 
     # Content regression rejected even if geometry improves
     better_layout = LayoutDelta(source=ir, render=ir, top_pp=0.0, bottom_pp=0.0)

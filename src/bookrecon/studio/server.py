@@ -16,7 +16,8 @@ from uuid import uuid4
 
 import pypdfium2 as pdfium
 
-from ..quality import assess_report
+from ..quality import assess_report, delivery_verdict
+from ..util import file_hash, parse_pages
 from .settings import CONFIG, ModelSettings, original_config, settings_info
 
 BOOKS = Path("data/books")
@@ -120,18 +121,15 @@ def command(data, output, ready):
         raise ValueError("请检查起止页码")
     if dpi not in (144, 200, 300) or not 2 <= rounds <= 5:
         raise ValueError("请检查分辨率与反馈轮数")
-    args += ["--pages", f"{first}-{last}", "--engine", mode, "--dpi", str(dpi)]
-    if mode == "hierarchy":
-        if not ready:
-            raise ValueError("请在模型设置中配置多模态 API")
-        args += [
-            "--config",
-            str(CONFIG),
-            "--rounds",
-            str(rounds),
-            "--spec-cache",
-            str(RUNS.parent / "studio-themes"),
-        ]
+    if not ready:
+        raise ValueError("请在模型设置中配置多模态 API")
+    args += [
+        "--pages", f"{first}-{last}",
+        "--dpi", str(dpi),
+        "--config", str(CONFIG),
+        "--rounds", str(rounds),
+        "--spec-cache", str(RUNS.parent / "studio-themes"),
+    ]
     return args
 
 
@@ -151,12 +149,32 @@ FINISHED = {"done", "diagnostic", "review"}
 
 
 def classify(job, folder):
-    if job.get("mode") != "hierarchy" or job["state"] not in FINISHED:
+    if job["state"] not in FINISHED or job.get("mode") == "census":
+        return
+    if job.get("mode") != "hierarchy":
+        job["state"] = "diagnostic"
         return
     try:
         report = json.loads((folder / "hierarchy_typst" / "hierarchy_report.json").read_text())
         quality = assess_report(report)
-    except (OSError, TypeError, ValueError, KeyError, AttributeError):
+        if quality["state"] == "done":
+            summary = json.loads((folder / "summary.json").read_text())
+            published = summary["deliverables"]
+            if (
+                job["state"] != "done"
+                or summary.get("status") != "accepted"
+                or summary["vision_probe"].get("vision_verified") is not True
+                or not published.get("book_pdf")
+                or published.get("book_pdf_sha256") != file_hash(folder / "book.pdf")
+            ):
+                raise ValueError("No verified delivery")
+            quality = delivery_verdict(
+                report,
+                json.loads((folder / "verification.json").read_text()),
+                parse_pages(job["pages"]),
+                document(folder / "book.pdf"),
+            )
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, pdfium.PdfiumError):
         quality = assess_report({})
     job.update(quality=quality, state=quality["state"])
 
@@ -164,19 +182,23 @@ def classify(job, folder):
 def result_files(job, folder):
     if job["state"] not in FINISHED:
         return {}
-    files = {name: label for name, label in FILES.items() if (folder / name).is_file()}
-    if "book.pdf" in files:
-        if job.get("mode") == "facsimile":
-            files["book.pdf"] = "历史对照 PDF"
-        else:
-            files["book.pdf"] = {"review": "待复核 PDF", "diagnostic": "诊断稿 PDF"}.get(
-                job["state"], files["book.pdf"]
-            )
+    published = (
+        job.get("mode") == "hierarchy"
+        and job["state"] == "done"
+        and job.get("quality", {}).get("accepted") is True
+    )
+    files = {
+        name: label
+        for name, label in FILES.items()
+        if (published or name not in ("book.pdf", "book.typ"))
+        and (folder / name).is_file() and not (folder / name).is_symlink()
+    }
     if job.get("mode") == "hierarchy":
         for panel in sorted((folder / "hierarchy_typst").glob("compare-p*.png")):
-            match = re.fullmatch(r"compare-p([0-9]{4,})\.png", panel.name)
+            match = re.fullmatch(r"compare-p([0-9]{4,})(?:-spill([0-9]{2,}))?\.png", panel.name)
             if match and panel.is_file() and not panel.is_symlink():
-                files[panel.name] = f"第 {int(match[1])} 页对照"
+                suffix = f" · 续页 {int(match[2])}" if match[2] else ""
+                files[panel.name] = f"第 {int(match[1])} 页对照{suffix}"
     return files
 
 
@@ -275,6 +297,8 @@ class Jobs:
                 end=int(datetime.now().timestamp()),
                 error=error or f"退出码 {code}",
             )
+            if code == 2 and job["mode"] == "hierarchy" and (RUNS / job["id"] / "quality.json").is_file():
+                job["state"] = "diagnostic"
             classify(job, RUNS / job["id"])
             self.process = None
             self.save(job)

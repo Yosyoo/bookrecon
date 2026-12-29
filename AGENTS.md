@@ -1,12 +1,12 @@
 # AGENTS.md — BookRecon Collaborator Guide
 
-This repository implements **BookRecon** (default engine `hierarchy`), an evidence-preserving scanned-book layout inversion and Typst reconstruction system targeting fully vector output. Read this guide before modifying code, prompts, or models.
+This repository implements **BookRecon** (only production engine `hierarchy`), an evidence-preserving scanned-book layout inversion and Typst reconstruction system targeting fully vector output. Read this guide before modifying code, prompts, or models.
 
 ---
 
 ## 1. Core Architectural Principle (Read First)
 
-BookRecon follows a **whole-book hierarchy-constrained reconstruction** pipeline (`--engine hierarchy`, default) — NOT pixel-diff local fitting and NOT per-line coordinate tracing:
+BookRecon follows a **whole-book hierarchy-constrained reconstruction** pipeline (`bookrecon run`) — NOT pixel-diff local fitting and NOT per-line coordinate tracing:
 
 1. **Stage 0 — Objective Physical & Visual Metrology (Deterministic Code + Lightweight CPU ONNX)**:
    - **Preventive curvature-gated dewarping** ([measure/dewarp.py](src/bookrecon/measure/dewarp.py)): **image preprocessing is out of core research scope** (assume well-preprocessed scans from mature tools); `dewarp.py` acts purely as a preventive safeguard — a ~3ms quadratic baseline sagitta gate bypasses flat scans untouched (0 pixel loss) and invokes official Apache-2.0 `UVDoc` CPU ONNX (`models/uvdoc/uvdoc.onnx`, ~90ms/page) only when spine curvature is severe and drops by ≥ 15% post-dewarp.
@@ -21,9 +21,9 @@ BookRecon follows a **whole-book hierarchy-constrained reconstruction** pipeline
 
 3. **Semantic page composition**. The default path maps VLM `PagePlan` blocks through `page_plan_to_ir` into `PageIR`. Use `compile_page_ir`, the shared Typst theme and the existing solver. Keep asset and source-region references stable across edits. Validate the same formula representation at input, compilation and evidence export. Keep style locks and paragraph constraints scoped to their intended roles.
 
-4. **Verification and repair**. Inspect clean scan/render pairs including spill pages. Return exact compiler diagnostics. Require independent content, geometry, typography, graphics and visual checks on the final assembled PDF. Check `quality.json`, `verification.json`, page telemetry and the trace. Record missing checks as unknown. A provisional OCR transcript, an overflow, omitted content or retained bitmap under strict-vector requires explicit diagnosis. A fallback can itself fail. Distinguish PDF creation, verification completion and acceptance. Preserve failed trials and report retries separately.
+4. **Verification and repair**. Inspect clean scan/render pairs including spill pages. Return exact compiler diagnostics. Require independent content, geometry, typography, graphics and visual checks on the final assembled PDF. Check `quality.json`, `verification.json`, page telemetry and the trace. Record missing checks as unknown. Diagnose overflows, omitted content and retained bitmaps under strict-vector. Distinguish PDF creation, verification completion and acceptance. Preserve failed trials and report retries separately.
 
-Preserve `enforce_page_hierarchy_constraints`. Reject page-local style overrides and negative vertical spacing. Keep non-body regions and hanging or leader rows outside body indentation forcing. Use symmetric blockquote checks. Preserve CJK and Latin recall checks, and keep text and figure scaling at 1.0 during overflow repair. The legacy leading-only retry uses 0.97 down to 0.88.
+Preserve `enforce_page_hierarchy_constraints`. Reject page-local style overrides and negative vertical spacing. Keep non-body regions and hanging or leader rows outside body indentation forcing. Use symmetric blockquote checks. Preserve CJK and Latin recall checks, and keep text and figure scaling at 1.0 during overflow repair.
 
 ### Complex layouts
 
@@ -33,17 +33,22 @@ Preserve `enforce_page_hierarchy_constraints`. Reject page-local style overrides
 
 The [legacy audit](docs/LEGACY_AUDIT.md) tracks shared dependencies and unreferenced candidates.
 
+The VLM selects independent upright margin strips from measured candidates. Keep the entire strip editable, check clearance under solver changes and preserve its evidence in PageIR. Never iterate over glyphs to force their coordinates. Retain separate tests for horizontal digit groups, both page sides, ambiguous strips and overflow.
+
 ### Candidate selection and evidence
 
 - Keep figure IDs and text region IDs separate. Reserve valid asset references before recovering unknown IDs. Preserve prose through reference repairs. Synchronize recovered figures with the editable plan, and export the selected IR only.
 - Compare missing identities and multiplicities across candidates, including repeated text. Run the content guard in the actual Typst solver. Keep a content-restoring spill as a diagnostic candidate. Test both candidate orders and reject substitutions that hide new omissions behind equal counts.
 - Preserve the outer region when deriving inner tracks. Require independent source lines, unique cell matches and shared gutter evidence within that region. Keep the equal-width fallback when evidence is insufficient. Offer parallel recovery only for an unambiguous neighbour and compare both rendered variants.
-- Audit the final PDF using each source page’s output range, including spills. A PNG pixel match establishes asset presence only. Check placement, duplication, occlusion and strict-vector policy separately. Report OCR omissions, invalid plans, fallback retries, visual verification and delivery status independently.
+- Audit the final PDF using each source page’s output range, including spills. A PNG pixel match establishes asset presence only. Check placement, duplication, occlusion and strict-vector policy separately. Report OCR omissions, invalid plans, model retries, visual verification and delivery status independently.
 - Check `page_verified`, `figure_binding_trial` and `fresh_composition` events in `hierarchy_typst/trace.jsonl` alongside `solver_trace.jsonl`. A retry after majority text loss uses the existing round budget. Compare frozen inputs and identify any calibration overlap before making generalization claims.
 
-### Compatibility
+### Mandatory live vision and publication policy
 
-`bookrecon run --engine hierarchy` is the production entry point. `hierarchy_v16` selects the earlier VLM path and `facsimile` is an offline comparison baseline. Preserve explicit opt-in and keep their scores separate. Check CLI, Python callers, shared imports, fixtures and persisted artifacts before retiring old code. Version labels in filenames or report keys alone do not establish dead code.
+- Use `bookrecon run` or `bookrecon heldout`. Never restore an offline reconstruction engine, OCR transcript fallback, synthetic production response, cached page answer or selectable compatibility renderer. Only real multimodal inference can select page semantics. Keep OCR, optional ONNX, the vector drawing helpers and local verification available for measurement and diagnostics.
+- Fail explicitly on unavailable vision. Reject truncated output before parsing. Retry invalid plans and quality defects within the configured budget. Keep all failed attempts. Never let an unverified candidate become a public PDF or an accepted Studio download.
+- A diagnostic PDF belongs under `hierarchy_typst/`. Publish top-level `book.pdf` and `book.typ` only after matching the assembled digest, output ranges, content, geometry, typography, graphics and visual checks. Unknown checks block acceptance. A completed heldout run can fail acceptance.
+- Freeze calibration before opening target pages. Reuse only versioned book-scoped measurement and style evidence. Do not transfer target plans or target-derived cross-page statistics. Keep private requests, responses, source scans, and historical trials out of Git. Test transport stubs are allowed only in isolated unit tests.
 
 ---
 
@@ -61,7 +66,7 @@ The [legacy audit](docs/LEGACY_AUDIT.md) tracks shared dependencies and unrefere
 - All active VLM prompts live in ONE centralized file: [src/bookrecon/harness/prompts.py](src/bookrecon/harness/prompts.py). Keep them concise, role-abstract, and example-free.
 - Any new rule or heuristic must be grounded in universal typographic geometry or syntax and covered by a unit test using synthetic data.
 
-### Graceful Offline Fallbacks
+### Optional measurement models
 - All optional local ONNX weights live under gitignored `models/` and **must** degrade gracefully (`return None` / `{}` / `[]`) when missing or disabled via env vars:
   - `models/yuzumarker-font-detection/` (`font-detector.onnx` + `font-labels-ex.json`) — override/disable via `BOOKRECON_FONT_ONNX_DIR`
   - `models/pp-formulanet-plus-m/` (`pp_formulanet_plus_m.onnx` + `tokenizer.json`) — override/disable via `BOOKRECON_FORMULA_ONNX_DIR`
@@ -87,7 +92,7 @@ The [legacy audit](docs/LEGACY_AUDIT.md) tracks shared dependencies and unrefere
 | `src/bookrecon/harness/figure_verify.py` | Executed PDF forms and lossless PNG verification |
 | `src/bookrecon/verification/`, `src/bookrecon/quality.py` | Feedback routing, final checks and delivery status |
 | `src/bookrecon/studio/` | Local workbench |
-| `src/bookrecon/v2_pipeline.py` | End-to-end CLI/API pipeline orchestrator (production and comparison engines) |
+| `src/bookrecon/v2_pipeline.py` | End-to-end CLI/API pipeline orchestrator |
 | `src/bookrecon/cli.py` | Typer CLI (`bookrecon doctor`, `run`, `studio`, stage subcommands) |
 | `src/bookrecon/harness/hierarchical_vlm.py` | Core Stage 1–3 engine: `BookHierarchySpec`, `book_theme.typ` compiler, constraints, QA loop |
 | `src/bookrecon/harness/prompts.py` | Centralized zero-overfit VLM prompts & theme API docs |
@@ -102,7 +107,6 @@ The [legacy audit](docs/LEGACY_AUDIT.md) tracks shared dependencies and unrefere
 | `src/bookrecon/nontext/reconstruct.py` | Pure-vector 2-layer gray+black diagram reconstruction & caption trimming |
 | `src/bookrecon/spec/book_census.py` | Fast whole-book census, printed odd/even parity inversion, stratified exemplars |
 | `src/bookrecon/typst_engine/` | In-process Typst 0.15 compiler (`compiler.py`), LaTeX-to-Typst math (`math_conv.py`), palette |
-| `src/bookrecon/facsimile/` | Legacy v12 facsimile/native-PDF engine (retained for reference/tests; not default) |
 | `tests/test_whole_book_v15.py` | Primary v15 regression suite (census, tables, vectors, ONNX font/formula, master logo, line-grid) |
 
 ---
@@ -141,6 +145,6 @@ Use the project virtualenv (`.venv`, Python 3.12, `uv`-managed):
 The primary target remains horizontal Simplified Chinese books. The [README regression summary](README.md) records known failures. Treat cross-book validation and synthetic compiler checks as separate evidence.
 
 1. Track paragraphs, captions, notes, formulas and figures independently of model output. Diagnose missing or duplicated content before optimizing fit. Candidate selection cannot restore material absent from every candidate.
-2. Extend the existing PageIR and Typst compiler for compound side regions containing multiple blocks beside one continuous stream. Keep explicit reading order and source provenance. Test nested layouts in both orientations.
+2. Extend nested grid support toward continuous streams across multiple frames. Keep explicit reading order and source provenance. Test nested layouts in both orientations.
 3. Check script-specific metrics, word boundaries, font weight, formula leakage and vertical marginalia. Keep independent text-layer audits separate from reconstruction inputs and retain original scores.
 4. Evaluate on unseen books with targets excluded from calibration. Preserve failed attempts and report exactly which datasets ran on each revision.

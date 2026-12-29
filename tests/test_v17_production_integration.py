@@ -189,7 +189,6 @@ def _make_vector_pdf_figure(path: Path, width_pt: float = 120.0, height_pt: floa
 def test_a_default_production_entry_executes_v17_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Default `hierarchy` production entry must execute Discovery, BookDesignSpec, Template Match,
     PageIR + compile_page_ir, Real Typst Solver, Physical Char Metrology, and FeedbackRouter."""
-    # Verify Studio command builder routes default reconstruction to `--engine hierarchy` (V17)
     fake_books = tmp_path / "books"
     fake_books.mkdir()
     from bookrecon.studio import server as studio_srv
@@ -201,7 +200,7 @@ def test_a_default_production_entry_executes_v17_stack(tmp_path: Path, monkeypat
         tmp_path / "studio_out",
         ready=True,
     )
-    assert "--engine" in cmd and cmd[cmd.index("--engine") + 1] == "hierarchy"
+    assert "run" in cmd and "--config" in cmd and "--engine" not in cmd
 
     pw, ph = 440.0, 640.0
     # Page 1: Anchored title page (series top-left, title upper-center, author right below, publisher bottom)
@@ -296,7 +295,6 @@ def test_a_default_production_entry_executes_v17_stack(tmp_path: Path, monkeypat
     )
 
     # Hard architecture takeover assertions — will FAIL if any V17 module is bypassed!
-    assert res.v17_active is True
     assert res.engine_version == "17.0"
     assert res.discovery_path and Path(res.discovery_path).is_file()
     assert res.book_design_path and Path(res.book_design_path).is_file()
@@ -315,7 +313,6 @@ def test_a_default_production_entry_executes_v17_stack(tmp_path: Path, monkeypat
         # Every single page MUST have a non-null template_id and be compiled through PageIR!
         assert tel.template_id is not None and tel.template_id != ""
         assert tel.compiled_via_ir is True
-        assert tel.compiled_via_fallback is False
         assert (out_dir / "page_ir" / f"p{pnum:04d}.json").is_file()
 
     # Verify Page 1 (anchored title) used REAL scan y_frac positioning (NOT equal #v(1fr)!)
@@ -648,7 +645,7 @@ def test_d_geometric_perturbation_and_generalization(
 
 def test_e_partial_failure_recovery_and_feedback_router(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify local ref recovery, code metacharacters, watermark blank pages, missing figure injection,
-    and raster line-art revectorization via FeedbackRouter — never discarding valid content to OCR fallback."""
+    and raster line-art revectorization via FeedbackRouter — preserving semantic content."""
     pw, ph = 440.0, 640.0
     asset_dir = tmp_path / "assets"
     asset_dir.mkdir()
@@ -920,7 +917,7 @@ def test_omission_crops_reach_composition_and_patch(tmp_path, monkeypatch, kept)
     y0, y1 = band["y_bp"]
     assert np.array_equal(imgs[-1], scan[int(2*y0):int(2*y1)])
     tel, = result.page_telemetry
-    assert tel.compiled_via_ir and not tel.compiled_via_fallback
+    assert tel.compiled_via_ir
     assert tel.cjk_recall == 1 and not tel.missing_lines
     with pdfplumber.open(out / "book.pdf") as pdf:
         page, = pdf.pages

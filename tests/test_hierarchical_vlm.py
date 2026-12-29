@@ -222,17 +222,10 @@ def test_v14_5_printed_parity_ignores_footnote_digits_and_rule_geometry_detects_
     assert geom["footer_odd_align"] == "right"
 
 
-def test_v2_pipeline_accepts_only_hierarchy_and_facsimile(tmp_path: Path) -> None:
-    """Streamlined pipeline must reject retired engines and require VLM config for hierarchy."""
-    dummy_pdf = tmp_path / "dummy.pdf"
-    dummy_pdf.write_bytes(b"%PDF-1.4\n")
-
-    for retired in ("tex", "typst", "open"):
-        with pytest.raises(ValueError, match="Unsupported engine"):
-            run_v2_book_pipeline(dummy_pdf, tmp_path / "out", engine=retired)
-
+def test_v2_pipeline_requires_vision_before_reading_the_input(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="requires a configured multimodal VLM"):
-        run_v2_book_pipeline(dummy_pdf, tmp_path / "out", engine="hierarchy", vlm_config=None)
+        run_v2_book_pipeline(tmp_path / "dummy.pdf", tmp_path / "out", vlm_config=None)
+    assert not (tmp_path / "out").exists()
 
 
 def test_recompose_from_scan_then_patch_only_selected_block(tmp_path, monkeypatch):
@@ -275,6 +268,7 @@ def test_recompose_from_scan_then_patch_only_selected_block(tmp_path, monkeypatc
         prompts.append(prompt)
         return next(responses)
 
+    monkeypatch.setattr(engine, "vlm_is_configured", lambda cfg: True)
     monkeypatch.setattr(engine, "call_mllm_vision", respond)
     run = tmp_path / "run"
     res = engine.run_hierarchical_vlm_harness(
@@ -294,7 +288,135 @@ def test_recompose_from_scan_then_patch_only_selected_block(tmp_path, monkeypatc
     assert prompts[0] == prompts[1] and "@@B2 paragraph" in prompts[2]
     assert "Right" in prompts[3] and "Wrong" not in prompts[3]
     assert res.page_telemetry[0].visual_verified
-    assert not res.page_telemetry[0].compiled_via_fallback
+    assert res.page_telemetry[0].compiled_via_ir
     plan = json.loads((run / "plan-p0001.json").read_text())
     assert [b["text"] for b in plan["blocks"]] == ["First", "Right"]
     assert (run / "book_theme.typ").read_text() == theme
+
+
+def test_withheld_inputs_rejected_before_calibration(tmp_path, monkeypatch):
+    from bookrecon.harness import hierarchical_vlm as engine
+
+    program, template = _minimal_program_and_template()
+    monkeypatch.setattr(engine, "vlm_is_configured", lambda cfg: True)
+    monkeypatch.setattr(engine, "mitex_available", lambda: False)
+    monkeypatch.setattr(engine, "mark_watermark_artifact_lines", lambda *a: pytest.fail("calibration started"))
+    for page in [1, 2]:
+        with pytest.raises(ValueError, match="Excluded pages require"):
+            engine.run_hierarchical_vlm_harness(
+                program, template, {2: np.full((690, 444), 250, np.uint8)}, tmp_path,
+                vlm_config=engine.VLMConfig(), calibration_excluded=[page],
+            )
+
+
+@pytest.mark.parametrize("outcome", ["empty_response", "http_401"])
+def test_required_page_inference_failure_never_compiles_ocr(tmp_path, monkeypatch, outcome):
+    import json
+
+    from bookrecon.harness import hierarchical_vlm as engine
+    from bookrecon.harness.theme_cache import publish_theme, theme_directory
+
+    program, tmpl = _minimal_program_and_template()
+    program.content["pages"][0]["lines"] = [
+        {"text": "This OCR line is evidence only", "source_bbox_bp": [60, 50, 190, 62]},
+    ]
+    cfg = engine.VLMConfig(model="synthetic")
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    spec = BookHierarchySpec()
+    (seed / "hierarchy_spec.json").write_text(spec.model_dump_json())
+    (seed / "font_palette.json").write_text(engine.InferredFontPalette().model_dump_json())
+    (seed / "template.json").write_text(tmpl.model_dump_json())
+    theme = compile_book_theme_typst(spec, build_typst_palette(tmpl), tmpl, program, use_mitex=False)
+    (seed / "book_theme.typ").write_text(theme)
+    cache = tmp_path / "cache"
+    folder = theme_directory(cache, program.source_sha256, cfg.model, False, excluded=[1])
+    publish_theme(seed, folder, program.source_sha256)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected compilation or target calibration")
+
+    for name in ("compile_book_typst", "extract_book_header_master_assets", "cluster_book_heading_tiers",
+                 "_measure_indent_quote_line_grid", "infer_book_font_palette_mllm", "_detect_book_language",
+                 "_infer_book_printed_parities", "discover_book_visual_styles"):
+        monkeypatch.setattr(engine, name, forbidden)
+    monkeypatch.setattr(engine, "vlm_is_configured", lambda cfg: True)
+    monkeypatch.setattr(engine, "mitex_available", lambda: False)
+    monkeypatch.setattr(engine, "run_doclayout_bp", lambda *a, **k: [])
+    monkeypatch.setattr(engine, "classify_page_lines_onnx", lambda *a, **k: {})
+    monkeypatch.setattr(engine, "discover_multiscript_catalog", lambda: None)
+    monkeypatch.setattr(engine, "_merge_inferred_fonts_into_palette", lambda base, *args: base)
+    calls = []
+
+    def reply(prompt, images, *args, diagnostics, **kwargs):
+        assert images
+        calls.append(prompt)
+        diagnostics["outcome"] = outcome
+
+    monkeypatch.setattr(engine, "call_mllm_vision", reply)
+    run = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="http_401" if outcome == "http_401" else "empty_reply"):
+        engine.run_hierarchical_vlm_harness(
+            program, tmpl, {1: np.full((690, 444), 255, dtype=np.uint8)}, run,
+            vlm_config=cfg, max_rounds=3, book_spec_cache=cache, calibration_excluded=[1],
+            frozen_manifest=engine.file_hash(folder / "manifest.json"),
+        )
+    assert len(calls) == (1 if outcome == "http_401" else 3)
+    events = [json.loads(row) for row in (run / "trace.jsonl").read_text().splitlines()]
+    assert not any(row["stage"] == "page_verified" for row in events)
+    if outcome == "empty_response":
+        failures = json.loads((run / "evaluation/failures.json").read_text())
+        assert failures["by_category"] == {"empty_response": 1}
+        assert [r["round"] for r in events if r["stage"] == "fresh_composition"] == [2, 3]
+    assert not list(run.rglob("*.pdf"))
+
+
+def test_compare_all_spills_and_revoke_stale_approval(tmp_path):
+    import pypdfium2
+    import typst
+
+    from bookrecon.harness import hierarchical_vlm as engine
+
+    pdf = typst.compile(b"first\n#pagebreak()\nsecond\n#pagebreak()\nthird")
+    with pypdfium2.PdfDocument(pdf) as doc:
+        renders = engine._render_pdf_range(doc, 0, 3, 72)
+    files = engine._write_comparisons(tmp_path, 7, renders[0], renders)
+    assert [Path(f).name for f in files] == [
+        "compare-p0007.png", "compare-p0007-spill01.png", "compare-p0007-spill02.png",
+    ]
+    assert all(cv2.imread(f) is not None for f in files)
+    digest = engine._render_digest(renders)
+    tel = engine.RelationalPageTelemetry(page_number=7, visual_verified=True, verified_render_sha256=digest)
+    engine._check_assembled_render(tel, digest)
+    assert tel.visual_verified
+    engine._check_assembled_render(tel, engine._render_digest([renders[0], renders[2], renders[1]]))
+    assert not tel.visual_verified and tel.visual_verify_blocker == "assembled_render_changed"
+
+
+@pytest.mark.parametrize("reply", ["{}", '{"unknown": 1}', '{"header": {}}'])
+def test_empty_hierarchy_cannot_be_filled_in_by_schema_defaults(tmp_path, monkeypatch, reply):
+    from bookrecon.harness import hierarchical_vlm as engine
+
+    program, template = _minimal_program_and_template()
+    monkeypatch.setattr(engine, "vlm_is_configured", lambda cfg: True)
+    monkeypatch.setattr(engine, "call_mllm_vision", lambda *a, **kw: reply)
+    with pytest.raises(RuntimeError, match="Invalid VLM book hierarchy"):
+        engine.infer_book_hierarchy_spec(
+            program, {1: np.full((690, 444), 245, np.uint8)}, template,
+            engine.InferredFontPalette(), engine.VLMConfig(), tmp_path / "trace.jsonl",
+        )
+
+
+@pytest.mark.parametrize("flag", [
+    {"figure_recall": 0.75}, {"image_xobjects": 1}, {"char_overlap_collisions": 1},
+    {"num_token_recall": 0.96}, {"missing_tables": 1}, {"missing_blockquote": True},
+    {"fragment_issues": ["missing:T1"]}, {"unverified_figures": ["F1"]},
+])
+def test_no_defects_cannot_override_structural_blockers(flag):
+    from bookrecon.harness import hierarchical_vlm as engine
+
+    tel = engine.RelationalPageTelemetry(
+        page_number=1, compiled=True, compiled_via_ir=True, cjk_recall=1, bigram_recall=1,
+    )
+    assert not engine._visual_blockers(tel, {}, "strict-vector")
+    assert engine._visual_blockers(tel.model_copy(update=flag), {}, "strict-vector")

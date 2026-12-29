@@ -198,7 +198,6 @@ def test_fresh_composition_for_missing_majority_requires_both_signals():
     assert not _needs_fresh_composition(tel.model_copy(update={"cjk_recall": 0.8}), refs)
     assert not _needs_fresh_composition(tel.model_copy(update={"missing_lines": []}), refs)
     assert not _needs_fresh_composition(telemetry(is_blank_page=True), [])
-    assert _needs_fresh_composition(telemetry(compiled_via_fallback=True), [])
 
 
 def test_mixed_namespaces_cannot_consume_missing_assets():

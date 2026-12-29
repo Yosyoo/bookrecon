@@ -94,7 +94,7 @@ def test_heldout_orchestration(pdf, tmp_path, monkeypatch, defect):
         pages = kw["decode_pages"]
         phases.append(pages)
         target = pages == [4, 6]
-        assert kw["measure_excluded"] == [4, 6] and kw["engine"] == "hierarchy"
+        assert kw["measure_excluded"] == [4, 6]
         assert kw["frozen_manifest"] == ("version" if target else None)
         if defect != "no_reply":
             vlm_client.call_mllm_vision("test", [np.ones((20, 20), dtype=np.uint8)], cfg)

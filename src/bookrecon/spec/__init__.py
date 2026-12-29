@@ -27,7 +27,6 @@ from .template import (
     QuoteTemplate,
     SmallBodyTemplate,
     infer_book_template_from_program,
-    query_mllm_book_template,
 )
 
 __all__ = [
@@ -53,7 +52,6 @@ __all__ = [
     "invert_book_spec",
     "leading_rules_for_size",
     "probe_exemplar_period_style",
-    "query_mllm_book_template",
     "render_whole_book_exemplars",
     "scan_whole_book_census",
 ]

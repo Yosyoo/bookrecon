@@ -1,16 +1,6 @@
-# Paddle OCR 运行说明
+# 识别实验档案
 
-新书默认用本地 PP-OCRv6 识别校正后的整页。RapidOCR 和 ONNX Runtime 执行 Paddle 的检测与识别权重，返回物理行框、文字候选和置信度。配置了本地 PaddleOCR-VL-1.6 后，再对匹配的行内公式及强调词组裁剪复读。图表、照片和漏识别的文字可能落在行框外，这些区域以源图裁剪保留待复核。当前本地流程尚未验证整页公式结构、表格结构和多栏阅读顺序。
-
-从项目根目录运行以下命令。仅识别时无需远端凭据。全流程中的视觉反馈单独读取 VLM 配置。
-
-```bash
-uv sync --locked --extra local-vl
-uv run --locked --extra local-vl bookrecon ocr 'data/books/高等数学·上册 第七版 (同济大学数学系).pdf' --pages 20 --config configs/probe.yaml --output results/runs/math20
-uv run --locked bookrecon render results/runs/math20/recognized.book.json --output results/runs/math20/render
-```
-
-`ocr` 也接受由 `prepare` 生成且尚未识别的页面描述。`probe` 和 `run` 共用相同的识别步骤。省略配置文件时只运行本地 PP-OCRv6；仓库中的探针和批量配置另启用本地 VL。需要 Paddle 官方托管解析服务时，可显式设置 `ocr.provider: paddle` 并配置服务令牌。已移除 DeepSeek OCR 联网客户端和独立探针，旧的 `hybrid` 配置会在加载时被拒绝。[运行配置](../configs/probe.yaml)
+以下为历史样本及接口记录。当前 OCR 仅提供测量与核对证据。
 
 ## 两张真实扫描页的离线验证
 
@@ -22,31 +12,6 @@ uv run --locked bookrecon render results/runs/math20/recognized.book.json --outp
 | 当兵第 12 页 | 33 | 本页未触发局部 VL 复读。部分行位置超限，2 行试排越界。[试排 PDF](../results/ocr/paddle-local/social/render/reconstructed.pdf) · [对照报告](../results/ocr/paddle-local/social/render/report/index.html) |
 
 这两份 PDF 直接排印识别候选，整页评估均为 `failed`。行数是识别输出条数。缺少逐字人工真值，尚未测得 OCR 准确率。
-
-## 本地 VL 与自研排版器的正式入口
-
-从 2026-11-18 起，运行时可以在已有单行识别和排版之间加入本机 PaddleOCR-VL-1.6。适用对象是有中文正文和行内数学的扫描页，以及已经从像素中找到波浪强调线的文字行。模型只读取校正图中的裁剪。字符框和波浪线的量测使用本地 RapidOCR 与原图。
-
-对于一条尚待确认、当前由单个文本片段组成的行，程序执行以下检查。
-
-1. 版面行和图像 OCR 行的重合面积必须超过两个框中较大面积的 65%，并且能双向唯一对应。
-2. VL 读取整行并给出行内公式。程序利用相邻的中文原文，同时在现有转写和 OCR 字符框中寻找唯一的替换区间，保留该区间以外的文字、断行和位置。
-3. 根据找到的字符框从原图另取公式裁剪，让同一模型以公式模式再读一次。两种读数一致且公式能用行内的实际字体成功试排，才生成数学片段并记录来源。内容状态仍是候选。截断、位置歧义、符号分歧和公式试排失败均保留原文，原因写入逐行证据。
-4. 对已有结构化片段的候选行，可对照 VL 强调标记与原图波浪线，再由词组排版步骤验证两端位置和字底净距。确认过的行、已被裁剪取代的文字不参与公式替换。当前自动替换要求公式两侧都有可匹配的汉字，跨行公式、纯公式行及行首行末缺少锚点的公式仍依赖原有识别或复核。
-
-### 运行方式
-
-已有 BookSpec 和本机模型时，可以在项目根目录运行下面的命令。该命令离线执行，输入描述保持原版本，修改后的内容另存为 `candidate.book.json`。其中 `before` 表示采用新内容后、调整词组位置前的排版。
-
-```bash
-uv run --locked --extra local-vl bookrecon phrase-fit \
-  results/layout/phrase-study/heldout-40/diagnostic.book.json \
-  --vl-model models/PaddleOCR-VL-1.6 --output results/ocr/local-vl-route/math40
-```
-
-从扫描 PDF 新识别时，在现有配置的 `ocr` 下添加 `local_vl_model: models/PaddleOCR-VL-1.6`。普通 `run` 和 `probe` 会在原 OCR 解析后、初次排版前执行公式核验。配置中的原 OCR 服务和视觉反馈服务仍按各自方式运行。仅复用已有观测的 `run --spec` 会沿用给定内容，需要重新核验未确认行时使用上面的 `phrase-fit`。自动波浪线试排及最终 PDF 位置验收由 `phrase-fit` 提供。
-
-`vl-evidence/page-NNNN.json` 记录原值、行读数、局部裁剪范围、公式读数、是否写入候选及复核原因。`vl-cache` 按实际像素、提示、模型文件和推理版本缓存。`observations.json` 保存波浪线与最终 PDF 的量测。对公式的两次读取来自同一模型，仍可能出现相同识别错误。
 
 ### 真实页面验证
 

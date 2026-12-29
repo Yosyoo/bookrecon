@@ -55,3 +55,37 @@ def normalize_math_dialect(body: str) -> str:
     elif _GREEK.fullmatch(body) and len(body) >= 4:
         body = "\\" + body
     return re.sub(r"(?<=\S)\s+in\s+(?=\S)", r" \\in ", body)
+
+
+_TAGGED_DISPLAY = re.compile(
+    r"#eq-tag\(\s*tag:\s*\[([\w.() +−–-]+)\]\s*\)\s*\[\s*#mitex\(\s*`([^`]+)`\s*\)\s*\]"
+)
+_DELIMITED = re.compile(
+    r"`[^`]*`"
+    r"|(?<!\\)\\\((?P<inline>[^`\n]+?)(?<!\\)\\\)"
+    r"|(?<!\\)\\\[(?P<display>[^`]+?)(?<!\\)\\\]"
+    r"|(?<![\\$])\$(?!\$)(?P<dollar>[^$`\n#]*?)(?<!\\)\$(?!\$)"
+)
+
+
+def display_latex(value: str) -> str:
+    """Turn a complete, single tagged display into the equation slot representation."""
+    match = _TAGGED_DISPLAY.fullmatch(value.strip())
+    if match and match[1].strip() and r"\tag" not in match[2]:
+        return raw_latex(match[2]) + r"\tag{" + match[1].strip() + "}"
+    return raw_latex(value)
+
+
+def normalize_formula_spans(value: str) -> str:
+    """Recognize LaTeX commands before Typst can interpret backslashes as escapes."""
+    def convert(m: re.Match) -> str:
+        for key in ("inline", "display"):
+            if m[key] is not None:
+                return math_call(m[key], display=key == "display")
+        body = m["dollar"]
+        if not body or not re.search(r"\\[A-Za-z]+", body):
+            return m[0]
+        return math_call(body, display=body[0].isspace() and body[-1].isspace())
+
+    text = _DELIMITED.sub(convert, value)
+    return MATH_CALL.sub(lambda m: math_call(m[2], display=m[1] == "mitex"), text)

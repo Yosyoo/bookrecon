@@ -56,7 +56,7 @@
 
 ## 四、两本真实扫描书端到端示范交付（严格隔离开发/测试页）
 
-两书均由 `run_v2_book_pipeline`（`bookrecon v2-run`）全自动运行 S0→S9：
+两书均由 `run_v2_book_pipeline`（历史接口）全自动运行 S0→S9：
 
 | 真实书 | 全书 S2 覆盖（旧 → 新） | 反演规格（S3） | 字体决策（S4） | 成品 PDF 独立重开核验（S5+S6） | S7+S9 闭环 |
 |---|---|---|---|---|---|
@@ -67,14 +67,7 @@
 
 ## 五、复现命令与已知边界
 
-```bash
-# 复现 BRB v0 真值构建与 P0/P1 评测
-.venv/bin/python -m bookrecon.cli bench --output results/runs/brb-v0 --pages 10
-# 复现 P5 A1-A6 全量消融矩阵
-.venv/bin/python -m bookrecon.cli bench-ablation results/runs/brb-v0 --pages 4
-# 对任意扫描书一键执行 S0->S9 全流程
-.venv/bin/python -m bookrecon.cli v2-run 'data/books/当兵_华北根据地农民如何走向战场.pdf' --pages 18,50 --output results/runs/social-demo
-```
+当前入口见[运行指南](USAGE.md)。
 
 **当前边界（论文中应如实声明）**：
 1. BRB v0 当前为 6 本高保真合成打印-扫描基准，后续论文投稿前建议补充 10–20 页物理激光打印再扫描的实物测试集与 2AFC 人类盲测；

@@ -78,9 +78,9 @@ def test_figure_verify_success_and_bbox(tmp_path: Path) -> None:
         "page_telemetry": [tel.model_dump()],
     }
     qa = assess_report(report)
-    assert qa["state"] == "done"
+    assert qa["state"] == "review"
     assert qa["diagnostic"] == {}
-    assert qa["review"] == {}
+    assert "分项未通过或缺证据" in str(qa["review"])
 
 
 def test_figure_verify_commented_and_disabled_branch(tmp_path: Path) -> None:
@@ -415,6 +415,6 @@ def test_figure_verify_no_false_positive_and_legacy_report(tmp_path: Path) -> No
         ],
     }
     qa = assess_report(legacy_report)
-    assert qa["state"] == "done"
+    assert qa["state"] == "review"
     assert qa["diagnostic"] == {}
-    assert qa["review"] == {}
+    assert "分项未通过或缺证据" in str(qa["review"])

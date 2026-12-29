@@ -246,7 +246,9 @@ def test_v18_harness_no_defects_retains_geometry_trigger_and_skips_redundant_qa(
 
     def _mock_vlm(prompt: str, images: list, cfg, **kwargs) -> str:
         nonlocal qa_calls
-        if "Book Typographic Architect" in prompt or "GLOBAL STYLE CALIBRATION" in prompt:
+        if "Book Typographic Architect" in prompt:
+            return '{"header":{"present":true}}'
+        if "GLOBAL STYLE CALIBRATION" in prompt:
             return "{}"
         if "Round 2" in prompt or "Round 3" in prompt or "DEFECTS" in prompt:
             qa_calls += 1

@@ -297,16 +297,18 @@ def plan_protocol(*, edits: bool, use_mitex: bool) -> str:
     )
     math = " equation = raw display LaTeX without delimiters. Never put Typst math syntax inside LaTeX." if use_mitex else ""
     return (
-        f"{mode} Do not fence the reply. Markers use lowercase roles. Body follows on subsequent lines. "
+        f"{mode} Do not fence the reply. Markers use lowercase roles. Body follows on subsequent lines. Never align text with padding spaces. "
         "For printed source code, use a dedicated @@code block (preserving exact indentation; special characters are escaped automatically). "
         "Keep screenshots as figure references. "
         "Never typeset commentary about the scan. If no printable content exists, "
         "use a single @@blank block (or a single rich block containing only #box[]) to preserve the empty page. "
         "For title/copyright/cover pages with vertically anchored publication groups, you may use @@anchored-top, @@anchored-upper, @@anchored-center, @@anchored-lower, and @@anchored-bottom. "
         "If correcting a fabricated description on an empty page, replace its body with #box[]. "
-        "Roles paragraph, heading, table, rich contain constrained Typst markup. "
+        "Roles paragraph, heading, table, rich contain constrained Typst markup. Use rich for theme containers. Never use a macro name or arguments as a marker. "
         "Use exercise for compact problem or answer groups. Use columns for two or three parallel items "
         "separated by a line containing only ||. Keep each column complete, including headings, notes and lists. "
+        "Within columns, place each assigned asset on its own line as {{figure F<id>}} among the prose. "
+        "Every @@ marker ends the entire grid. Never nest @@ markers or repeat an asset. "
         "Choose columns even for unequal widths; the compiler measures tracks. Never mix adjacent OCR streams. "
         "Use kv for borderless multi-column key-value or metadata rows (each line `Key :: Value`, or `Col1 || Col2`, "
         "or `K1 :: V1 || K2 :: V2`) instead of fabricating bordered tables. "
@@ -319,6 +321,8 @@ def plan_protocol(*, edits: bool, use_mitex: bool) -> str:
         "On headerless/footerless standalone pages (frontmatter, title, copyright, colophon, backmatter), "
         "declare @@page-type and bind distinct text groups with R<id>; never write manual coordinates or vertical #v(...) spacing. "
         "row groups horizontally adjacent figures, figure places a standalone figure, both with empty bodies. "
+        "A figure record requires a listed asset ID. For unbound blocks check the scan and restore an "
+        "asset reference if applicable. Keep text-only captions as paragraphs. "
         "Group lines belonging to one title in one heading call to avoid repeated spacing. "
         "Use every listed asset exactly once, including small symbols. Neighbour snippets are spatial hints only. "
         "Check the scan for ownership. For a figure beside text, use side-left or side-right "
@@ -351,6 +355,14 @@ def omission_evidence_prompt(bands: list[dict]) -> str:
     )
 
 
+def truncated_plan_prompt() -> str:
+    return (
+        "The last answer reached the token limit. Return compact complete blocks. "
+        "Use T references for verified prose. Never pad with spaces, repeated symbols or empty lines. "
+        "Use theme alignment for side text, titles and credits. Preserve every visible region."
+    )
+
+
 def incomplete_plan_retry_prompt() -> str:
     return (
         "\nMost source text was absent. Compose the complete page again from the scan. "
@@ -368,7 +380,7 @@ _FAILURE_GUIDANCE: dict[str, str] = {
     "format_or_role": (
         "Previous attempt was rejected for invalid protocol syntax or block role. "
         "Emit raw marker lines starting with `@@<role>` (no outer fence, no raw `#image`/`#block-figure`/`#text-region` calls), "
-        "use only allowed lowercase roles (`header`, `footer`, `paragraph`, `heading`, `equation`, `exercise`, `columns`, `kv`, `row`, `figure`, `side-left`, `side-right`, `wrap-left`, `wrap-right`, `table`, `rich`), "
+        "use only allowed lowercase roles (`header`, `footer`, `margin-left`, `margin-right`, `paragraph`, `heading`, `equation`, `exercise`, `columns`, `kv`, `row`, `figure`, `side-left`, `side-right`, `wrap-left`, `wrap-right`, `table`, `rich`), "
         "and ensure `columns`/`kv`/`figure`/`row` bodies follow protocol."
     ),
     "invalid_reference": (
@@ -404,6 +416,10 @@ def format_plan_failure_feedback(failure: Any | None) -> str:
     stage = str(data.get("stage") or "")
     rnd = data.get("round")
     guidance = _FAILURE_GUIDANCE.get(cat, "Previous attempt was rejected; follow the block marker protocol strictly.")
+    if code in {"incomplete_columns", "invalid_column_figure"}:
+        guidance = ("A parallel track was empty or malformed. Keep two or three nonempty tracks in one columns "
+                    "block. Separate them with || on its own line. Place {{figure F<id>}} alone inside a track. "
+                    "Do not start a new @@ block until the last track is complete.")
     parts = [
         f"PREVIOUS ATTEMPT REJECTED (round={rnd}, stage={stage}, category={cat}, code={code}):",
         f"  - Action: {guidance}",
@@ -816,29 +832,46 @@ def source_fragment_prompt(fragments, issues: list[str] | None = None) -> str:
     requested = {fid for item in issues or [] for fid in item.split(":")[1].split(",")}
     rows = []
     for f in sorted(fragments, key=lambda f: (f.region, f.box[1], f.box[0])):
-        x, y, right, bottom = f.box
-        if issues is None:
-            adjacent = any(
-                (g.box[2] <= x or g.box[0] >= right) and min(bottom, g.box[3]) > max(y, g.box[1])
-                for g in fragments
-            )
-            if not adjacent and f.role == "text":
-                continue
-        elif f.id not in requested:
+        x, y, right, _bottom = f.box
+        if issues is not None and f.id not in requested:
             continue
         name = f.id if f.confidence >= 0.90 else "uncertain"
-        rows.append(f"{name} {f.role} x={x:.0f}..{right:.0f} y={y:.0f} {json.dumps(f.text, ensure_ascii=False)}")
+        rows.append(f"{name} {f.role} group={f.region} x={x:.0f}..{right:.0f} y={y:.0f} {json.dumps(f.text, ensure_ascii=False)}")
     if not rows:
         return ""
     return (
         "\nIndependent OCR fragments from the same scan. Verify text, grouping and reading order visually. "
-        "Do not count merged rows twice. In prose only, optionally enclose space-separated T IDs in double "
-        "braces on a line of their own to join verified fragments into continuous editable text. Use each once. "
+        "Group numbers indicate detected boxes, not reading order or R IDs. Prefer verified prose references: "
+        "write {{T<id> T<id> ...}} on a line by itself with actual IDs in reading order for each paragraph. "
+        "Use each ID once. Do not repeat the text of those fragments or merged OCR rows. "
         "Transcribe corrections and math directly. Never use T IDs on marker lines.\n"
         + "\n".join(rows)
     )
 
 
 
+def final_review_prompt(page_number: int) -> str:
+    return (
+        f"Review assembled PDF page {page_number}. Each panel repeats the original scan on the left. "
+        "The right sides show all output pages in order. Check omissions, duplicates, reading order, "
+        "line breaks, alignment, type, mathematical notation, illustrations, tables, headers and notes. "
+        "Check for clipping, overlap and overflow. Reply exactly NO DEFECTS only when faithful. "
+        "Otherwise briefly describe the visible defects. Do not propose edits."
+    )
+
+
 def vision_probe_prompt() -> str:
     return "Read the digits from the image. Return only those digits in their original order."
+
+
+def margin_strip_prompt(strips: dict) -> str:
+    if not strips:
+        return ""
+    return (
+        "\nIsolated margin evidence (OCR may omit characters). Inspect the scan. "
+        "For upright vertical running matter, use the indicated block ONCE, no refs. "
+        "Put all its groups on one plain line separated by || in top-to-bottom order. "
+        "Keep horizontal digits together. Do not repeat in header, footer or prose. "
+        "If unrelated to a vertical strip, choose the correct semantic role instead.\n"
+        + "\n".join(f"@@margin-{side} possible groups: {strip.hints}" for side, strip in strips.items())
+    )

@@ -34,7 +34,7 @@ def test_studio_import_and_preview(book):
 def test_studio_cli_arguments(book):
     job = {"name": "demo.pdf", "mode": "hierarchy", "first": 1, "last": 1, "dpi": 144, "rounds": 3}
     args = server.command(job, server.RUNS, True)
-    assert args[args.index("--engine") + 1] == "hierarchy"
+    assert "run" in args and "--engine" not in args
     assert "--spec-cache" in args
     with pytest.raises(ValueError):
         server.command(job, server.RUNS, False)
@@ -62,7 +62,9 @@ def test_studio_history(book):
     jobs.save({"id": "sample", "state": "done"})
     (folder / "book.pdf").write_bytes(book)
     (folder / "other.pdf").write_bytes(book)
-    assert list(server.Jobs().snapshot()[0]["files"]) == ["book.pdf"]
+    job = server.Jobs().snapshot()[0]
+    assert job["files"] == {}
+    assert job["state"] == "diagnostic"
 
 
 def test_model_settings_preserve_original_credentials_without_exposing_them(tmp_path, monkeypatch):
@@ -190,23 +192,58 @@ def test_historical_fallback_is_diagnostic_even_when_pdf_exists(book):
     )
     entry = server.Jobs().snapshot()[0]
     assert entry["state"] == "diagnostic"
-    assert entry["files"]["book.pdf"] == "诊断稿 PDF"
+    assert "book.pdf" not in entry["files"]
     assert "2" in entry["quality"]["diagnostic"]
 
 
-def test_results_expose_only_page_panels_and_label_baselines(tmp_path):
+def test_unaccepted_results_expose_only_page_panels(tmp_path):
     folder = tmp_path / "hierarchy_typst"
     folder.mkdir()
-    for name in ("compare-p0007.png", "compare-pother.png", "page-1.png"):
+    for name in ("compare-p0007.png", "compare-p0007-spill01.png", "compare-pother.png", "page-1.png"):
         (folder / name).touch()
     (tmp_path / "book.pdf").touch()
     (folder / "compare-p0008.png").symlink_to(tmp_path / "book.pdf")
     job = {"mode": "hierarchy", "state": "review"}
     assert server.result_files(job, tmp_path) == {
-        "book.pdf": "待复核 PDF",
         "compare-p0007.png": "第 7 页对照",
+        "compare-p0007-spill01.png": "第 7 页对照 · 续页 1",
     }
     job.update(mode="facsimile", state="done")
-    assert server.result_files(job, tmp_path) == {"book.pdf": "历史对照 PDF"}
+    assert server.result_files(job, tmp_path) == {}
     job.update(state="running")
     assert server.result_files(job, tmp_path) == {}
+
+
+def test_publication_requires_a_matching_accepted_pdf(book, tmp_path):
+    import json
+
+    from bookrecon.quality import DIMENSIONS
+    from bookrecon.util import file_hash
+
+    folder = tmp_path / "hierarchy_typst"
+    folder.mkdir()
+    dims = {key: {"status": "pass"} for key in DIMENSIONS}
+    dims.update(overall_passed=True, page_number=1)
+    (folder / "hierarchy_report.json").write_text(json.dumps({
+        "pages": 1, "page_telemetry": [{
+            "page_number": 1, "output_page_start": 1, "page_count": 1, "compiled": True,
+            "verification_dimensions": dims, "visual_verified": True,
+        }],
+    }))
+    (tmp_path / "verification.json").write_text(json.dumps({
+        "page_dimensions": {"1": dims}, "overall_passed": True,
+    }))
+    pdf = tmp_path / "book.pdf"
+    pdf.write_bytes(book)
+    (tmp_path / "book.typ").touch()
+    (tmp_path / "summary.json").write_text(json.dumps({
+        "status": "accepted", "vision_probe": {"vision_verified": True},
+        "deliverables": {"book_pdf": str(pdf), "book_pdf_sha256": file_hash(pdf)},
+    }))
+    job = {"state": "done", "mode": "hierarchy", "pages": "1-1"}
+    server.classify(job, tmp_path)
+    assert {"book.pdf", "book.typ"} <= server.result_files(job, tmp_path).keys()
+    pdf.write_bytes(book + b"%changed")
+    server.classify(job, tmp_path)
+    assert "book.pdf" not in server.result_files(job, tmp_path)
+    assert job["state"] == "diagnostic"

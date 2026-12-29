@@ -24,24 +24,18 @@ def test_vlm_credential_check_uses_env(monkeypatch):
     cfg = ReconstructionConfig.model_validate(
         {
             "vlm": {"base_url": "https://test.invalid", "model": "deepseek-flash"},
-            "ocr": {"provider": "paddle", "token_env": "TEST_OCR_KEY"},
         }
     )
     monkeypatch.delenv("BOOKRECON_VLM_API_KEY", raising=False)
-    monkeypatch.delenv("TEST_OCR_KEY", raising=False)
-    assert cfg.missing_credentials() == ["BOOKRECON_VLM_API_KEY", "TEST_OCR_KEY"]
-    assert cfg.missing_credentials(include_ocr=False) == ["BOOKRECON_VLM_API_KEY"]
+    assert cfg.missing_credentials() == ["BOOKRECON_VLM_API_KEY"]
     monkeypatch.setenv("BOOKRECON_VLM_API_KEY", "test-value")
-    monkeypatch.setenv("TEST_OCR_KEY", "test-value")
     assert cfg.missing_credentials() == []
 
 
-def test_default_ocr_needs_no_provider_token_and_rejects_retired_route():
-    config = ReconstructionConfig()
-    assert config.ocr.provider == "paddle_local"
-    assert config.missing_credentials(include_vlm=False) == []
+@pytest.mark.parametrize("obsolete", [{"renderer_backend": "native"}, {"visual_feedback": False}])
+def test_retired_pipeline_settings_are_rejected(obsolete):
     with pytest.raises(ValidationError):
-        ReconstructionConfig.model_validate({"ocr": {"provider": "hybrid"}})
+        ReconstructionConfig.model_validate(obsolete)
 
 
 def test_env_store_persistence_and_precedence(tmp_path, monkeypatch):
@@ -78,7 +72,7 @@ def test_env_store_persistence_and_precedence(tmp_path, monkeypatch):
     cfg = ReconstructionConfig.load()
     assert cfg.vlm.base_url == "https://api.example.test/v1"
     assert cfg.vlm.model == "vision-model"
-    assert cfg.missing_credentials(include_ocr=False) == []
+    assert cfg.missing_credentials() == []
 
     # Explicit shell env overrides persisted .env values.
     monkeypatch.setenv("BOOKRECON_VLM_MODEL", "shell-override-model")
@@ -173,3 +167,62 @@ def test_vision_check_uses_image_and_reports_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(vlm_client, "urlopen", reply)
     response = CliRunner().invoke(app, ["vision-check"])
     assert response.exit_code == 0 and json.loads(response.output)["vision_verified"]
+
+
+def test_run_rejects_retired_engine_and_refuses_diagnostic_pdf(tmp_path, monkeypatch):
+    from bookrecon import v2_pipeline
+
+    pdf = tmp_path / "source.pdf"
+    pdf.touch()
+    runner = CliRunner()
+    for command in (["v2-run", str(pdf)], ["run", str(pdf), "--engine", "facsimile"]):
+        assert runner.invoke(app, command).exit_code == 2
+    for name in ("BOOKRECON_VLM_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    result = runner.invoke(app, ["run", str(pdf)])
+    assert result.exit_code == 2 and "bookrecon auth" in result.output
+    monkeypatch.setenv("BOOKRECON_VLM_API_KEY", "synthetic")
+    monkeypatch.setenv("BOOKRECON_VLM_BASE_URL", "https://example.test")
+    monkeypatch.setenv("BOOKRECON_VLM_MODEL", "synthetic")
+    monkeypatch.setattr(v2_pipeline, "run_v2_book_pipeline", lambda *a, **kw: {
+        "deliverables": {"book_pdf": None}, "diagnostic_pdf": "candidate.pdf",
+    })
+    result = runner.invoke(app, ["run", str(pdf)])
+    assert result.exit_code == 2 and "未通过质量验收" in result.output
+
+
+@pytest.mark.parametrize("status,accepted,code", [
+    ("completed", False, 2), ("completed", True, 0), ("failed", True, 2),
+])
+def test_heldout_cli_requires_completion_and_acceptance(tmp_path, monkeypatch, status, accepted, code):
+    from bookrecon import heldout
+
+    pdf = tmp_path / "source.pdf"
+    pdf.touch()
+    monkeypatch.setattr(heldout, "run_heldout", lambda *a: {"status": status, "accepted": accepted})
+    result = CliRunner().invoke(app, [
+        "heldout", str(pdf), "--calibration", "1", "--targets", "2", "--output", str(tmp_path),
+    ])
+    assert result.exit_code == code
+
+
+def test_eval_real_pdf_requires_complete_page_pairing(tmp_path):
+    import typst
+
+    pdf = tmp_path / "source.pdf"
+    single = b"#set page(width: 120pt, height: 180pt)\nAlpha"
+    pdf.write_bytes(typst.compile(single))
+    output = tmp_path / "audit.json"
+    cmd = ["eval", str(pdf), str(pdf), "--pages", "1", "--output", str(output)]
+    result = CliRunner().invoke(app, cmd)
+    assert result.exit_code == 0, result.exception
+    report = json.loads(output.read_text())
+    assert report["pages_evaluated"] == 1 and report["total_chars_extracted"] == 5
+    assert report["mean_strict_ink_iou_300"] == 1.0
+    assert report["image_xobjects"] == 0
+    spill = tmp_path / "spill.pdf"
+    spill.write_bytes(typst.compile(single + b"\n#pagebreak()\nBeta"))
+    cmd[2] = str(spill)
+    assert CliRunner().invoke(app, cmd).exit_code == 2
+    cmd[4] = "1,3"
+    assert CliRunner().invoke(app, cmd).exit_code == 2

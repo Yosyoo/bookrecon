@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import itertools
-import math
 import re
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError, ValidationInfo, field_validator
 
-from ..formula_markup import MATH_CALL, math_call, raw_latex
-from ..typst_engine.literals import escape_plain_segment
+from ..formula_markup import MATH_CALL, display_latex, normalize_formula_spans, raw_latex
 from .text_regions import TextRegion
 
 PlanErrorCategory = Literal[
@@ -83,7 +80,11 @@ def classify_plan_error(
     msg = str(exc or "")
     cat: PlanErrorCategory = "format_or_role"
     code = "malformed_plan"
-    if "Unknown figure reference" in msg:
+    if "Expected complete parallel columns" in msg or "ColumnsNode expects" in msg:
+        code = "incomplete_columns"
+    elif "Malformed column figure" in msg:
+        code = "invalid_column_figure"
+    elif "Unknown figure reference" in msg:
         cat, code = "invalid_reference", "unknown_figure_ref"
     elif "Unknown region reference" in msg:
         cat, code = "invalid_reference", "unknown_region_ref"
@@ -91,7 +92,9 @@ def classify_plan_error(
         cat, code = "invalid_reference", "invalid_region_ref_arity"
     elif "Invalid region unbind directive" in msg:
         cat, code = "invalid_reference", "invalid_unbind_directive"
-    elif "Repeated figure" in msg:
+    elif "empty_figure_refs" in msg:
+        cat, code = "invalid_reference", "missing_figure_id"
+    elif "Repeated figure" in msg or "duplicate_figure_ref" in msg:
         cat, code = "duplicate_slot_or_figure", "repeated_figure_ref"
     elif "Duplicate page slot" in msg:
         cat, code = "duplicate_slot_or_figure", "duplicate_header_or_footer"
@@ -181,13 +184,6 @@ _REGION_BINDABLE_ROLES = frozenset(
         "anchored-bottom",
     }
 )
-_ANCHOR_ROLE_TO_ZONE: dict[str, str] = {
-    "anchored-top": "top",
-    "anchored-upper": "upper_center",
-    "anchored-center": "center",
-    "anchored-lower": "lower_center",
-    "anchored-bottom": "bottom",
-}
 
 
 def _alpha_depths(path: Path, bands: int = 8) -> tuple[list[float], list[float]]:
@@ -215,11 +211,6 @@ class Figure(BaseModel):
     box: tuple[float, float, float, float]
     caption: str
 
-    @property
-    def args(self) -> str:
-        width = self.box[2] - self.box[0]
-        caption = f", caption: [{escape_plain_segment(self.caption)}]" if self.caption else ""
-        return f'fig: "{self.path}", width: {width:.2f}pt{caption}'
 
 
 def figure_catalog(page: dict, assets: Path) -> dict[str, Figure]:
@@ -240,6 +231,8 @@ def figure_catalog(page: dict, assets: Path) -> dict[str, Figure]:
 
 class Block(BaseModel):
     role: Literal[
+        "margin-left",
+        "margin-right",
         "header",
         "footer",
         "paragraph",
@@ -266,6 +259,7 @@ class Block(BaseModel):
     ]
     refs: list[str] = Field(default_factory=list)
     source_ids: list[str] = Field(default_factory=list)
+    unresolved_asset: bool = False
     text: str = ""
 
     @field_validator("text")
@@ -273,13 +267,13 @@ class Block(BaseModel):
     def _normalize_equation(cls, value: str, info: ValidationInfo) -> str:
         role = info.data.get("role")
         if role == "equation":
-            return raw_latex(value)
+            return display_latex(value)
         if role in {"code", "blank", "figure", "row"}:
             return value
-        return MATH_CALL.sub(lambda m: math_call(m[2], display=m[1] == "mitex"), value)
+        return normalize_formula_spans(value)
 
     def formulas(self) -> list[tuple[bool, str]]:
-        """Read logical formula slots without invoking the legacy page compiler."""
+        """Read logical formula slots from the editable plan."""
         if self.role == "equation":
             return [(True, raw_latex(self.text))]
         if self.role in {"code", "blank", "figure", "row"}:
@@ -300,100 +294,18 @@ class Block(BaseModel):
             raise ValueError(f"Unknown region reference: {rid}")
         return rid
 
-    def compile(
-        self,
-        figures: dict[str, Figure],
-        regions: dict[str, TextRegion] | None = None,
-    ) -> str:
-        if self.role in {"row", "figure", "side-left", "side-right", "wrap-left", "wrap-right"}:
-            if not self.refs or any(ref not in figures for ref in self.refs):
-                raise ValueError("Unknown figure reference")
-            group = [figures[ref] for ref in self.refs]
-            if self.role == "row":
-                if len(group) < 2 or self.text:
-                    raise ValueError("Invalid figure row")
-                # The model selects the group. Physical x determines order within this row.
-                ordered = sorted(group, key=lambda f: f.box[0])
-                items = ", ".join(f"({fig.args})" for fig in ordered)
-                widths = [f.box[2] - f.box[0] for f in ordered]
-                heights = [f.box[3] - f.box[1] for f in ordered]
-                gaps = [b.box[0] - a.box[2] for a, b in itertools.pairwise(ordered)]
-                same_row_geom = (
-                    all(math.isfinite(w) and w > 0.0 for w in widths)
-                    and all(math.isfinite(h) and h > 0.0 for h in heights)
-                    and min(f.box[3] for f in ordered) > max(f.box[1] for f in ordered)
-                    and all(math.isfinite(g) and g >= 0.0 for g in gaps)
-                )
-                if same_row_geom:
-                    cols_arg = ", ".join(f"{w:.2f}pt" for w in widths)
-                    gaps_arg = ", ".join(f"{g:.2f}pt" for g in gaps)
-                    return f"#figure-row(items: ({items},), widths: ({cols_arg},), gaps: ({gaps_arg},))"
-                return f"#figure-row(items: ({items},))"
-            if len(group) != 1:
-                raise ValueError("Expected one figure")
-            if self.role == "figure":
-                if self.text:
-                    raise ValueError("Unexpected figure text")
-                return f"#block-figure({group[0].args})"
-            side = self.role.split("-")[-1]
-            if "{{figure}}" in self.text:
-                raise ValueError("Compound side figure requires the hierarchy IR compiler")
-            return f"#side-figure(side: {side}, {group[0].args})[{self.text}]"
-        # Validate optional region reference on bindable text blocks; reject refs elsewhere.
-        self.region_ref(regions)
-        if self.role == "blank":
-            return "#blank-page()"
-        if not self.text:
-            raise ValueError("Invalid text block")
-        if self.role == "code":
-            literal = "".join(f"\\u{{{ord(ch):x}}}" for ch in self.text)
-            return f'#code-block("{literal}")'
-        if self.role in _ANCHOR_ROLE_TO_ZONE:
-            zone = _ANCHOR_ROLE_TO_ZONE[self.role]
-            return f'#anchored-zone(zone: "{zone}")[\n{self.text}\n]'
-        if self.role in {"header", "footer"}:
-            return f"#{self.role}-slot[{self.text}]"
-        if self.role == "exercise":
-            return f"#exercise-block[{self.text}]"
-        if self.role == "columns":
-            cells = [c.strip() for c in re.split(r"(?m)^\|\|[ \t]*$", self.text)]
-            if len(cells) not in (2, 3) or not all(cells):
-                raise ValueError("Expected two or three parallel items")
-            return ("#two-col" if len(cells) == 2 else "#three-col") + "".join(
-                f"[{c}]" for c in cells
-            )
-        if self.role == "kv":
-            rows: list[list[str]] = []
-            has_kv_pairs = False
-            for raw_line in self.text.splitlines():
-                line = raw_line.strip()
-                if not line:
-                    continue
-                row_cells: list[str] = []
-                for seg in line.split("||"):
-                    seg_s = seg.strip()
-                    if "::" in seg_s:
-                        has_kv_pairs = True
-                        k, v = seg_s.split("::", 1)
-                        row_cells.extend([k.strip(), v.strip()])
-                    else:
-                        row_cells.append(seg_s)
-                if len(row_cells) < 2:
-                    raise ValueError("Expected key-value or multi-column rows")
-                rows.append(row_cells)
-            if not rows:
-                raise ValueError("Empty kv block")
-            n_cols = max(len(r) for r in rows)
-            flat = [f"[{cell}]" for r in rows for cell in (r + [""] * (n_cols - len(r)))]
-            paired_arg = ", paired: true" if (has_kv_pairs and n_cols % 2 == 0) else ""
-            return f"#kv-grid(cols: {n_cols}{paired_arg}, ({', '.join(flat)},))"
-        if self.role == "equation":
-            return math_call(self.text, display=True)
-        return self.text
-
 
 _PAGE_TYPE = re.compile(r"^@@page-type[ \t]+([a-z-]+)[ \t]*\n?", re.MULTILINE)
-_MARK = re.compile(r"^@@(?:(B\d+) )?([a-z-]+)((?: (?:[FR]\d+|unbind))*)[ \t]*$", re.MULTILINE)
+# Some model responses put an entire theme call on the marker line. Accept
+# only the documented containers and boolean arguments, never arbitrary code.
+_CONTAINER = frozenset({
+    "example-block", "theorem-inline", "theorem-box", "quote-box", "blockquote", "indent-quote",
+})
+_MARK = re.compile(
+    r"^@@(?:(B\d+) )?([a-z-]+)((?: (?:[FR]\d+|unbind))*)"
+    r"((?:\([ \t]*(?:(?:top-rule|bottom-rule):[ \t]*(?:true|false),?[ \t]*){0,2}\))?\[)?[ \t]*$",
+    re.MULTILINE,
+)
 
 
 def _extract_page_type(raw: str) -> tuple[PageType | None, str]:
@@ -416,6 +328,20 @@ def _records(raw: str, *, allow_delete: bool = False):
     for i, m in enumerate(marks):
         end = marks[i + 1].start() if i + 1 < len(marks) else None
         body = text[m.end() : end].strip()
+        role = m[2]
+        if m[4] and (role not in _CONTAINER or (m[4].startswith("(") and role != "example-block")):
+            raise ValueError("Malformed block marker")
+        if role in _CONTAINER:
+            if not body or (m[4] and not body.endswith("]")):
+                raise ValueError("Malformed block marker")
+            body = f"#{role}{m[4]}{body[:-1].rstrip()}]" if m[4] else f"#{role}[{body}]"
+            role = "rich"
+        if m[2] == "columns":
+            # An explicit group terminator is valid only at the end of this record.
+            body = re.sub(r"\n@@[ \t]*\Z", "", body).rstrip()
+        if m[2] in {"paragraph", "rich"}:
+            # A leader is a complete line box. An extra break adds a blank baseline.
+            body = re.sub(r"(?m)^([ \t]*#leader-row\([^\n]*\]\[[^\n]*\])[ \t]*\\[ \t]*$", r"\1", body)
         if m[2] != "code" and re.search("^@@", body, re.MULTILINE):
             raise ValueError("Malformed block marker")
         if allow_delete and m[2] == "delete":
@@ -423,7 +349,7 @@ def _records(raw: str, *, allow_delete: bool = False):
                 raise ValueError("Delete directive must have no refs or body")
             yield m[1], None
             continue
-        yield m[1], Block(role=m[2], refs=m[3].split(), text=body)
+        yield m[1], Block(role=role, refs=m[3].split(), text=body)
 
 
 class PagePlan(BaseModel):
@@ -454,78 +380,31 @@ class PagePlan(BaseModel):
         )
 
     def compile(self) -> str:
-        fig_refs = [
-            ref
-            for b in self.blocks
-            if b.role in {"row", "figure", "side-left", "side-right", "wrap-left", "wrap-right"}
-            for ref in b.refs
-        ]
-        if len(fig_refs) != len(set(fig_refs)):
-            raise ValueError("Repeated figure")
-        if any(sum(b.role == role for b in self.blocks) > 1 for role in ("header", "footer")):
-            raise ValueError("Duplicate page slot")
-        if all(b.role in ("header", "footer") for b in self.blocks):
-            raise ValueError("Missing page content")
-        parts: list[str] = []
-        active_region: str | None = None
-        region_buf: list[str] = []
+        """Use the same IR compiler for syntax checks and production composition."""
+        from ..ir import page_plan_to_ir
+        from ..typst_engine.ir_compiler import compile_page_ir
 
-        def _flush_region() -> None:
-            nonlocal active_region, region_buf
-            if active_region is not None and region_buf:
-                reg = self.regions[active_region]
-                joined = "\n\n".join(region_buf)
-                parts.append(f"#text-region({reg.typst_args()})[\n{joined}\n]")
-            active_region = None
-            region_buf = []
-
-        for block in self.blocks:
-            if block.role != "code" and re.search(
-                r"#(?:image|block-figure|side-figure|figure-row|header-slot|footer-slot|text-region)\s*[(\[]",
-                block.text,
-            ):
-                raise ValueError("Use structural references")
-            rid = block.region_ref(self.regions)
-            compiled = block.compile(self.figures, self.regions)
-            if rid is not None:
-                if rid == active_region:
-                    region_buf.append(compiled)
-                else:
-                    _flush_region()
-                    active_region = rid
-                    region_buf = [compiled]
-            else:
-                _flush_region()
-                parts.append(compiled)
-        _flush_region()
-        non_slot_blocks = [b for b in self.blocks if b.role not in ("header", "footer")]
-        if non_slot_blocks and all(b.role in _ANCHOR_ROLE_TO_ZONE for b in non_slot_blocks):
-            slot_parts = [p for p in parts if p.startswith(("#header-slot", "#footer-slot"))]
-            zone_parts = [p for p in parts if not p.startswith(("#header-slot", "#footer-slot"))]
-            spaced: list[str] = []
-            for idx, zp in enumerate(zone_parts):
-                if idx > 0:
-                    spaced.append("#v(1fr)")
-                spaced.append(zp)
-            parts = slot_parts + ["#anchored-page[\n" + "\n\n".join(spaced) + "\n]"]
-        # A leader row is already a full-width block. A trailing hard break
-        # creates an empty baseline, including across adjacent plan blocks.
-        return re.sub(
-            r"(?m)^([ \t]*#leader-row\([^\n]*\]\[[^\n]*\])[ \t]*\\[ \t]*$",
-            r"\1",
-            "\n\n".join(parts),
-        )
+        return compile_page_ir(page_plan_to_ir(self), figures=self.figures, regions=self.regions)
 
     def separate_figure_text(self) -> PagePlan:
         """An asset-only node cannot carry prose. Keep it editable without assuming ownership."""
         blocks = []
         for block in self.blocks:
-            if block.role in {"row", "figure"} and block.text.strip():
+            if block.role == "figure" and not block.refs and block.text.strip():
+                marker = re.fullmatch(r"\{\{figure (F[1-9]\d*)\}\}", block.text.strip())
+                if marker:
+                    blocks.append(block.model_copy(update={"refs": [marker[1]], "text": ""}))
+                elif "{{figure" not in block.text:
+                    blocks.append(Block(role="paragraph", text=block.text, source_ids=block.source_ids,
+                                        unresolved_asset=True))
+                else:
+                    raise ValueError("Malformed column figure")
+            elif block.role in {"row", "figure"} and block.text.strip():
                 blocks.append(block.model_copy(update={"text": ""}))
                 blocks.append(Block(role="paragraph", text=block.text))
             else:
                 blocks.append(block)
-        return self.model_copy(update={"blocks": blocks}) if len(blocks) != len(self.blocks) else self
+        return self.model_copy(update={"blocks": blocks}) if blocks != self.blocks else self
 
     def with_recovered_figures(self, roots) -> PagePlan:
         """Expose injected assets to numbered VLM edits while retaining page slots."""
@@ -545,6 +424,9 @@ class PagePlan(BaseModel):
             *(b for b in self.blocks if b.role == "header"), *body,
             *(b for b in self.blocks if b.role == "footer"),
         ]})
+
+    def unbound_assets(self) -> list[str]:
+        return [f"B{i}" for i, b in enumerate(self.blocks, 1) if b.unresolved_asset]
 
     def numbered(self) -> str:
         lines: list[str] = []
@@ -752,7 +634,9 @@ def recover_plan_references(plan: PagePlan) -> tuple[PagePlan, list[str]]:
         if b.role in {"row", "figure", "side-left", "side-right", "wrap-left", "wrap-right"}
         for ref in b.refs if ref.startswith("F")
     }
-    reserved = raw_fig_refs & avail_fig_set
+    nested = {ref for b in plan.blocks if b.role == "columns"
+              for ref in re.findall(r"(?m)^[ \t]*\{\{figure (F[1-9]\d*)\}\}[ \t]*$", b.text)}
+    reserved = (raw_fig_refs | nested) & avail_fig_set
     unknown = raw_fig_refs - avail_fig_set
     unused = avail_fig_set - reserved
     remap_table: dict[str, str] = {}
@@ -761,7 +645,7 @@ def recover_plan_references(plan: PagePlan) -> tuple[PagePlan, list[str]]:
         notes.append(f"remapped_figure_ids:{remap_table}")
     recover_as_group = bool(unknown and not reserved and len(unknown) == len(avail_figs) > 1)
 
-    used_figs: set[str] = set()
+    used_figs: set[str] = nested & avail_fig_set
     seen_slots: set[str] = set()
     repaired_blocks: list[Block] = []
 

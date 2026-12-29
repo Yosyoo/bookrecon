@@ -1,29 +1,14 @@
-"""Declarative book-wide typesetting template schema and MLLM + metrology inference.
-
-Separates:
-  - Qualitative publisher template structure (header rule style, folio style/position, footnote style,
-    heading style, wavy-underline/bold-leadin conventions) -> inferred by MLLM when configured,
-    with a deterministic geometric fallback when offline.
-  - Quantitative physical measurements (trim size, odd/even margins, font files, exact point sizes,
-    discrete line leading, headsep, footskip) -> supplied by S2/S3/S4 subpixel metrology.
-
-Crucially, EVERY geometric parameter here is book-global (zero per-page scanner-bed drift!).
-"""
+"""Measured book-wide geometry and style hints for the visual design stage."""
 
 from __future__ import annotations
 
-import base64
-import json
-import os
 import re
 from pathlib import Path
-from typing import Any, Literal
-from urllib.request import Request, urlopen
+from typing import Literal
 
 import numpy as np
 from pydantic import BaseModel, Field
 
-from ..config import VLMConfig
 from ..glyphs.retrieve import (
     CandidateFont,
     _find_default_heiti_font,
@@ -108,10 +93,10 @@ class SmallBodyTemplate(BaseModel):
 
 
 class BookTemplate(BaseModel):
-    """Complete book-wide declarative LaTeX master specification (zero per-page coordinates)."""
+    """Physical template supplied to the hierarchy harness."""
 
     schema_version: str = "2.0"
-    template_source: Literal["mllm+metrology", "hierarchy+metrology", "geometry+metrology"] = (
+    template_source: Literal["hierarchy+metrology", "geometry+metrology"] = (
         "geometry+metrology"
     )
     book_genre: Literal["monograph_humanities", "stem_textbook", "general"] = "general"
@@ -157,84 +142,6 @@ class BookTemplate(BaseModel):
     footnote: FootnoteTemplate = Field(default_factory=FootnoteTemplate)
     quote: QuoteTemplate = Field(default_factory=QuoteTemplate)
     small_body: SmallBodyTemplate = Field(default_factory=SmallBodyTemplate)
-    mllm_notes: str = ""
-
-
-_MLLM_TEMPLATE_PROMPT = """\
-You are a senior book typography and typesetting expert.
-Inspect the provided scanned book page image(s) and identify the book's GLOBAL publisher layout template.
-Do NOT output per-page pixel coordinates. Output ONLY a single valid JSON object with these exact keys:
-{
-  "book_genre": "<concise genre label>",
-  "header_style": "flanking_rules" | "full_underline" | "double_underline" | "box_frame" | "plain" | "none",
-  "header_alignment": "center" | "outer" | "inner" | "split",
-  "header_font_role": "heiti" | "songti" | "kaiti" | "fangsong",
-  "folio_position": "bottom_outer" | "bottom_inner" | "bottom_center" | "in_header" | "none",
-  "folio_format": "plain" | "zero_padded_3" | "dotted" | "dashed" | "bracketed",
-  "footnote_enabled": true | false,
-  "footnote_style": "circled" | "numeric",
-  "heading_style": "left_heiti" | "center_heiti" | "left_songti_bold" | "center_songti_bold",
-  "inline_emphasis_style": "none" | "uwave" | "underline" | "bold",
-  "inline_leadin_bold": true | false,
-  "notes": "brief 1-sentence justification"
-}
-Rules:
-- "flanking_rules": short horizontal rules flanking left & right of header text on the same line.
-- "full_underline": a full-width horizontal rule underneath the running header.
-- "zero_padded_3": zero-padded page numbers; "dotted" / "dashed" / "bracketed": decorated folios.
-- "inline_emphasis_style": "uwave" if key terms have wavy underlines underneath them.
-- "inline_leadin_bold": true if inline block-lead labels are visually set in bold or contrasting heading font.
-Return ONLY valid JSON without markdown fences.
-"""
-
-
-def query_mllm_book_template(
-    image_paths: list[str | Path],
-    vlm_config: VLMConfig,
-) -> dict[str, Any] | None:
-    """Query an OpenAI-compatible Multimodal LLM to classify a book's qualitative layout template."""
-    api_key = os.environ.get(vlm_config.api_key_env, "")
-    if not vlm_config.base_url or not vlm_config.model or not api_key:
-        return None
-    valid_imgs = [Path(p) for p in image_paths if Path(p).is_file()][:3]
-    if not valid_imgs:
-        return None
-
-    content: list[dict[str, Any]] = [{"type": "text", "text": _MLLM_TEMPLATE_PROMPT}]
-    for img_p in valid_imgs:
-        b64 = base64.b64encode(img_p.read_bytes()).decode("ascii")
-        mime = "image/jpeg" if img_p.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
-        content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
-
-    payload: dict[str, Any] = {
-        "model": vlm_config.model,
-        "messages": [{"role": "user", "content": content}],
-        "temperature": 0.0,
-        "max_tokens": min(1024, vlm_config.max_tokens),
-    }
-    if vlm_config.thinking_mode:
-        payload["thinking"] = {"type": vlm_config.thinking_mode}
-    url = vlm_config.base_url.rstrip("/")
-    if not url.endswith("/chat/completions"):
-        url = f"{url}/chat/completions"
-    req = Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
-    try:
-        with urlopen(req, timeout=getattr(vlm_config, "timeout", 120)) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        raw = str(data["choices"][0]["message"]["content"]).strip()
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.DOTALL).strip()
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else None
-    except (OSError, ValueError, KeyError, IndexError):
-        return None
 
 
 def infer_book_template_from_program(
@@ -242,11 +149,9 @@ def infer_book_template_from_program(
     cjk_font: CandidateFont,
     *,
     hierarchy: BookHierarchy | None = None,
-    vlm_config: VLMConfig | None = None,
-    sample_page_images: list[str | Path] | None = None,
     printed_parity_flip: bool = False,
 ) -> BookTemplate:
-    """Fuse book-wide S2/S3/S4 subpixel metrology with MLLM (or geometric) qualitative template analysis.
+    """Derive a provisional physical template from S2/S3/S4 metrology.
 
     All returned page geometry parameters are BOOK-WIDE CONSTANTS (median-locked across all pages),
     eliminating per-page scanner-bed translation drift.
@@ -468,43 +373,6 @@ def infer_book_template_from_program(
     heading_style: Literal["left_heiti", "center_heiti", "left_songti_bold"] = "left_heiti"
     hdr_font_role: Literal["heiti", "songti"] = "heiti"
     fn_style: Literal["circled", "numeric"] = "circled"
-    source_tag: Literal["mllm+metrology", "geometry+metrology"] = "geometry+metrology"
-    mllm_notes = ""
-
-    # Optional MLLM-assisted qualitative template override (zero hardcoding for unseen book designs!)
-    if vlm_config is not None and sample_page_images:
-        mllm_res = query_mllm_book_template(sample_page_images, vlm_config)
-        if mllm_res is not None:
-            source_tag = "mllm+metrology"
-            if mllm_res.get("book_genre") in {"monograph_humanities", "stem_textbook", "general"}:
-                book_genre = mllm_res["book_genre"]
-            if mllm_res.get("header_style") in {"flanking_rules", "full_underline", "plain", "none"}:
-                hdr_style = mllm_res["header_style"]
-            if mllm_res.get("header_alignment") in {"center", "outer", "inner"}:
-                hdr_align = mllm_res["header_alignment"]
-            if mllm_res.get("header_font_role") in {"heiti", "songti"}:
-                hdr_font_role = mllm_res["header_font_role"]
-            if mllm_res.get("folio_position") in {
-                "bottom_outer",
-                "bottom_inner",
-                "bottom_center",
-                "in_header",
-                "none",
-            }:
-                fol_pos = mllm_res["folio_position"]
-            if mllm_res.get("folio_format") in {"plain", "zero_padded_3", "dotted"}:
-                fol_fmt = mllm_res["folio_format"]
-            if isinstance(mllm_res.get("footnote_enabled"), bool):
-                fn_enabled = mllm_res["footnote_enabled"]
-            if mllm_res.get("footnote_style") in {"circled", "numeric"}:
-                fn_style = mllm_res["footnote_style"]
-            if mllm_res.get("heading_style") in {"left_heiti", "center_heiti", "left_songti_bold"}:
-                heading_style = mllm_res["heading_style"]
-            if mllm_res.get("inline_emphasis_style") in {"none", "uwave", "underline"}:
-                emph_style = mllm_res["inline_emphasis_style"]
-            if isinstance(mllm_res.get("inline_leadin_bold"), bool):
-                has_leadin = mllm_res["inline_leadin_bold"]
-            mllm_notes = str(mllm_res.get("notes", ""))
 
     heiti = _find_default_heiti_font()
     latin_path, latin_idx = _find_default_latin_font()
@@ -540,8 +408,6 @@ def infer_book_template_from_program(
 
     heading_levels: dict[str, HeadingLevelTemplate] = {}
     if hierarchy is not None:
-        if source_tag == "geometry+metrology":
-            source_tag = "hierarchy+metrology"
         if "header" in hierarchy.levels:
             hl = hierarchy.levels["header"]
             hdr_size = hl.size.size_pt
@@ -606,7 +472,7 @@ def infer_book_template_from_program(
             hdg_size = heading_levels["subsection_heading"].size_pt
 
     return BookTemplate(
-        template_source=source_tag,
+        template_source="hierarchy+metrology" if hierarchy is not None else "geometry+metrology",
         book_genre=book_genre,
         trim_width_bp=trim_w,
         trim_height_bp=trim_h,
@@ -663,5 +529,4 @@ def infer_book_template_from_program(
         ),
         quote=quote_tmpl,
         small_body=small_body_tmpl,
-        mllm_notes=mllm_notes,
     )

@@ -211,7 +211,7 @@ def build_page_verification_dimensions(
         if pitch is not None and abs(float(pitch)) >= 0.8:
             g_blockers.append(f"pitch_delta:{pitch:+.2f}pt")
     geom_status: DimensionStatus = (
-        "pass" if (is_blank and not g_blockers) else ("fail" if g_blockers else ("unknown" if not cp else "pass"))
+        "pass" if (is_blank and not g_blockers) else ("fail" if g_blockers else ("unknown" if g_unknown else "pass"))
     )
     geometry_v = DimensionVerdict(
         status=geom_status,
@@ -324,7 +324,10 @@ def build_page_verification_dimensions(
     v_unknown: list[str] = []
     vis_ok = bool(d.get("visual_verified"))
     vis_blk = str(d.get("visual_verify_blocker") or "")
-    if vis_ok and current_render_sha256 and verified_render_sha256 and current_render_sha256 != verified_render_sha256:
+    if vis_ok and not (current_render_sha256 and verified_render_sha256):
+        vis_ok = False
+        v_unknown.append("unbound_visual_approval")
+    elif vis_ok and current_render_sha256 != verified_render_sha256:
         vis_ok = False
         v_blockers.append("stale_visual_approval_sha_mismatch")
     if not vis_ok:
@@ -353,7 +356,7 @@ def build_page_verification_dimensions(
         "graphics": graphics_v,
         "visual": visual_v,
     }
-    unmet = [k for k, v in dim_map.items() if v.status != "pass"]
+    unmet = [k for k, v in dim_map.items() if v.status != "pass" or v.blockers or v.unknown]
     return PageVerificationDimensions(
         page_number=pnum,
         semantic_role=sem_role,

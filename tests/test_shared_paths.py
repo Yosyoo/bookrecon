@@ -1,11 +1,11 @@
-"""Synthetic checks for shared compilation and retained comparison interfaces."""
+"""Synthetic checks for shared compilation and independent imports."""
 
 from types import SimpleNamespace
 
 import pytest
 
 from bookrecon.harness import hierarchical_vlm as harness
-from bookrecon.harness.page_plan import Block, PagePlan, classify_plan_error
+from bookrecon.harness.page_plan import PagePlan, classify_plan_error
 from bookrecon.ir import page_plan_to_ir
 from bookrecon.typst_engine.ir_compiler import compile_page_ir
 
@@ -21,7 +21,7 @@ def test_equation_has_one_representation(body, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("Evidence and formula edits must not recompile a legacy block")
 
-    monkeypatch.setattr(Block, "compile", forbidden)
+    monkeypatch.setattr(PagePlan, "compile", forbidden)
     assert plan.evidence()["formulas"] == [{"id": "B1.M1", "display": True, "latex": "a+b"}]
     assert plan.patch("@@B1.M1 latex\nx").evidence()["formulas"][0]["latex"] == "x"
 
@@ -43,50 +43,9 @@ def test_literal_listing_cannot_be_patched_as_math():
         plan.patch("@@B1.M1 latex\nb")
 
 
-def test_shared_functions_keep_offline_import_paths():
-    from bookrecon import pdf_inspection, punctuation
-    from bookrecon.facsimile import native_renderer, stylesheet
-
-    assert native_renderer.count_pdf_image_xobjects is pdf_inspection.count_pdf_image_xobjects
-    assert stylesheet.normalize_text_period_style is punctuation.normalize_text_period_style
-    assert stylesheet.infer_book_period_style is punctuation.infer_book_period_style
-
-
-def test_legacy_fit_keeps_scale_and_restores_original_if_no_fit(monkeypatch, tmp_path):
-    attempts = []
-    state = dict.fromkeys(("pw", "ph", "m_l", "m_r", "m_top", "m_bot", "hdr_asc", "ftr_desc"), 10)
-    state.update(is_odd=True, pnum=1, p_work=tmp_path)
-
-    def setup(*args, **kwargs):
-        assert kwargs["text_scale"] == kwargs["fig_scale"] == 1.0
-        attempts.append(kwargs["micro_scale"])
-        return "trial"
-
-    def compile_doc(source, *args, **kwargs):
-        return SimpleNamespace(page_count=2, source=source)
-
-    monkeypatch.setattr(harness, "_page_setup_block", setup)
-    monkeypatch.setattr(harness, "compile_book_typst", compile_doc)
-    chosen, result = harness._fit_legacy_overflow(
-        state,
-        SimpleNamespace(page_count=2),
-        "original",
-        allow_micro_fit=True,
-        hdr_c="",
-        ftr_c="",
-        cur_theme_typ="",
-        clean_body="",
-        full_doc="baseline",
-        palette=None,
-        ppi=72,
-        trace_file=tmp_path / "trace.jsonl",
-    )
-    assert attempts == [0.97, 0.94, 0.91, 0.88]
-    assert chosen == "original" and result.source == "baseline"
-
 
 @pytest.mark.parametrize("first", ["bench.layout", "ir", "v2_pipeline", "typst_engine.ir_compiler"])
-def test_direct_imports_do_not_preload_offline_engine(first):
+def test_direct_imports_are_cycle_free(first):
     import subprocess
     import sys
 
@@ -95,9 +54,9 @@ def test_direct_imports_do_not_preload_offline_engine(first):
             sys.executable,
             "-c",
             (
-                f"import sys, bookrecon.{first}\n"
+                f"import bookrecon.{first}\n"
                 "from bookrecon.harness import run_hierarchical_vlm_harness\n"
-                "assert 'bookrecon.facsimile' not in sys.modules"
+                "assert callable(run_hierarchical_vlm_harness)"
             ),
         ],
         check=True,
@@ -116,11 +75,25 @@ def test_assembly_requires_a_selected_candidate_and_stable_pagination(tmp_path, 
         harness._assemble_selected_pages([state], "", None, tmp_path, 72)
 
 
-def test_plain_escaping_is_shared_across_tables_and_fallback():
+def test_table_cells_escape_plain_text():
     from bookrecon.harness.table_builder import _escape_typst_cell_text
     from bookrecon.typst_engine.literals import escape_plain_segment
 
     plain = r"#x[1] $y$ \*"
     expected = r"\#x\[1\] \$y\$ \\\*"
     assert escape_plain_segment(plain) == _escape_typst_cell_text(plain) == expected
-    assert harness._build_fallback_page_body({"ref_lines": [plain]}, False).strip() == f"#noindent[{expected}]"
+
+
+def test_theme_containers_are_markup_with_stable_patch_ids():
+    plan = PagePlan.compose(
+        "@@paragraph\nText\n@@example-block(bottom-rule: true)[\nNew\n]\n@@theorem-inline R3\nResult", {}
+    )
+    assert [b.role for b in plan.blocks] == ["paragraph", "rich", "rich"]
+    assert plan.blocks[1].text == "#example-block(bottom-rule: true)[New]"
+    assert plan.blocks[2].refs == ["R3"] and plan.blocks[2].text == "#theorem-inline[Result]"
+    assert plan.patch("@@B2 example-block[\nChanged\n]").blocks[1].text == "#example-block[Changed]"
+    quoted = plan.patch("@@B3 blockquote R3\n#noindent[Words]")
+    assert quoted.blocks[2].text == "#blockquote[#noindent[Words]]"
+    for raw in ["@@unknown[\ntext]", "@@example-block[\ntext", "@@example-block(code: true)[\ntext]"]:
+        with pytest.raises(ValueError):
+            PagePlan.compose(raw, {})

@@ -1,4 +1,4 @@
-"""BookRecon CLI: scanned book layout inversion, global-hierarchy VLM & v12 offline facsimile."""
+"""BookRecon CLI: scanned book layout inversion, whole-book VLM and Typst."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from .config import DEFAULT_RUN_DIR, ReconstructionConfig
 
 app = typer.Typer(
     no_args_is_help=True,
+    pretty_exceptions_show_locals=False,
     help="BookRecon: scanned book layout inversion, global-hierarchy Typst reconstruction & strict 300-DPI evaluation.",
 )
 ConfigOption = Annotated[Path | None, typer.Option("--config", "-c", help="YAML config path")]
@@ -237,47 +238,6 @@ def cmd_decode(
     )
 
 
-def _run_pipeline_impl(
-    pdf: Path,
-    output: Path,
-    pages: str,
-    exclude: str,
-    atlas_pages: int,
-    reconstruct_font: bool,
-    engine: str,
-    rounds: int,
-    config: Path | None,
-    dpi: int,
-    spec_cache: Path | None = None,
-    frozen_manifest: str | None = None,
-    figure_policy: str = "strict-vector",
-) -> None:
-    from .util import parse_pages
-    from .v2_pipeline import run_v2_book_pipeline
-    from .vlm_client import vlm_is_configured
-
-    cfg = _load_config(config)
-    vlm_cfg = cfg.vlm if vlm_is_configured(cfg.vlm) else None
-    dec_pages = parse_pages(pages) if pages.strip() else None
-    excl = parse_pages(exclude) if exclude.strip() else []
-    summary = run_v2_book_pipeline(
-        pdf,
-        output,
-        measure_excluded=excl,
-        atlas_max_pages=atlas_pages,
-        decode_pages=dec_pages,
-        refine_max_rounds=rounds,
-        force_reconstruct_font=reconstruct_font,
-        vlm_config=vlm_cfg,
-        engine=engine,
-        dpi=dpi,
-        book_spec_cache=spec_cache,
-        frozen_manifest=frozen_manifest,
-        figure_policy=figure_policy,
-    )
-    emit(summary)
-
-
 @app.command("census")
 def cmd_census(
     pdf: Annotated[Path, typer.Argument(exists=True)],
@@ -349,14 +309,7 @@ def cmd_run(
     exclude: str = "",
     atlas_pages: int = 8,
     reconstruct_font: bool = False,
-    engine: Annotated[
-        str,
-        typer.Option(
-            "--engine",
-            help="Reconstruction engine: hierarchy (default), hierarchy_v16 (legacy VLM), or facsimile (offline baseline)",
-        ),
-    ] = "hierarchy",
-    rounds: int = 3,
+    rounds: Annotated[int, typer.Option(min=1)] = 3,
     config: ConfigOption = None,
     dpi: int = 144,
     spec_cache: Annotated[
@@ -375,47 +328,34 @@ def cmd_run(
         ),
     ] = "strict-vector",
 ) -> None:
-    """[全流程重建] 全书版式普查 + 物理测绘与字库检索 + 全书层级约束 VLM 重建（默认），支持历史对照引擎。"""
-    _run_pipeline_impl(
+    """[全流程重建] 全书版式普查、物理测绘、字库检索与多模态模型重建。"""
+    from .util import parse_pages
+    from .v2_pipeline import run_v2_book_pipeline
+
+    cfg = _load_config(config)
+    if cfg.missing_credentials():
+        typer.echo("重建失败，请用 bookrecon auth 配置多模态模型或指定 --config。", err=True)
+        raise typer.Exit(2)
+    dec_pages = parse_pages(pages) if pages.strip() else None
+    excl = parse_pages(exclude) if exclude.strip() else []
+    summary = run_v2_book_pipeline(
         pdf,
         output,
-        pages,
-        exclude,
-        atlas_pages,
-        reconstruct_font,
-        engine,
-        rounds,
-        config,
-        dpi,
-        spec_cache=spec_cache,
+        measure_excluded=excl,
+        atlas_max_pages=atlas_pages,
+        decode_pages=dec_pages,
+        refine_max_rounds=rounds,
+        force_reconstruct_font=reconstruct_font,
+        vlm_config=cfg.vlm,
+        dpi=dpi,
+        book_spec_cache=spec_cache,
         frozen_manifest=frozen_manifest,
         figure_policy=figure_policy,
     )
-
-
-@app.command("v2-run", hidden=True)
-def cmd_v2_run_alias(
-    pdf: Annotated[Path, typer.Argument(exists=True)],
-    output: Path = DEFAULT_RUN_DIR / "v2-book",
-    pages: str = "",
-    exclude: str = "",
-    atlas_pages: int = 8,
-    reconstruct_font: bool = False,
-    engine: Annotated[
-        str,
-        typer.Option(
-            "--engine",
-            help="Reconstruction engine: hierarchy (default), hierarchy_v16 (legacy VLM), or facsimile (offline baseline)",
-        ),
-    ] = "hierarchy",
-    rounds: int = 3,
-    config: ConfigOption = None,
-    dpi: int = 144,
-) -> None:
-    """Backward-compatible alias for `bookrecon run`."""
-    _run_pipeline_impl(
-        pdf, output, pages, exclude, atlas_pages, reconstruct_font, engine, rounds, config, dpi
-    )
+    emit(summary)
+    if summary.get("status") != "accepted" or not summary["deliverables"].get("book_pdf"):
+        typer.echo("重建失败，未通过质量验收。请查看 quality.json 和逐页诊断。", err=True)
+        raise typer.Exit(2)
 
 
 @app.command("layout-audit")
@@ -443,8 +383,6 @@ def cmd_eval(
     scan_pdf: Annotated[Path, typer.Argument(exists=True)],
     rebuilt_pdf: Annotated[Path, typer.Argument(exists=True)],
     pages: Annotated[str, typer.Option("--pages", "-p", help="Source PDF page numbers, e.g. '30,85,225'")],
-    stylesheet: Path | None = None,
-    native_json: Path | None = None,
     ppi: float = 300.0,
     output: Path | None = None,
 ) -> None:
@@ -453,25 +391,15 @@ def cmd_eval(
     from .measure import iter_native_pages
     from .util import parse_pages, write_json
 
-    pnums = parse_pages(pages)
-    needed = set(pnums)
-    scans: dict[int, object] = {}
-    for pnum, g, _pw, _ph in iter_native_pages(scan_pdf, page_numbers=pnums):
-        if pnum in needed:
-            scans[pnum] = g
-            if len(scans) == len(needed):
-                break
-    report = evaluate_l4_strict(
-        rebuilt_pdf,
-        scans,  # type: ignore[arg-type]
-        pnums,
-        stylesheet_path=stylesheet,
-        native_json_path=native_json,
-        ppi=ppi,
-    )
+    try:
+        pnums = parse_pages(pages)
+        scans = {n: gray for n, gray, _, _ in iter_native_pages(scan_pdf, page_numbers=pnums)}
+        report = evaluate_l4_strict(scans, pnums, rebuilt_pdf, ppi=ppi).to_dict()
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     if output is not None:
-        write_json(output, report.model_dump())
-    emit(report.model_dump())
+        write_json(output, report)
+    emit(report)
 
 
 @app.command("discover")
@@ -601,7 +529,7 @@ def cmd_heldout(
     except (FileExistsError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from None
     emit(result)
-    if result["status"] != "completed":
+    if result["status"] != "completed" or result.get("accepted") is not True:
         raise typer.Exit(2)
 
 

@@ -35,6 +35,7 @@ with a principled 3-stage publishing architecture:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -48,6 +49,7 @@ from typing import Any, Literal
 import cv2
 import numpy as np
 import pdfplumber
+import pypdfium2 as pdfium
 from pydantic import BaseModel, Field, ValidationError
 from pypdf import PdfReader
 
@@ -106,6 +108,7 @@ from ..glyphs.role_font_matcher import (
     verify_pdf_embedded_fonts,
 )
 from ..ir import PageIR, page_plan_to_ir
+from ..ir.marginalia import measure_strips
 from ..ir.spatial import parallel_recovery_candidate, spatial_hints
 from ..nontext.layout import run_doclayout_bp
 from ..program import BookProgram
@@ -133,7 +136,6 @@ from ..typst_engine.compiler import (
     mitex_available,
 )
 from ..typst_engine.ir_compiler import compile_page_ir, flow_theme
-from ..typst_engine.literals import escape_plain_segment
 from ..typst_engine.palette import BookTypstPalette, build_typst_palette
 from ..util import file_hash, stable_hash, write_json
 from ..verification import (
@@ -142,7 +144,6 @@ from ..verification import (
     attribute_book_errors,
     attribute_page_errors,
     build_page_verification_dimensions,
-    compute_render_artifact_sha256,
     has_reliable_geometry_trigger,
     summarize_verification_by_page_type,
 )
@@ -195,11 +196,14 @@ from .prompts import (
     build_stage3b_relational_qa_prompt,
     build_theme_api_doc,
     compound_side_prompt,
+    final_review_prompt,
     incomplete_plan_retry_prompt,
+    margin_strip_prompt,
     notation_hints,
     omission_evidence_prompt,
     repair_plan_prompt,
     source_fragment_prompt,
+    truncated_plan_prompt,
 )
 from .source_coverage import Fragment, collect_fragments, coverage, expand_references, issues
 from .standalone_spacing import STANDALONE_PAGE_TYPES, try_standalone_spacing_variant
@@ -410,7 +414,6 @@ class BookHierarchySpec(BaseModel):
 class RelationalPageTelemetry(BaseModel):
     page_number: int
     compiled: bool = False
-    compiled_via_fallback: bool = False
     compiled_via_ir: bool = False
     visual_verified: bool = False
     page_status: PageReconstructionStatus = "reconstructed"
@@ -467,7 +470,6 @@ _VERIFICATION_SCHEMA_VERSION = "18.0"
 
 class HierarchicalVLMResult(BaseModel):
     engine_version: str = _IR_ENGINE_VERSION
-    v17_active: bool = True
     figure_policy: str = "strict-vector"
     book_typ_path: str
     book_pdf_path: str
@@ -1386,23 +1388,6 @@ def _format_typst_compile_error(err_msg: str, cand_body: str, header_line_offset
     return err_msg
 
 
-def _build_fallback_page_body(st: dict[str, Any], is_odd: bool) -> str:
-    """Build a diagnostic OCR transcript. Compilation and verification are still required."""
-    lines_out: list[str] = []
-    clean_hdr = st.get("clean_header_title")
-    if clean_hdr:
-        odd_s = "true" if is_odd else "false"
-        lines_out.append(f"#header-slot[#page-header([{escape_plain_segment(str(clean_hdr).strip())}], is_odd: {odd_s})]")
-    for rl in st.get("ref_lines", []) or []:
-        t = escape_plain_segment(str(rl).strip())
-        if t:
-            lines_out.append(f"#noindent[{t}]")
-            lines_out.append("")
-    if not lines_out:
-        lines_out.append("#noindent[(Page reconstruction fallback)]")
-    return "\n".join(lines_out)
-
-
 def _fix_math_and_bare_frac(src: str, *, slanted_ineq: bool = False) -> str:
     """Fix VLM Typst math slips strictly (LaTeX escapes inside `$...$`, `bar(lambda)`, `0inU_1`, `dots.c`, `<=`->`⩽`, bare `frac(...)`)."""
     latex_to_typst_tokens = (
@@ -2152,6 +2137,8 @@ def infer_book_hierarchy_spec(
     heading_tiers: list[dict[str, Any]] | None = None,
 ) -> BookHierarchySpec:
     """Stage 1: Whole-Book Cross-Page VLM Hierarchy Inversion -> Locked `BookHierarchySpec`."""
+    if not vlm_is_configured(vlm_config):
+        raise RuntimeError("Book hierarchy requires a configured multimodal VLM")
     period_style, period_char, period_votes = infer_book_period_style(program, scan_grays)
     # Upgrade period detection with whole-book exemplar 2D topology when target-page sample has low votes!
     if whole_book_census is not None and exemplar_grays:
@@ -2176,11 +2163,7 @@ def infer_book_hierarchy_spec(
 
     # Seed defaults directly from objective pixel-measured header/footer/divider geometry!
     hdr_rule_default = str(geom.get("header_rule_style") or "none")
-    hdr_odd_default = str(geom.get("header_odd_align") or "right")
-    hdr_even_default = str(geom.get("header_even_align") or "left")
     ftr_present_default = bool(geom.get("footer_present", False))
-    ftr_odd_default = str(geom.get("footer_odd_align") or "right")
-    ftr_even_default = str(geom.get("footer_even_align") or "left")
     ftr_dec_default = str(geom.get("footer_decoration") or "plain")
     if geom.get("source") == "whole_book_census":
         has_body_dividers = float(geom.get("body_divider_rule_frac", 0.0)) >= 0.35
@@ -2192,43 +2175,6 @@ def infer_book_hierarchy_spec(
     has_slanted_ineq = _detect_slanted_inequalities(program)
     default_pg = _book_default_page_geometry(template, geom, program=program)
 
-    default_spec = BookHierarchySpec(
-        period_style=period_style,
-        period_char=period_char,  # type: ignore[arg-type]
-        ineq_style="slanted" if has_slanted_ineq else "flat",
-        bold_vector_style=inferred_fonts.math_bold_vector_style,  # type: ignore[arg-type]
-        figure_caption_font_role=inferred_fonts.caption_cjk_role,  # type: ignore[arg-type]
-        figure_caption_bold=(inferred_fonts.caption_cjk_role == "heading"),
-        page_geometry=default_pg,
-        header=HeaderMasterSpec(
-            present=True,
-            has_folio=not ftr_present_default,
-            odd_align=hdr_odd_default,  # type: ignore[arg-type]
-            even_align=hdr_even_default,  # type: ignore[arg-type]
-            rule_style=hdr_rule_default,  # type: ignore[arg-type]
-            font_role=inferred_fonts.header_cjk_role,  # type: ignore[arg-type]
-            weight=inferred_fonts.header_cjk_weight,  # type: ignore[arg-type]
-        ),
-        footer=FooterMasterSpec(
-            present=ftr_present_default,
-            odd_align=ftr_odd_default,  # type: ignore[arg-type]
-            even_align=ftr_even_default,  # type: ignore[arg-type]
-            decoration=ftr_dec_default,  # type: ignore[arg-type]
-        ),
-        example_block=ExampleBlockSpec(
-            has_top_rule=has_body_dividers,
-            has_bottom_rule=has_body_dividers,
-        ),
-        indent_quote=IndentQuoteSpec(font_role=inferred_fonts.quote_cjk_role),  # type: ignore[arg-type]
-        table_block=TableBlockSpec(
-            caption_font_role=inferred_fonts.caption_cjk_role,  # type: ignore[arg-type]
-            note_font_role=inferred_fonts.source_note_cjk_role,  # type: ignore[arg-type]
-        ),
-        footnote=FootnoteSpec(
-            font_role=inferred_fonts.footnote_cjk_role,  # type: ignore[arg-type]
-            marker_style="circled" if has_circled_fn else "arabic",
-        ),
-    )
 
     detail_sheet: np.ndarray | None = None
     if whole_book_census is not None and exemplar_grays:
@@ -2245,8 +2191,6 @@ def infer_book_hierarchy_spec(
         sheet = _build_contact_sheet(scan_grays, max_pages=4, printed_parity=parities)
         hf_sheet = _build_header_footer_zoom_sheet(scan_grays, max_pages=4, printed_parity=parities)
 
-    if not vlm_is_configured(vlm_config):
-        return default_spec
     if sheet is None:
         raise RuntimeError("No visual evidence for book hierarchy")
 
@@ -2294,6 +2238,13 @@ def infer_book_hierarchy_spec(
         raise RuntimeError("Missing book hierarchy JSON")
     try:
         data = json.loads(m.group(0))
+        # Reject empty and unrelated JSON before measured fields and schema defaults
+        # could make them appear to be a real book design.
+        if not isinstance(data, dict) or not any(
+            isinstance(data.get(key), dict) and data[key]
+            for key in ("page_geometry", "header", "footer", "h1", "h2", "h3", "table_block", "footnote")
+        ):
+            raise ValueError("No page design or role specification")
         # Always enforce objectively pixel-measured physical facts!
         data["period_style"] = period_style
         data["period_char"] = period_char
@@ -2368,6 +2319,48 @@ def infer_book_hierarchy_spec(
     except Exception as exc:
         _append_trace(trace_file, {"stage": "hierarchy_spec_invalid", "type": type(exc).__name__})
         raise RuntimeError("Invalid VLM book hierarchy") from exc
+
+
+def _render_pdf_range(doc: pdfium.PdfDocument, start: int, count: int, ppi: float) -> list[np.ndarray]:
+    """Render the actual PDF, including every spill, independently of Typst's PNG export."""
+    images = []
+    for index in range(start, start + count):
+        page = doc[index]
+        try:
+            bitmap = page.render(scale=ppi / 72.0, grayscale=True)
+            try:
+                images.append(bitmap.to_numpy().reshape(bitmap.height, bitmap.width).copy())
+            finally:
+                bitmap.close()
+        finally:
+            page.close()
+    return images
+
+
+def _render_digest(images: list[np.ndarray]) -> str:
+    """Bind visual approval to the ordered, full-resolution render submitted for review."""
+    digest = hashlib.sha256()
+    for image in images:
+        digest.update(str(image.shape).encode("ascii"))
+        digest.update(image.tobytes())
+    return digest.hexdigest()
+
+
+def _check_assembled_render(tel: RelationalPageTelemetry, digest: str) -> None:
+    if tel.visual_verified and tel.verified_render_sha256 != digest:
+        tel.visual_verified = False
+        tel.visual_verify_blocker = "assembled_render_changed"
+
+
+def _write_comparisons(out: Path, number: int, scan: np.ndarray, renders: list[np.ndarray]) -> list[str]:
+    paths = []
+    for index, render in enumerate(renders):
+        suffix = f"-spill{index:02d}" if index else ""
+        path = out / f"compare-p{number:04d}{suffix}.png"
+        if not cv2.imwrite(str(path), _build_clean_side_by_side(scan, render)):
+            raise OSError(f"Failed to write comparison for page {number}, output {index + 1}")
+        paths.append(str(path))
+    return paths
 
 
 def _build_clean_side_by_side(scan_gray: np.ndarray, ren_gray: np.ndarray, target_h: int = 1240) -> np.ndarray:
@@ -2515,7 +2508,7 @@ def _verify_page_structural(
     if ref_formulas:
         disp_blocks = re.findall(r"\$\s+[^$]+?\s+\$", composed_typst) + re.findall(r"#mitex\s*\(", composed_typst)
         all_math = re.findall(r"\$[^$]+\$", composed_typst) + re.findall(r"#(?:mi|mitex)\s*\(", composed_typst)
-        if not all_math or len(all_math) < len(ref_formulas) - 1:
+        if not all_math or len(all_math) < len(ref_formulas):
             formula_recall = round(min(1.0, len(all_math) / max(len(ref_formulas), 1)), 4)
             missing_formulas = [rf[:95] for rf in ref_formulas[:5]]
         elif len(ref_formulas) >= 2 and len(disp_blocks) == 0 and any(len(rf) >= 18 for rf in ref_formulas):
@@ -2599,7 +2592,7 @@ def _structural_score(tel: RelationalPageTelemetry, *, include_char_pos: bool = 
 
 def _needs_fresh_composition(tel: RelationalPageTelemetry, ref_lines: list[str]) -> bool:
     """A block patch is ill-defined if most of the page has no target blocks."""
-    return tel.compiled_via_fallback or (
+    return (
         not tel.is_blank_page and len(ref_lines) >= 2
         and 2 * len(tel.missing_lines) > len(ref_lines) and tel.cjk_recall < 0.5
     )
@@ -2753,11 +2746,6 @@ def _prefer_candidate_with_reason(
         return True, "initial_candidate"
     if not prev.compiled:
         return True, "compiled_over_uncompiled"
-    if tel.compiled_via_fallback != prev.compiled_via_fallback:
-        # A transcription is a diagnostic, never an incumbent in semantic selection.
-        if not tel.compiled_via_fallback:
-            return True, "semantic_over_fallback"
-        return False, "fallback_rejected"
     # Geometry must not buy missing content. A QA complaint about the old
     # render alone is not evidence that the new render fixed it.
     if _content_regressed(tel, prev):
@@ -2922,20 +2910,61 @@ def _calibrate_global_hierarchy_across_pages(
         return spec
 
 
+def _visual_blockers(tel: RelationalPageTelemetry, figures: dict[str, Any], figure_policy: str) -> list[str]:
+    """Preliminary structural blockers. Final geometry, font and graphic audits remain independent."""
+    hard_issues: list[str] = []
+    if not tel.compiled or not tel.compiled_via_ir:
+        hard_issues.append("missing semantic compilation")
+    if figure_policy == "strict-vector" and tel.image_xobjects:
+        hard_issues.append(f"raster objects: {tel.image_xobjects}. Preserve all figure assets.")
+    if tel.fragment_issues:
+        hard_issues.append(f"check source multiplicity: {tel.fragment_issues}")
+    if tel.lost_dark_region:
+        hard_issues.append("unaccounted_dark_region")
+    if tel.missing_blockquote:
+        hard_issues.append("possible missing blockquote")
+    if tel.page_count > 1:
+        hard_issues.append(f"overflow: {tel.page_count} pages")
+    if tel.missing_figures:
+        missing = [k for k, f in figures.items() if f.path in tel.missing_figures]
+        if missing:
+            hard_issues.append(f"missing figure IDs: {missing}")
+        else:
+            hard_issues.append(f"missing figure assets: {len(tel.missing_figures)}")
+    elif tel.figure_recall < 1:
+        hard_issues.append(f"figure recall: {tel.figure_recall}")
+    if tel.unverified_figures:
+        unbound = [ref for ref in tel.unverified_figures if re.fullmatch(r"B[1-9]\d*", ref)]
+        hard_issues.append(f"unverified figures: {len(tel.unverified_figures)}, unbound blocks: {unbound}")
+    if tel.missing_tables:
+        hard_issues.append(f"missing tables: {tel.missing_tables}")
+    if tel.char_overlap_collisions > 0:
+        hard_issues.append(f"possible overlaps: {tel.char_overlap_collisions}")
+    if tel.bare_math_leaks or tel.literal_dollar_leaks:
+        hard_issues.append("possible unrendered math")
+    if tel.missing_formulas or tel.formula_recall < 1.0:
+        hard_issues.append(f"formula candidates: {tel.missing_formulas}")
+    if tel.missing_lines or tel.cjk_recall < 0.96 or tel.bigram_recall < 0.93:
+        hard_issues.append(f"possible omissions: {tel.missing_lines}")
+    if tel.num_token_recall < 1:
+        hard_issues.append(f"numeric token recall: {tel.num_token_recall}")
+    return hard_issues
+
+
 def _classify_page_status(tel: RelationalPageTelemetry) -> PageReconstructionStatus:
-    """Explicitly classify page reconstruction status, isolating diagnostic fallbacks from verified pages."""
+    """Classify the selected semantic candidate before the final dimension audit."""
     if not tel.compiled:
         return "failed"
     if (
-        tel.compiled_via_fallback
-        or tel.page_count != 1
+        tel.page_count != 1
         or tel.missing_figures
         or tel.figure_recall < 1.0
         or tel.missing_tables
         or tel.image_xobjects > 0
     ):
         return "diagnostic"
-    if tel.lost_dark_region or tel.fragment_issues:
+    if (tel.lost_dark_region or tel.fragment_issues or tel.num_token_recall < 1
+            or tel.char_overlap_collisions or tel.unverified_figures):
         return "review_required"
     if tel.is_blank_page:
         return "verified" if tel.visual_verified else "reconstructed"
@@ -2959,66 +2988,6 @@ def _classify_page_status(tel: RelationalPageTelemetry) -> PageReconstructionSta
     return "reconstructed"
 
 
-def _fit_legacy_overflow(
-    st: dict[str, Any], res: TypstCompileResult, setup: str, *,
-    allow_micro_fit: bool, hdr_c: str, ftr_c: str, cur_theme_typ: str, clean_body: str,
-    full_doc: str, palette: BookTypstPalette, ppi: float, trace_file: Path,
-) -> tuple[str, TypstCompileResult]:
-    """Limit the old leading-only retry to the explicit hierarchy_v16 comparison path."""
-    gentle_spilled_ok = False
-    if res.page_count == 2 and not allow_micro_fit:
-        try:
-            with pdfplumber.open(res.pdf_path) as _pchk:
-                p2_lines = _pchk.pages[1].extract_text_lines() if len(_pchk.pages) >= 2 else []
-            gentle_spilled_ok = len(p2_lines) <= 3
-        except Exception:  # noqa: BLE001
-            gentle_spilled_ok = False
-    if res.page_count > 1 and (allow_micro_fit or gentle_spilled_ok):
-        for m_sc in (0.97, 0.94, 0.91, 0.88):
-            setup_f = _page_setup_block(
-                st["pw"],
-                st["ph"],
-                st["m_l"],
-                st["m_r"],
-                st["m_top"],
-                st["m_bot"],
-                is_odd=st["is_odd"],
-                header_content=hdr_c,
-                footer_content=ftr_c,
-                header_ascent=st["hdr_asc"],
-                footer_descent=st["ftr_desc"],
-                micro_scale=m_sc,
-                text_scale=1.0,
-                fig_scale=1.0,
-            )
-            try:
-                res_f = compile_book_typst(
-                    cur_theme_typ + "\n" + setup_f + "\n" + clean_body + "\n",
-                    palette,
-                    st["p_work"],
-                    ppi=ppi,
-                )
-                if res_f.page_count == 1:
-                    res = res_f
-                    setup = setup_f
-                    _append_trace(
-                        trace_file,
-                        {
-                            "stage": "micro_leading_fit",
-                            "page": st["pnum"],
-                            "scale": m_sc,
-                            "text_scale": 1.0,
-                            "fig_scale": 1.0,
-                        },
-                    )
-                    break
-            except Exception:  # noqa: BLE001, S112
-                continue
-        else:
-            res = compile_book_typst(full_doc, palette, st["p_work"], ppi=ppi)
-    return setup, res
-
-
 def _assemble_selected_pages(
     page_states: list[dict[str, Any]], theme_typ: str, palette: BookTypstPalette, out: Path, ppi: float,
 ) -> tuple[Path, TypstCompileResult, list[RelationalPageTelemetry]]:
@@ -3028,7 +2997,7 @@ def _assemble_selected_pages(
 
     for idx, st in enumerate(page_states):
         if st["best_body"] is None or st["best_setup"] is None or st["best_tel"] is None:
-            raise RuntimeError(f"No compilable candidate including fallback for page {st['pnum']}")
+            raise RuntimeError(f"No compilable candidate from the VLM for page {st['pnum']}")
         if idx > 0:
             book_parts.append("\n#pagebreak(weak: true)\n")
         _hdr, _ftr, clean_b = _split_page_slots(st["best_body"])
@@ -3063,18 +3032,20 @@ def run_hierarchical_vlm_harness(
     book_spec_cache: str | Path | None = None,
     frozen_manifest: str | None = None,
     enable_table_subinspector: bool = True,
-    v17_mode: bool = True,
     book_design_spec: BookDesignSpec | None = None,
     figure_policy: str = "strict-vector",
     s4_rankings: list[str] | None = None,
 ) -> HierarchicalVLMResult:
     """Execute the BookRecon V17 Hierarchical Multi-Template IR + Real-Typst Solver + FeedbackRouter Engine.
 
-    When `v17_mode=True` (default), runs the full V17 dataflow:
       BookEvidenceStore -> Stage 1 Page-Type Discovery -> Stage 2 BookDesignSpec -> Template Matching
       -> Stage 3 PageIR & compile_page_ir() -> Stage 4 Real Typst Constraint Solver
       -> Stage 5 Physical Char Metrology -> Stage 6 Multi-Scale Error Attribution & FeedbackRouter.
     """
+    if not vlm_is_configured(vlm_config):
+        raise RuntimeError("Reconstruction requires a configured multimodal VLM, even with a frozen theme")
+    if max_rounds < 1:
+        raise ValueError("At least one VLM composition round is required")
     t_harness_start = time.monotonic()
     stage_timings: dict[str, float] = {}
     t_stage_mark = t_harness_start
@@ -3105,32 +3076,41 @@ def run_hierarchical_vlm_harness(
     if frozen_manifest is not None:
         require_manifest(cache_dir, program.source_sha256, frozen_manifest)
     trusted = cache_dir is not None and valid_theme(cache_dir, program.source_sha256)
+    pages = program.content.get("pages", [])
+    decoded = [int(pg["page_number"]) for pg in pages]
+    withheld = set(blocked).intersection(set(decoded) | set(scan_grays))
+    if withheld and not trusted:
+        raise ValueError("Excluded pages require a valid frozen theme before reconstruction")
+    cache_files = (
+        json.loads((cache_dir / "manifest.json").read_text())["files"]
+        if trusted and cache_dir is not None else {}
+    )
     spec_cache_hit = False
     style_dict: StyleDictionary | None = None
     style_dictionary_path: Path | None = None
 
     # Stage 0 (V17): Initialize unified BookEvidenceStore and detect physical watermark artifacts
-    evidence_store: BookEvidenceStore | None = None
     discovery: BookDiscoveryResult | None = None
     discovery_path: Path | None = None
     book_design_path: Path | None = None
     template_assignments_path: Path | None = None
-    if v17_mode:
-        evidence_store = BookEvidenceStore(
-            out,
-            source_pdf=source_pdf,
-            source_sha256=program.source_sha256,
-            total_pages=len(program.content.get("pages", [])),
-        )
-        wm_counts = mark_watermark_artifact_lines(program.content.get("pages", []), scan_grays)
-        if wm_counts:
-            _append_trace(trace_file, {"stage": "watermark_artifacts_marked", "counts": wm_counts})
-        _mark_timing("stage0_evidence_init")
+    evidence_store = BookEvidenceStore(
+        out,
+        source_pdf=source_pdf,
+        source_sha256=program.source_sha256,
+        total_pages=len(program.content.get("pages", [])),
+    )
+    wm_counts = {}
+    for batch in ([[pg] for pg in pages] if trusted else [pages]):
+        wm_counts.update(mark_watermark_artifact_lines(batch, scan_grays))
+    if wm_counts:
+        _append_trace(trace_file, {"stage": "watermark_artifacts_marked", "counts": wm_counts})
+    _mark_timing("stage0_evidence_init")
 
     # Stage 0A: Whole-Book Layout Census (scans entire book PDF in ~2-4s -> eliminates single-page blindness!)
     census = whole_book_census
     census_path: Path | None = None
-    if census is None and trusted and cache_dir is not None and (cache_dir / "whole_book_census.json").is_file():
+    if census is None and cache_dir is not None and "whole_book_census.json" in cache_files:
         try:
             census = WholeBookCensus.model_validate_json(
                 (cache_dir / "whole_book_census.json").read_text(encoding="utf-8")
@@ -3181,8 +3161,16 @@ def run_hierarchical_vlm_harness(
             cached_spec = None
             cached_fonts = None
 
-    if frozen_manifest is not None and not spec_cache_hit:
+    if (frozen_manifest is not None or withheld) and not spec_cache_hit:
         raise ValueError("Cannot load frozen book specification and font palette")
+
+    if spec_cache_hit and cache_dir is not None and "template.json" in cache_files:
+        template = BookTemplate.model_validate_json((cache_dir / "template.json").read_text())
+    write_json(out / "template.json", template.model_dump())
+    _append_trace(trace_file, {
+        "stage": "calibration_scope", "excluded": blocked, "cache_hit": spec_cache_hit,
+        "calibration_pages": [] if spec_cache_hit else sorted(set(decoded) | set(scan_grays)),
+    })
 
     # Render 6 whole-book exemplar pages ONLY when we need to infer the design system (not on cache hit)
     exemplar_grays: dict[int, np.ndarray] = {}
@@ -3253,65 +3241,79 @@ def run_hierarchical_vlm_harness(
     (out / "font_palette.json").write_text(inferred_fonts.model_dump_json(indent=2), encoding="utf-8")
 
     # Objective book-wide printed parity & header/footer/divider geometry metrology!
-    local_parities = _infer_book_printed_parities(program, ph_def)
     if census is not None:
         all_known_pnums = (
             set(font_scan_pool.keys())
             | {int(pg["page_number"]) for pg in program.content.get("pages", [])}
         )
         printed_parities = {pnum: census.is_printed_odd(pnum) for pnum in all_known_pnums}
+    elif spec_cache_hit:
+        printed_parities = {num: num % 2 == 1 for num in decoded}
     else:
-        printed_parities = local_parities
+        printed_parities = _infer_book_printed_parities(program, ph_def)
 
-    local_rule_geom = _analyze_book_rule_geometry(program, scan_grays, printed_parities)
-    if census is not None:
+    if spec_cache_hit:
+        # Only the local header flags are relevant. Never pool targets across pages.
+        rule_geom = {"page_has_header": {}, "page_has_header_rule": {}}
+        for pg in pages:
+            num = int(pg["page_number"])
+            if num not in scan_grays:
+                continue
+            local = program.model_copy(update={"content": {"pages": [pg]}})
+            flags = _analyze_book_rule_geometry(local, {num: scan_grays[num]}, printed_parities)
+            for field, values in rule_geom.items():
+                values.update(flags.get(field, {}))
+    else:
+        local_rule_geom = _analyze_book_rule_geometry(program, scan_grays, printed_parities)
+    if not spec_cache_hit and census is not None:
         rule_geom = census.to_rule_geom_dict()
         # Preserve exact pixel-verified per-target-page `page_has_header` (catches target-page openers!)
         merged_hdr_presence = dict(rule_geom.get("page_has_header", {}))
         merged_hdr_presence.update(local_rule_geom.get("page_has_header", {}))
         rule_geom["page_has_header"] = merged_hdr_presence
-    else:
+    elif not spec_cache_hit:
         rule_geom = local_rule_geom
 
-    # Stage 0A.7: Discover recurring master header logos (pure-vector SVG) & cross-page running-header consensus
-    # across BOTH whole-book exemplars and target pages (so small target slices always retain full parity coverage!)
-    header_assets: HeaderMasterAssets = extract_book_header_master_assets(
-        program,
-        font_scan_pool,
-        layout_boxes_by_page,
-        printed_parities,
-        asset_dir,
-        default_pw_bp=pw_def,
-        default_ph_bp=ph_def,
-    )
-    if header_assets.odd_logo or header_assets.even_logo or header_assets.per_page_clean_header:
-        _append_trace(
-            trace_file,
-            {
-                "stage": "master_header_assets_extracted",
-                "odd_logo": header_assets.odd_logo.model_dump() if header_assets.odd_logo else None,
-                "even_logo": header_assets.even_logo.model_dump() if header_assets.even_logo else None,
-                "logo_inliers": header_assets.logo_inlier_counts,
-                "odd_consensus_title": header_assets.odd_consensus_title,
-                "even_consensus_title": header_assets.even_consensus_title,
-            },
-        )
-
-    # Stage 0A.8: Unsupervised cross-page visual heading tier clustering (relevel_titles-inspired)
-    heading_tiers = cluster_book_heading_tiers(
-        layout_boxes_by_page,
-        font_scan_pool,
-        default_pw_bp=pw_def,
-        default_ph_bp=ph_def,
-        body_size_pt=float(template.body_size_pt),
-    )
-    if heading_tiers:
-        _append_trace(trace_file, {"stage": "visual_heading_tiers", "tiers": heading_tiers})
-
-    # Stage 1: Whole-Book Cross-Page Hierarchy Inversion -> Locked `BookHierarchySpec` + `book_theme.typ`
+    # Cached themes are immutable. Targets supply only page-local evidence.
     if cached_spec is not None:
         spec = cached_spec
+        header_assets = HeaderMasterAssets()
     else:
+        # Stage 0A.7: Discover recurring master header logos (pure-vector SVG) & cross-page running-header consensus
+        # across BOTH whole-book exemplars and target pages (so small target slices always retain full parity coverage!)
+        header_assets: HeaderMasterAssets = extract_book_header_master_assets(
+            program,
+            font_scan_pool,
+            layout_boxes_by_page,
+            printed_parities,
+            asset_dir,
+            default_pw_bp=pw_def,
+            default_ph_bp=ph_def,
+        )
+        if header_assets.odd_logo or header_assets.even_logo or header_assets.per_page_clean_header:
+            _append_trace(
+                trace_file,
+                {
+                    "stage": "master_header_assets_extracted",
+                    "odd_logo": header_assets.odd_logo.model_dump() if header_assets.odd_logo else None,
+                    "even_logo": header_assets.even_logo.model_dump() if header_assets.even_logo else None,
+                    "logo_inliers": header_assets.logo_inlier_counts,
+                    "odd_consensus_title": header_assets.odd_consensus_title,
+                    "even_consensus_title": header_assets.even_consensus_title,
+                },
+            )
+
+        # Stage 0A.8: Unsupervised cross-page visual heading tier clustering (relevel_titles-inspired)
+        heading_tiers = cluster_book_heading_tiers(
+            layout_boxes_by_page,
+            font_scan_pool,
+            default_pw_bp=pw_def,
+            default_ph_bp=ph_def,
+            body_size_pt=float(template.body_size_pt),
+        )
+        if heading_tiers:
+            _append_trace(trace_file, {"stage": "visual_heading_tiers", "tiers": heading_tiers})
+
         spec = infer_book_hierarchy_spec(
             program,
             scan_grays,
@@ -3326,39 +3328,43 @@ def run_hierarchical_vlm_harness(
             boards_output_dir=out,
             heading_tiers=heading_tiers or None,
         )
-    # Bind discovered cross-page master vector header logos & pixel-measured quote line-grid onto locked `spec`!
-    q_font_fam = (
-        palette.fangsong_family
-        if spec.indent_quote.font_role == "fangsong"
-        else (palette.songti_family if spec.indent_quote.font_role == "body" else palette.kaiti_family)
-    )
-    q_lb_ratio = measure_typst_linebox_ratio(
-        q_font_fam, tuple(getattr(palette, "font_dirs", ()) or ()), is_cjk=(_detect_book_language(program) == "zh")
-    )
-    q_lead_meas, q_track_meas = _measure_indent_quote_line_grid(
-        program, float(template.body_size_pt), quote_linebox_ratio=q_lb_ratio
-    )
-    spec_updates: dict[str, Any] = {}
-    if header_assets.odd_logo is not None or header_assets.even_logo is not None:
-        spec_updates["header"] = spec.header.model_copy(
-            update={
-                "odd_logo": header_assets.odd_logo or spec.header.odd_logo,
-                "even_logo": header_assets.even_logo or spec.header.even_logo,
-            }
+        # Bind discovered cross-page master vector header logos & pixel-measured quote line-grid onto locked `spec`!
+        q_font_fam = (
+            palette.fangsong_family
+            if spec.indent_quote.font_role == "fangsong"
+            else (palette.songti_family if spec.indent_quote.font_role == "body" else palette.kaiti_family)
         )
-    if q_lead_meas is not None or q_track_meas is not None:
-        spec_updates["indent_quote"] = spec.indent_quote.model_copy(
-            update={
-                "leading_pt": q_lead_meas if q_lead_meas is not None else spec.indent_quote.leading_pt,
-                "tracking_em": q_track_meas if q_track_meas is not None else spec.indent_quote.tracking_em,
-            }
+        q_lb_ratio = measure_typst_linebox_ratio(
+            q_font_fam, tuple(getattr(palette, "font_dirs", ()) or ()), is_cjk=(_detect_book_language(program) == "zh")
         )
-    if spec_updates and not spec_cache_hit:
-        spec = spec.model_copy(update=spec_updates)
+        q_lead_meas, q_track_meas = _measure_indent_quote_line_grid(
+            program, float(template.body_size_pt), quote_linebox_ratio=q_lb_ratio
+        )
+        spec_updates: dict[str, Any] = {}
+        if header_assets.odd_logo is not None or header_assets.even_logo is not None:
+            spec_updates["header"] = spec.header.model_copy(
+                update={
+                    "odd_logo": header_assets.odd_logo or spec.header.odd_logo,
+                    "even_logo": header_assets.even_logo or spec.header.even_logo,
+                }
+            )
+        if q_lead_meas is not None or q_track_meas is not None:
+            spec_updates["indent_quote"] = spec.indent_quote.model_copy(
+                update={
+                    "leading_pt": q_lead_meas if q_lead_meas is not None else spec.indent_quote.leading_pt,
+                    "tracking_em": q_track_meas if q_track_meas is not None else spec.indent_quote.tracking_em,
+                }
+            )
+        if spec_updates:
+            spec = spec.model_copy(update=spec_updates)
 
+    frozen_theme = (
+        (cache_dir / "book_theme.typ").read_text(encoding="utf-8")
+        if cache_dir is not None and spec_cache_hit else None
+    )
     # Validate any open Stage 1 VLM-authored `custom_theme_typst` extensions against Typst before locking!
     if (spec.custom_theme_typst or "").strip():
-        base_only_theme = compile_book_theme_typst(
+        base_only_theme = frozen_theme.removesuffix(spec.custom_theme_typst.strip() + "\n") if frozen_theme else compile_book_theme_typst(
             spec.model_copy(update={"custom_theme_typst": ""}),
             palette,
             template,
@@ -3380,425 +3386,441 @@ def run_hierarchical_vlm_harness(
 
     spec_path = out / "hierarchy_spec.json"
     spec_path.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
-    theme_typ = compile_book_theme_typst(
+    theme_typ = frozen_theme if frozen_theme is not None else compile_book_theme_typst(
         spec, palette, template, program, inferred_fonts=inferred_fonts, use_mitex=use_mitex
     )
-    if cache_dir is not None and spec_cache_hit:
-        theme_typ = (cache_dir / "book_theme.typ").read_text(encoding="utf-8")
     theme_path = out / "book_theme.typ"
     theme_path.write_text(theme_typ, encoding="utf-8")
 
     if cache_dir is not None and spec_cache_hit:
-        for logo_svg in (cache_dir / "assets").glob("master_header_logo_*.svg"):
-            shutil.copy2(logo_svg, asset_dir / logo_svg.name)
+        for name in cache_files:
+            if name.startswith("assets/master_header_logo_") and name.endswith(".svg"):
+                shutil.copy2(cache_dir / name, asset_dir / Path(name).name)
 
-    period_char = spec.period_char if _detect_book_language(program) == "zh" else None
+    # The theme compiler encodes the calibrated body language in the locked text rule.
+    language = "en" if re.search(r'^#set text\(font: FONT_BODY, .*lang: "en"', theme_typ, re.MULTILINE) else "zh"
+    period_char = spec.period_char if language == "zh" else None
     bold_vec_hint, period_hint = notation_hints(spec.bold_vector_style, period_char, use_mitex)
 
-    # Prepare per-page state using V17 Multi-Template BookDesignSpec (or locked BookHierarchySpec in legacy mode)
+    # Prepare per-page state using V17 Multi-Template BookDesignSpec
     design_spec: BookDesignSpec | None = book_design_spec
-    if v17_mode:
-        clustering_version = "17.1" if not blocked else "17.1-" + stable_hash(blocked)
-        # Stage 1 (V17): Real unsupervised whole-book page-type discovery
-        if evidence_store is not None:
-            cached_disc = evidence_store.load_json_artifact("clustering", expected_version=clustering_version)
-            if cached_disc is not None:
-                try:
-                    discovery = BookDiscoveryResult.model_validate(cached_disc)
-                except Exception:  # noqa: BLE001
-                    discovery = None
-        if discovery is None:
-            if source_pdf is not None and Path(source_pdf).is_file():
-                discovery = discover_book_page_types(
-                    source_pdf, max_pages=120, max_clusters=8, dpi=96.0, excluded=blocked
-                )
-            else:
-                # Synthetic or in-memory run: extract layout features directly from `scan_grays`
-                in_mem_feats = []
-                for prog_pg in program.content.get("pages", []):
-                    p_i = int(prog_pg["page_number"])
-                    sg_i = scan_grays.get(p_i)
-                    if p_i in blocked or sg_i is None or sg_i.size == 0:
-                        continue
-                    in_mem_feats.append(
-                        extract_page_layout_features(
-                            sg_i,
-                            page_number=p_i,
-                            width_bp=float(prog_pg.get("width_bp", pw_def)),
-                            height_bp=float(prog_pg.get("height_bp", ph_def)),
-                        )
+    if spec_cache_hit and cache_dir is not None:
+        if "book_design.json" in cache_files:
+            design_spec = BookDesignSpec.model_validate_json((cache_dir / "book_design.json").read_text())
+        if "style_dictionary.json" in cache_files:
+            style_dict = StyleDictionary.model_validate_json((cache_dir / "style_dictionary.json").read_text())
+        if "discovery.json" in cache_files:
+            discovery = BookDiscoveryResult.model_validate_json((cache_dir / "discovery.json").read_text())
+    clustering_version = "17.1" if not blocked else "17.1-" + stable_hash(blocked)
+    # Stage 1 (V17): Real unsupervised whole-book page-type discovery
+    cached_disc = evidence_store.load_json_artifact("clustering", expected_version=clustering_version)
+    if discovery is None and cached_disc is not None:
+        try:
+            discovery = BookDiscoveryResult.model_validate(cached_disc)
+        except Exception:  # noqa: BLE001
+            discovery = None
+    if discovery is None:
+        if source_pdf is not None and Path(source_pdf).is_file():
+            discovery = discover_book_page_types(
+                source_pdf, max_pages=120, max_clusters=8, dpi=96.0, excluded=blocked
+            )
+        else:
+            # Synthetic or in-memory run: extract layout features directly from `scan_grays`
+            in_mem_feats = []
+            for prog_pg in program.content.get("pages", []):
+                p_i = int(prog_pg["page_number"])
+                sg_i = scan_grays.get(p_i)
+                if p_i in blocked or sg_i is None or sg_i.size == 0:
+                    continue
+                in_mem_feats.append(
+                    extract_page_layout_features(
+                        sg_i,
+                        page_number=p_i,
+                        width_bp=float(prog_pg.get("width_bp", pw_def)),
+                        height_bp=float(prog_pg.get("height_bp", ph_def)),
                     )
-                discovery = cluster_book_pages(
-                    in_mem_feats,
-                    max_clusters=8,
-                    min_cluster_size=2,
-                    source_pdf=str(source_pdf or ""),
-                    total_pages=len(in_mem_feats),
                 )
-        if evidence_store is not None and discovery is not None:
-            if set(blocked).intersection(p.page_number for p in discovery.features):
-                raise ValueError("Excluded page used by layout discovery")
-            evidence_store.save_json_artifact("clustering", discovery.model_dump(), module_version=clustering_version)
-            discovery_path = evidence_store.save_run_artifact("discovery.json", discovery.model_dump())
-            _append_trace(
-                trace_file,
-                {
-                    "stage": "v17_page_type_discovery",
-                    "pages_analyzed": discovery.pages_analyzed,
-                    "clusters": len(discovery.clusters),
-                    "outliers": len(discovery.outlier_pages),
-                    "silhouette": discovery.silhouette_score,
-                },
+            discovery = cluster_book_pages(
+                in_mem_feats,
+                max_clusters=8,
+                min_cluster_size=2,
+                source_pdf=str(source_pdf or ""),
+                total_pages=len(in_mem_feats),
             )
-        _mark_timing("stage1_discovery")
-
-        # Measure actual Typst linebox ratio for the book's active body font (zero hardcoded 8.4pt / 0.80!)
-        m_lb_match = re.search(r"#let BODY_LINEBOX_RATIO = ([\d.]+)", theme_typ)
-        measured_linebox_ratio = float(m_lb_match.group(1)) if m_lb_match else 0.80
-
-        # Stage 1B (V17.5): Real VLM visual calibration of unsupervised cluster semantic roles
-        if (
-            discovery is not None
-            and len([c for c in discovery.clusters if c.hint != "blank"]) >= 2
-            and vlm_is_configured(vlm_config)
-            and not spec_cache_hit
-            and source_pdf is not None
-            and Path(source_pdf).is_file()
-        ):
+    if discovery is not None:
+        if set(blocked).intersection(p.page_number for p in discovery.features):
+            raise ValueError("Excluded page used by layout discovery")
+        evidence_store.save_json_artifact("clustering", discovery.model_dump(), module_version=clustering_version)
+        discovery_path = evidence_store.save_run_artifact("discovery.json", discovery.model_dump())
+        _append_trace(
+            trace_file,
+            {
+                "stage": "v17_page_type_discovery",
+                "pages_analyzed": discovery.pages_analyzed,
+                "clusters": len(discovery.clusters),
+                "outliers": len(discovery.outlier_pages),
+                "silhouette": discovery.silhouette_score,
+            },
+        )
+    _mark_timing("stage1_discovery")
+    # Measure actual Typst linebox ratio for the book's active body font (zero hardcoded 8.4pt / 0.80!)
+    m_lb_match = re.search(r"#let BODY_LINEBOX_RATIO = ([\d.]+)", theme_typ)
+    measured_linebox_ratio = float(m_lb_match.group(1)) if m_lb_match else 0.80
+    # Stage 1B (V17.5): Real VLM visual calibration of unsupervised cluster semantic roles
+    if (
+        discovery is not None
+        and len([c for c in discovery.clusters if c.hint != "blank"]) >= 2
+        and not spec_cache_hit
+        and source_pdf is not None
+        and Path(source_pdf).is_file()
+    ):
+        try:
+            import pypdfium2 as _pdfium
+            _doc = _pdfium.PdfDocument(str(source_pdf))
             try:
-                import pypdfium2 as _pdfium
-
-                _doc = _pdfium.PdfDocument(str(source_pdf))
-                try:
-                    c_strips: list[np.ndarray] = []
-                    c_desc: list[str] = []
-                    for cl in discovery.clusters:
-                        if cl.hint == "blank" or cl.centroid_page is None:
-                            continue
-                        pidx = max(0, min(len(_doc) - 1, cl.centroid_page - 1))
-                        bm = _doc[pidx].render(scale=96.0 / 72.0)
-                        arr = bm.to_numpy()
-                        bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR) if arr.ndim == 3 else cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
-                        rs = cv2.resize(bgr, (260, 360), interpolation=cv2.INTER_AREA)
-                        cv2.rectangle(rs, (0, 0), (259, 26), (25, 25, 25), -1)
-                        cv2.putText(
-                            rs,
-                            f"{cl.cluster_id} (n={cl.page_count}, p{cl.centroid_page})",
-                            (6, 19),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.5,
-                            (255, 255, 255),
-                            1,
-                            cv2.LINE_AA,
-                        )
-                        c_strips.append(rs)
-                        c_desc.append(
-                            f"  - {cl.cluster_id}: pages={cl.page_count}, geom_hint={cl.hint}, summary={cl.summary}"
-                        )
-                    if len(c_strips) >= 2:
-                        # Arrange in rows of up to 4 thumbnails
-                        cols = min(4, len(c_strips))
-                        rows_img: list[np.ndarray] = []
-                        for r0 in range(0, len(c_strips), cols):
-                            row_cells = c_strips[r0 : r0 + cols]
-                            while len(row_cells) < cols:
-                                row_cells.append(np.full_like(c_strips[0], 245))
-                            rows_img.append(np.hstack(row_cells))
-                        board_cl = np.vstack(rows_img)
-                        cl_prompt = build_cluster_semantic_calibration_prompt(cluster_summaries="\n".join(c_desc))
-                        cl_reply = call_mllm_vision(cl_prompt, [board_cl], vlm_config, max_tokens=400, temperature=0.0)
-                        m_json = re.search(r"\{[^{}]+\}", cl_reply or "", re.DOTALL)
-                        if m_json:
-                            role_map = json.loads(m_json.group(0))
-                            hint_by_role = {
-                                "body": "dense_body",
-                                "illustrated_body": "figure_heavy",
-                                "toc": "toc_like",
-                                "title_or_frontmatter": "sparse_anchored",
-                                "chapter_opener": "chapter_opener_like",
-                                "tabular": "table_or_grid",
-                                "blank": "blank",
-                            }
-                            updated_clusters = []
-                            for cl in discovery.clusters:
-                                v_role = str(role_map.get(cl.cluster_id, "")).strip().lower()
-                                new_hint = hint_by_role.get(v_role)
-                                if new_hint:
-                                    updated_clusters.append(cl.model_copy(update={"hint": new_hint}))
-                                else:
-                                    updated_clusters.append(cl)
-                            discovery = discovery.model_copy(update={"clusters": updated_clusters})
-                            _append_trace(
-                                trace_file,
-                                {"stage": "v17_5_vlm_cluster_calibration", "role_map": role_map},
-                            )
-                finally:
-                    _doc.close()
-            except Exception as exc:  # noqa: BLE001
-                _append_trace(trace_file, {"stage": "v17_5_vlm_cluster_calibration_skipped", "error": type(exc).__name__})
-
-        # Stage 2 (V17): Construct multi-template BookDesignSpec layered over objective GlobalDesign
-        if design_spec is None and discovery is not None:
-            pg_base = _clamp_page_geometry(spec.page_geometry, pw_def, ph_def)
-            n_book_sup = max(1, discovery.pages_analyzed)
-            base_body_lead_pt = max(
-                2.0, float(template.body_leading_pt) - float(template.body_size_pt) * measured_linebox_ratio
-            )
-            design_spec = build_design_spec_from_discovery(
-                discovery,
-                trim_width_pt=pw_def,
-                trim_height_pt=ph_def,
-                source_sha256=program.source_sha256,
-                body_linebox_ratio=measured_linebox_ratio,
-                body_size_pt=EvidenceValue(
-                    value=float(template.body_size_pt),
-                    unit="pt",
-                    source="s2_s3_metrology",
-                    provenance_kind="statistical",
-                    confidence=0.90,
-                    support_count=n_book_sup,
-                    locked=True,
-                ),
-                body_leading_pt=EvidenceValue(
-                    value=round(base_body_lead_pt, 2),
-                    unit="pt",
-                    source="s2_s3_metrology",
-                    provenance_kind="statistical",
-                    confidence=0.82,
-                    support_count=n_book_sup,
-                    locked=False,
-                ),
-                margin_inner_pt=EvidenceValue(
-                    value=pg_base.margin_inner_pt,
-                    unit="pt",
-                    source="book_geometry_consensus",
-                    provenance_kind="statistical",
-                    confidence=0.84,
-                    support_count=n_book_sup,
-                    locked=False,
-                ),
-                margin_outer_pt=EvidenceValue(
-                    value=pg_base.margin_outer_pt,
-                    unit="pt",
-                    source="book_geometry_consensus",
-                    provenance_kind="statistical",
-                    confidence=0.84,
-                    support_count=n_book_sup,
-                    locked=False,
-                ),
-                margin_top_pt=EvidenceValue(
-                    value=pg_base.margin_top_pt,
-                    unit="pt",
-                    source="book_geometry_consensus",
-                    provenance_kind="statistical",
-                    confidence=0.84,
-                    support_count=n_book_sup,
-                    locked=False,
-                ),
-                margin_bottom_pt=EvidenceValue(
-                    value=pg_base.margin_bottom_pt,
-                    unit="pt",
-                    source="book_geometry_consensus",
-                    provenance_kind="statistical",
-                    confidence=0.84,
-                    support_count=n_book_sup,
-                    locked=False,
-                ),
-            )
-            design_spec.global_design.language = _detect_book_language(program)
-            design_spec.global_design.period_char = spec.period_char
-            design_spec.global_design.body_font = palette.songti_family
-            design_spec.global_design.heading_font = palette.heiti_family
-            design_spec.global_design.secondary_font = palette.kaiti_family
-
-        # Stage 2B (V18.0): Whole-Book Visual Style Discovery + Multi-source paired role-level font verification
-        # + 1-shot Typst preflight font resolution eliminating silent fallback!
-        role_font_matches: dict[str, Any] = {}
-        font_preflight_report: dict[str, Any] = {}
-        _active_cjk_font_path: str | None = None
-        _active_cjk_font_face_index: int = 0
-        if not spec_cache_hit:
-            try:
-                _cat = discover_multiscript_catalog()
-                body_samples: list[RoleFontSample] = []
-                heading_samples: list[RoleFontSample] = []
-                # Pass 1: collect up to 2 clean body lines per page (up to 8 total) for train + held-out split
-                for _pg in program.content.get("pages", []):
-                    _pno = int(_pg["page_number"])
-                    _sg = scan_grays.get(_pno)
-                    if _sg is None or _sg.size == 0:
+                c_strips: list[np.ndarray] = []
+                c_desc: list[str] = []
+                for cl in discovery.clusters:
+                    if cl.hint == "blank" or cl.centroid_page is None:
                         continue
-                    _pw = float(_pg.get("width_bp", pw_def))
-                    _ph = float(_pg.get("height_bp", ph_def))
-                    _sh, _sw = _sg.shape[:2]
-                    _pg_body_cnt = 0
-                    for _li, _ln in enumerate(_pg.get("lines") or []):
-                        if _ln.get("is_watermark_artifact") or _ln.get("is_formula"):
-                            continue
-                        _sid = str(_ln.get("style_id") or "body")
-                        _txt = str(_ln.get("text") or "").strip()
-                        _bb = _ln.get("source_bbox_bp")
-                        if not _bb or len(_bb) != 4:
-                            continue
-                        _x0, _y0, _x1, _y1 = (float(v) for v in _bb)
-                        if _y0 < 0.10 * _ph or _y1 > 0.90 * _ph:
-                            continue
-                        px0 = max(0, int(_x0 * _sw / max(_pw, 1.0)) - 2)
-                        py0 = max(0, int(_y0 * _sh / max(_ph, 1.0)) - 2)
-                        px1 = min(_sw, int(_x1 * _sw / max(_pw, 1.0)) + 2)
-                        py1 = min(_sh, int(_y1 * _sh / max(_ph, 1.0)) + 2)
-                        if px1 <= px0 + 18 or py1 <= py0 + 6:
-                            continue
-                        if _sid == "body" and len(_txt) >= 10 and (_x1 - _x0) >= 0.45 * _pw and _pg_body_cnt < 2 and len(body_samples) < 8:
-                            body_samples.append(
-                                RoleFontSample(
-                                    page_number=_pno,
-                                    line_id=str(_ln.get("line_id") or f"L{_li + 1}"),
-                                    text=_txt,
-                                    crop_gray=_sg[py0:py1, px0:px1].copy(),
-                                    width_bp=_x1 - _x0,
-                                    height_bp=_y1 - _y0,
-                                )
+                    pidx = max(0, min(len(_doc) - 1, cl.centroid_page - 1))
+                    bm = _doc[pidx].render(scale=96.0 / 72.0)
+                    arr = bm.to_numpy()
+                    bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR) if arr.ndim == 3 else cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+                    rs = cv2.resize(bgr, (260, 360), interpolation=cv2.INTER_AREA)
+                    cv2.rectangle(rs, (0, 0), (259, 26), (25, 25, 25), -1)
+                    cv2.putText(
+                        rs,
+                        f"{cl.cluster_id} (n={cl.page_count}, p{cl.centroid_page})",
+                        (6, 19),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5,
+                        (255, 255, 255),
+                        1,
+                        cv2.LINE_AA,
+                    )
+                    c_strips.append(rs)
+                    c_desc.append(
+                        f"  - {cl.cluster_id}: pages={cl.page_count}, geom_hint={cl.hint}, summary={cl.summary}"
+                    )
+                if len(c_strips) >= 2:
+                    # Arrange in rows of up to 4 thumbnails
+                    cols = min(4, len(c_strips))
+                    rows_img: list[np.ndarray] = []
+                    for r0 in range(0, len(c_strips), cols):
+                        row_cells = c_strips[r0 : r0 + cols]
+                        while len(row_cells) < cols:
+                            row_cells.append(np.full_like(c_strips[0], 245))
+                        rows_img.append(np.hstack(row_cells))
+                    board_cl = np.vstack(rows_img)
+                    cl_prompt = build_cluster_semantic_calibration_prompt(cluster_summaries="\n".join(c_desc))
+                    cl_reply = call_mllm_vision(cl_prompt, [board_cl], vlm_config, max_tokens=400, temperature=0.0)
+                    m_json = re.search(r"\{[^{}]+\}", cl_reply or "", re.DOTALL)
+                    if m_json:
+                        role_map = json.loads(m_json.group(0))
+                        hint_by_role = {
+                            "body": "dense_body",
+                            "illustrated_body": "figure_heavy",
+                            "toc": "toc_like",
+                            "title_or_frontmatter": "sparse_anchored",
+                            "chapter_opener": "chapter_opener_like",
+                            "tabular": "table_or_grid",
+                            "blank": "blank",
+                        }
+                        updated_clusters = []
+                        for cl in discovery.clusters:
+                            v_role = str(role_map.get(cl.cluster_id, "")).strip().lower()
+                            new_hint = hint_by_role.get(v_role)
+                            if new_hint:
+                                updated_clusters.append(cl.model_copy(update={"hint": new_hint}))
+                            else:
+                                updated_clusters.append(cl)
+                        discovery = discovery.model_copy(update={"clusters": updated_clusters})
+                        discovery_path = evidence_store.save_run_artifact("discovery.json", discovery.model_dump())
+                        _append_trace(
+                            trace_file,
+                            {"stage": "v17_5_vlm_cluster_calibration", "role_map": role_map},
+                        )
+            finally:
+                _doc.close()
+        except Exception as exc:  # noqa: BLE001
+            _append_trace(trace_file, {"stage": "v17_5_vlm_cluster_calibration_skipped", "error": type(exc).__name__})
+    # Stage 2 (V17): Construct multi-template BookDesignSpec layered over objective GlobalDesign
+    if design_spec is None and discovery is not None:
+        pg_base = _clamp_page_geometry(spec.page_geometry, pw_def, ph_def)
+        n_book_sup = max(1, discovery.pages_analyzed)
+        base_body_lead_pt = max(
+            2.0, float(template.body_leading_pt) - float(template.body_size_pt) * measured_linebox_ratio
+        )
+        design_spec = build_design_spec_from_discovery(
+            discovery,
+            trim_width_pt=pw_def,
+            trim_height_pt=ph_def,
+            source_sha256=program.source_sha256,
+            body_linebox_ratio=measured_linebox_ratio,
+            body_size_pt=EvidenceValue(
+                value=float(template.body_size_pt),
+                unit="pt",
+                source="s2_s3_metrology",
+                provenance_kind="statistical",
+                confidence=0.90,
+                support_count=n_book_sup,
+                locked=True,
+            ),
+            body_leading_pt=EvidenceValue(
+                value=round(base_body_lead_pt, 2),
+                unit="pt",
+                source="s2_s3_metrology",
+                provenance_kind="statistical",
+                confidence=0.82,
+                support_count=n_book_sup,
+                locked=False,
+            ),
+            margin_inner_pt=EvidenceValue(
+                value=pg_base.margin_inner_pt,
+                unit="pt",
+                source="book_geometry_consensus",
+                provenance_kind="statistical",
+                confidence=0.84,
+                support_count=n_book_sup,
+                locked=False,
+            ),
+            margin_outer_pt=EvidenceValue(
+                value=pg_base.margin_outer_pt,
+                unit="pt",
+                source="book_geometry_consensus",
+                provenance_kind="statistical",
+                confidence=0.84,
+                support_count=n_book_sup,
+                locked=False,
+            ),
+            margin_top_pt=EvidenceValue(
+                value=pg_base.margin_top_pt,
+                unit="pt",
+                source="book_geometry_consensus",
+                provenance_kind="statistical",
+                confidence=0.84,
+                support_count=n_book_sup,
+                locked=False,
+            ),
+            margin_bottom_pt=EvidenceValue(
+                value=pg_base.margin_bottom_pt,
+                unit="pt",
+                source="book_geometry_consensus",
+                provenance_kind="statistical",
+                confidence=0.84,
+                support_count=n_book_sup,
+                locked=False,
+            ),
+        )
+        design_spec.global_design.language = language
+        design_spec.global_design.period_char = spec.period_char
+        design_spec.global_design.body_font = palette.songti_family
+        design_spec.global_design.heading_font = palette.heiti_family
+        design_spec.global_design.secondary_font = palette.kaiti_family
+    # Stage 2B (V18.0): Whole-Book Visual Style Discovery + Multi-source paired role-level font verification
+    # + 1-shot Typst preflight font resolution eliminating silent fallback!
+    role_font_matches: dict[str, Any] = {}
+    font_preflight_report: dict[str, Any] = {}
+    _active_cjk_font_path: str | None = None
+    _active_cjk_font_face_index: int = 0
+    if spec_cache_hit and cache_dir is not None and "role_font_matches.json" in cache_files:
+        role_font_matches = json.loads((cache_dir / "role_font_matches.json").read_text())
+        font_preflight_report = role_font_matches.get("_preflight", {})
+        evidence_store.save_run_artifact("role_font_matches.json", role_font_matches)
+    if not spec_cache_hit:
+        try:
+            _cat = discover_multiscript_catalog()
+            body_samples: list[RoleFontSample] = []
+            heading_samples: list[RoleFontSample] = []
+            # Pass 1: collect up to 2 clean body lines per page (up to 8 total) for train + held-out split
+            for _pg in program.content.get("pages", []):
+                _pno = int(_pg["page_number"])
+                _sg = scan_grays.get(_pno)
+                if _sg is None or _sg.size == 0:
+                    continue
+                _pw = float(_pg.get("width_bp", pw_def))
+                _ph = float(_pg.get("height_bp", ph_def))
+                _sh, _sw = _sg.shape[:2]
+                _pg_body_cnt = 0
+                for _li, _ln in enumerate(_pg.get("lines") or []):
+                    if _ln.get("is_watermark_artifact") or _ln.get("is_formula"):
+                        continue
+                    _sid = str(_ln.get("style_id") or "body")
+                    _txt = str(_ln.get("text") or "").strip()
+                    _bb = _ln.get("source_bbox_bp")
+                    if not _bb or len(_bb) != 4:
+                        continue
+                    _x0, _y0, _x1, _y1 = (float(v) for v in _bb)
+                    if _y0 < 0.10 * _ph or _y1 > 0.90 * _ph:
+                        continue
+                    px0 = max(0, int(_x0 * _sw / max(_pw, 1.0)) - 2)
+                    py0 = max(0, int(_y0 * _sh / max(_ph, 1.0)) - 2)
+                    px1 = min(_sw, int(_x1 * _sw / max(_pw, 1.0)) + 2)
+                    py1 = min(_sh, int(_y1 * _sh / max(_ph, 1.0)) + 2)
+                    if px1 <= px0 + 18 or py1 <= py0 + 6:
+                        continue
+                    if _sid == "body" and len(_txt) >= 10 and (_x1 - _x0) >= 0.45 * _pw and _pg_body_cnt < 2 and len(body_samples) < 8:
+                        body_samples.append(
+                            RoleFontSample(
+                                page_number=_pno,
+                                line_id=str(_ln.get("line_id") or f"L{_li + 1}"),
+                                text=_txt,
+                                crop_gray=_sg[py0:py1, px0:px1].copy(),
+                                width_bp=_x1 - _x0,
+                                height_bp=_y1 - _y0,
                             )
-                            _pg_body_cnt += 1
-                        elif (
-                            ("head" in _sid.lower() or "title" in _sid.lower() or (_y1 - _y0) >= float(template.body_size_pt) * 1.18)
-                            and 3 <= len(_txt) <= 28
-                            and len(heading_samples) < 6
-                        ):
-                            heading_samples.append(
-                                RoleFontSample(
-                                    page_number=_pno,
-                                    line_id=str(_ln.get("line_id") or f"L{_li + 1}"),
-                                    text=_txt,
-                                    crop_gray=_sg[py0:py1, px0:px1].copy(),
-                                    width_bp=_x1 - _x0,
-                                    height_bp=_y1 - _y0,
-                                )
+                        )
+                        _pg_body_cnt += 1
+                    elif (
+                        ("head" in _sid.lower() or "title" in _sid.lower() or (_y1 - _y0) >= float(template.body_size_pt) * 1.18)
+                        and 3 <= len(_txt) <= 28
+                        and len(heading_samples) < 6
+                    ):
+                        heading_samples.append(
+                            RoleFontSample(
+                                page_number=_pno,
+                                line_id=str(_ln.get("line_id") or f"L{_li + 1}"),
+                                text=_txt,
+                                crop_gray=_sg[py0:py1, px0:px1].copy(),
+                                width_bp=_x1 - _x0,
+                                height_bp=_y1 - _y0,
                             )
-                theme_dirty = False
-                if body_samples:
-                    _body_cat = (
-                        "cjk_heiti"
-                        if inferred_fonts.body_script_class == "heiti"
+                        )
+            theme_dirty = False
+            if body_samples:
+                _body_cat = (
+                    "cjk_heiti"
+                    if inferred_fonts.body_script_class == "heiti"
+                    else (
+                        "cjk_kaiti"
+                        if inferred_fonts.body_script_class == "kaiti"
                         else (
-                            "cjk_kaiti"
-                            if inferred_fonts.body_script_class == "kaiti"
-                            else (
-                                "cjk_fangsong"
-                                if inferred_fonts.body_script_class == "fangsong"
-                                else "cjk_songti"
-                            )
+                            "cjk_fangsong"
+                            if inferred_fonts.body_script_class == "fangsong"
+                            else "cjk_songti"
                         )
                     )
-                    # Multi-source candidate pool: Incumbent + S4 Top-6 + ONNX mapped + catalog (NO blind [:5] truncation!)
-                    _base_body = (inferred_fonts.body_cjk_family, inferred_fonts.body_cjk_weight)
-                    _cands: list[tuple[str, str]] = [_base_body]
-                    for _s4_fam in (s4_rankings or [])[:6]:
-                        if _s4_fam and _cat.has_family(_s4_fam):
-                            _cands.append((_s4_fam, "regular"))
-                    for _fe in _cat.by_category(_body_cat):  # type: ignore[arg-type]
-                        _cands.append((_fe.family, "regular"))
-                        if "medium" in [w.lower() for w in _fe.weights] and len(_cands) < 12:
-                            _cands.append((_fe.family, "medium"))
-                    _bm = match_role_font_with_real_typst(
-                        "body",
-                        body_samples,
-                        _cands[:10],
-                        font_size_pt=float(template.body_size_pt),
-                        latin_family=inferred_fonts.latin_serif_family,
-                        catalog=_cat,
-                        ppi=144.0,
-                        vlm_config=vlm_config if vlm_is_configured(vlm_config) else None,
-                        enable_vlm_tiebreak=bool(vlm_is_configured(vlm_config)),
-                        baseline_candidate=_base_body,
-                    )
-                    role_font_matches["body"] = _bm.model_dump()
-                    if _bm.should_replace_incumbent:
-                        inferred_fonts = inferred_fonts.model_copy(
-                            update={"body_cjk_family": _bm.cjk_family, "body_cjk_weight": _bm.font_weight}
-                        )
-                        theme_dirty = True
-                        if design_spec is not None:
-                            design_spec.global_design.body_font = _bm.cjk_family
-
-                if heading_samples:
-                    # Keep height-coherent heading cluster (do not mix 31pt cover titles with 11pt subheadings!)
-                    _h_med = float(np.median([s.height_bp for s in heading_samples]))
-                    _coh_h = [s for s in heading_samples if 0.72 * _h_med <= s.height_bp <= 1.32 * _h_med]
-                    if _coh_h:
-                        heading_samples = _coh_h
-                    _base_head = (inferred_fonts.heading_cjk_family, inferred_fonts.heading_cjk_weight)
-                    _h_cands: list[tuple[str, str]] = [_base_head, (inferred_fonts.heading_cjk_family, "regular")]
-                    for _fe in _cat.by_category("cjk_heiti")[:4]:
-                        _h_cands.append((_fe.family, "bold"))
-                        _h_cands.append((_fe.family, "regular"))
-                    for _fe in _cat.by_category("cjk_songti")[:2]:
-                        _h_cands.append((_fe.family, "bold"))
-                    _h_sz = float(np.median([s.height_bp for s in heading_samples]))
-                    _h_sz = max(float(template.body_size_pt) * 1.05, min(28.0, _h_sz))
-                    _hm = match_role_font_with_real_typst(
-                        "heading",
-                        heading_samples,
-                        _h_cands[:8],
-                        font_size_pt=_h_sz,
-                        latin_family=inferred_fonts.latin_sans_family,
-                        catalog=_cat,
-                        ppi=144.0,
-                        vlm_config=None,
-                        enable_vlm_tiebreak=False,
-                        baseline_candidate=_base_head,
-                    )
-                    role_font_matches["heading"] = _hm.model_dump()
-                    if _hm.should_replace_incumbent:
-                        inferred_fonts = inferred_fonts.model_copy(
-                            update={"heading_cjk_family": _hm.cjk_family, "heading_cjk_weight": _hm.font_weight}
-                        )
-                        theme_dirty = True
-                        if design_spec is not None:
-                            design_spec.global_design.heading_font = _hm.cjk_family
-
-                # 1-shot Typst preflight verification across all 6 roles (fixes silent fallbacks like
-                # `Source Han Sans` -> `Source Han Sans CN` and `TeX Gyre Cursor` -> verified mono face!)
-                palette = _merge_inferred_fonts_into_palette(palette, inferred_fonts, _cat)
-                _req_fams = {
-                    "body": inferred_fonts.body_cjk_family,
-                    "heading": inferred_fonts.heading_cjk_family,
-                    "secondary": inferred_fonts.secondary_cjk_family,
-                    "latin_serif": inferred_fonts.latin_serif_family,
-                    "latin_sans": inferred_fonts.latin_sans_family,
-                    "mono": inferred_fonts.latin_mono_family,
-                }
-                _res_fams, _pf_dirs, font_preflight_report = preflight_resolve_typst_fonts(
-                    _req_fams,
-                    palette=palette,
-                    catalog=_cat,
                 )
-                _pf_updates: dict[str, str] = {}
-                if _res_fams.get("body") and _res_fams["body"] != inferred_fonts.body_cjk_family:
-                    _pf_updates["body_cjk_family"] = _res_fams["body"]
-                if _res_fams.get("heading") and _res_fams["heading"] != inferred_fonts.heading_cjk_family:
-                    _pf_updates["heading_cjk_family"] = _res_fams["heading"]
-                if _res_fams.get("secondary") and _res_fams["secondary"] != inferred_fonts.secondary_cjk_family:
-                    _pf_updates["secondary_cjk_family"] = _res_fams["secondary"]
-                if _res_fams.get("latin_serif") and _res_fams["latin_serif"] != inferred_fonts.latin_serif_family:
-                    _pf_updates["latin_serif_family"] = _res_fams["latin_serif"]
-                if _res_fams.get("latin_sans") and _res_fams["latin_sans"] != inferred_fonts.latin_sans_family:
-                    _pf_updates["latin_sans_family"] = _res_fams["latin_sans"]
-                if _res_fams.get("mono") and _res_fams["mono"] != inferred_fonts.latin_mono_family:
-                    _pf_updates["latin_mono_family"] = _res_fams["mono"]
-                if _pf_updates or set(_pf_dirs) != set(palette.font_dirs):
-                    if _pf_updates:
-                        inferred_fonts = inferred_fonts.model_copy(update=_pf_updates)
-                    palette = _merge_inferred_fonts_into_palette(palette, inferred_fonts, _cat)
-                    palette = palette.model_copy(update={"font_dirs": _pf_dirs})
+                # Multi-source candidate pool: Incumbent + S4 Top-6 + ONNX mapped + catalog (NO blind [:5] truncation!)
+                _base_body = (inferred_fonts.body_cjk_family, inferred_fonts.body_cjk_weight)
+                _cands: list[tuple[str, str]] = [_base_body]
+                for _s4_fam in (s4_rankings or [])[:6]:
+                    if _s4_fam and _cat.has_family(_s4_fam):
+                        _cands.append((_s4_fam, "regular"))
+                for _fe in _cat.by_category(_body_cat):  # type: ignore[arg-type]
+                    _cands.append((_fe.family, "regular"))
+                    if "medium" in [w.lower() for w in _fe.weights] and len(_cands) < 12:
+                        _cands.append((_fe.family, "medium"))
+                _bm = match_role_font_with_real_typst(
+                    "body",
+                    body_samples,
+                    _cands[:10],
+                    font_size_pt=float(template.body_size_pt),
+                    latin_family=inferred_fonts.latin_serif_family,
+                    catalog=_cat,
+                    ppi=144.0,
+                    vlm_config=vlm_config,
+                    enable_vlm_tiebreak=True,
+                    baseline_candidate=_base_body,
+                )
+                role_font_matches["body"] = _bm.model_dump()
+                if _bm.should_replace_incumbent:
+                    inferred_fonts = inferred_fonts.model_copy(
+                        update={"body_cjk_family": _bm.cjk_family, "body_cjk_weight": _bm.font_weight}
+                    )
                     theme_dirty = True
-                if v17_mode and program.content.get("pages"):
-                    style_dict, _style_crops = discover_book_visual_styles(
-                        program.content.get("pages", []),
-                        scan_grays,
-                        body_size_pt=float(template.body_size_pt),
-                        body_leading_pt=float(template.body_leading_pt),
+                    if design_spec is not None:
+                        design_spec.global_design.body_font = _bm.cjk_family
+            if heading_samples:
+                # Keep height-coherent heading cluster (do not mix 31pt cover titles with 11pt subheadings!)
+                _h_med = float(np.median([s.height_bp for s in heading_samples]))
+                _coh_h = [s for s in heading_samples if 0.72 * _h_med <= s.height_bp <= 1.32 * _h_med]
+                if _coh_h:
+                    heading_samples = _coh_h
+                _base_head = (inferred_fonts.heading_cjk_family, inferred_fonts.heading_cjk_weight)
+                _h_cands: list[tuple[str, str]] = [_base_head, (inferred_fonts.heading_cjk_family, "regular")]
+                for _fe in _cat.by_category("cjk_heiti")[:4]:
+                    _h_cands.append((_fe.family, "bold"))
+                    _h_cands.append((_fe.family, "regular"))
+                for _fe in _cat.by_category("cjk_songti")[:2]:
+                    _h_cands.append((_fe.family, "bold"))
+                _h_sz = float(np.median([s.height_bp for s in heading_samples]))
+                _h_sz = max(float(template.body_size_pt) * 1.05, min(28.0, _h_sz))
+                _hm = match_role_font_with_real_typst(
+                    "heading",
+                    heading_samples,
+                    _h_cands[:8],
+                    font_size_pt=_h_sz,
+                    latin_family=inferred_fonts.latin_sans_family,
+                    catalog=_cat,
+                    ppi=144.0,
+                    vlm_config=None,
+                    enable_vlm_tiebreak=False,
+                    baseline_candidate=_base_head,
+                )
+                role_font_matches["heading"] = _hm.model_dump()
+                if _hm.should_replace_incumbent:
+                    inferred_fonts = inferred_fonts.model_copy(
+                        update={"heading_cjk_family": _hm.cjk_family, "heading_cjk_weight": _hm.font_weight}
+                    )
+                    theme_dirty = True
+                    if design_spec is not None:
+                        design_spec.global_design.heading_font = _hm.cjk_family
+            # 1-shot Typst preflight verification across all 6 roles (fixes silent fallbacks like
+            # `Source Han Sans` -> `Source Han Sans CN` and `TeX Gyre Cursor` -> verified mono face!)
+            palette = _merge_inferred_fonts_into_palette(palette, inferred_fonts, _cat)
+            _req_fams = {
+                "body": inferred_fonts.body_cjk_family,
+                "heading": inferred_fonts.heading_cjk_family,
+                "secondary": inferred_fonts.secondary_cjk_family,
+                "latin_serif": inferred_fonts.latin_serif_family,
+                "latin_sans": inferred_fonts.latin_sans_family,
+                "mono": inferred_fonts.latin_mono_family,
+            }
+            _res_fams, _pf_dirs, font_preflight_report = preflight_resolve_typst_fonts(
+                _req_fams,
+                palette=palette,
+                catalog=_cat,
+            )
+            _pf_updates: dict[str, str] = {}
+            if _res_fams.get("body") and _res_fams["body"] != inferred_fonts.body_cjk_family:
+                _pf_updates["body_cjk_family"] = _res_fams["body"]
+            if _res_fams.get("heading") and _res_fams["heading"] != inferred_fonts.heading_cjk_family:
+                _pf_updates["heading_cjk_family"] = _res_fams["heading"]
+            if _res_fams.get("secondary") and _res_fams["secondary"] != inferred_fonts.secondary_cjk_family:
+                _pf_updates["secondary_cjk_family"] = _res_fams["secondary"]
+            if _res_fams.get("latin_serif") and _res_fams["latin_serif"] != inferred_fonts.latin_serif_family:
+                _pf_updates["latin_serif_family"] = _res_fams["latin_serif"]
+            if _res_fams.get("latin_sans") and _res_fams["latin_sans"] != inferred_fonts.latin_sans_family:
+                _pf_updates["latin_sans_family"] = _res_fams["latin_sans"]
+            if _res_fams.get("mono") and _res_fams["mono"] != inferred_fonts.latin_mono_family:
+                _pf_updates["latin_mono_family"] = _res_fams["mono"]
+            if _pf_updates or set(_pf_dirs) != set(palette.font_dirs):
+                if _pf_updates:
+                    inferred_fonts = inferred_fonts.model_copy(update=_pf_updates)
+                palette = _merge_inferred_fonts_into_palette(palette, inferred_fonts, _cat)
+                palette = palette.model_copy(update={"font_dirs": _pf_dirs})
+                theme_dirty = True
+            if program.content.get("pages"):
+                style_dict, _style_crops = discover_book_visual_styles(
+                    program.content.get("pages", []),
+                    scan_grays,
+                    body_size_pt=float(template.body_size_pt),
+                    body_leading_pt=float(template.body_leading_pt),
+                    body_family=inferred_fonts.body_cjk_family,
+                    heading_family=inferred_fonts.heading_cjk_family,
+                    secondary_family=inferred_fonts.secondary_cjk_family,
+                    latin_serif_family=inferred_fonts.latin_serif_family,
+                    latin_sans_family=inferred_fonts.latin_sans_family,
+                    mono_family=inferred_fonts.latin_mono_family,
+                )
+                if len(style_dict.styles) >= 2:
+                    style_dict = interpret_visual_styles_vlm(
+                        style_dict,
+                        _style_crops,
+                        vlm_config=vlm_config,
+                        call_vlm_fn=call_mllm_vision,
                         body_family=inferred_fonts.body_cjk_family,
                         heading_family=inferred_fonts.heading_cjk_family,
                         secondary_family=inferred_fonts.secondary_cjk_family,
@@ -3806,59 +3828,45 @@ def run_hierarchical_vlm_harness(
                         latin_sans_family=inferred_fonts.latin_sans_family,
                         mono_family=inferred_fonts.latin_mono_family,
                     )
-                    if vlm_is_configured(vlm_config) and len(style_dict.styles) >= 2:
-                        style_dict = interpret_visual_styles_vlm(
-                            style_dict,
-                            _style_crops,
-                            vlm_config=vlm_config,
-                            call_vlm_fn=call_mllm_vision,
-                            body_family=inferred_fonts.body_cjk_family,
-                            heading_family=inferred_fonts.heading_cjk_family,
-                            secondary_family=inferred_fonts.secondary_cjk_family,
-                            latin_serif_family=inferred_fonts.latin_serif_family,
-                            latin_sans_family=inferred_fonts.latin_sans_family,
-                            mono_family=inferred_fonts.latin_mono_family,
-                        )
-                    style_dict = match_style_dictionary_fonts(
-                        style_dict,
-                        program.content.get("pages", []),
-                        scan_grays,
-                        catalog=_cat,
-                        s4_rankings=s4_rankings,
-                        ppi=144.0,
-                        vlm_config=vlm_config if vlm_is_configured(vlm_config) else None,
-                    )
-                    theme_dirty = True
-                if theme_dirty:
-                    theme_typ = compile_book_theme_typst(
-                        spec,
-                        palette,
-                        template,
-                        program,
-                        inferred_fonts=inferred_fonts,
-                        use_mitex=use_mitex,
-                        style_dict=style_dict,
-                    )
-                    theme_path.write_text(theme_typ, encoding="utf-8")
-                if style_dict is not None and evidence_store is not None:
-                    style_dictionary_path = evidence_store.save_run_artifact(
-                        "style_dictionary.json", style_dict.model_dump()
-                    )
-                # Resolve concrete CJK font file path for `separate_text=True` inside diagram revectorization
-                for _fe in _cat.families:
-                    if (
-                        (_fe.family.lower() == palette.songti_family.lower() or _fe.typst_family.lower() == palette.songti_family.lower())
-                        and _fe.sample_path
-                        and Path(_fe.sample_path).is_file()
-                    ):
-                        _active_cjk_font_path = _fe.sample_path
-                        break
-                if evidence_store is not None:
-                    role_font_matches["_preflight"] = font_preflight_report
-                    evidence_store.save_run_artifact("role_font_matches.json", role_font_matches)
-            except Exception as exc:  # noqa: BLE001
-                _append_trace(trace_file, {"stage": "v17_6_role_font_match_skipped", "error": type(exc).__name__})
-        _mark_timing("stage2_book_design")
+                style_dict = match_style_dictionary_fonts(
+                    style_dict,
+                    program.content.get("pages", []),
+                    scan_grays,
+                    catalog=_cat,
+                    s4_rankings=s4_rankings,
+                    ppi=144.0,
+                    vlm_config=vlm_config,
+                )
+                theme_dirty = True
+            if theme_dirty:
+                theme_typ = compile_book_theme_typst(
+                    spec,
+                    palette,
+                    template,
+                    program,
+                    inferred_fonts=inferred_fonts,
+                    use_mitex=use_mitex,
+                    style_dict=style_dict,
+                )
+                theme_path.write_text(theme_typ, encoding="utf-8")
+            if style_dict is not None:
+                style_dictionary_path = evidence_store.save_run_artifact(
+                    "style_dictionary.json", style_dict.model_dump()
+                )
+            # Resolve concrete CJK font file path for `separate_text=True` inside diagram revectorization
+            for _fe in _cat.families:
+                if (
+                    (_fe.family.lower() == palette.songti_family.lower() or _fe.typst_family.lower() == palette.songti_family.lower())
+                    and _fe.sample_path
+                    and Path(_fe.sample_path).is_file()
+                ):
+                    _active_cjk_font_path = _fe.sample_path
+                    break
+            role_font_matches["_preflight"] = font_preflight_report
+            evidence_store.save_run_artifact("role_font_matches.json", role_font_matches)
+        except Exception as exc:  # noqa: BLE001
+            _append_trace(trace_file, {"stage": "v17_6_role_font_match_skipped", "error": type(exc).__name__})
+    _mark_timing("stage2_book_design")
 
     m_lb_final = re.search(r"#let BODY_LINEBOX_RATIO = ([\d.]+)", theme_typ)
     active_linebox_ratio = float(m_lb_final.group(1)) if m_lb_final else 0.80
@@ -3867,7 +3875,7 @@ def run_hierarchical_vlm_harness(
 
     # V18.0: Keep auto-discovered `toc_row_gap_pt` synchronized with the post-Stage-2B active font's
     # true Typst linebox ratio (do NOT override explicit caller-supplied `book_design_spec`!).
-    if v17_mode and design_spec is not None and book_design_spec is None and abs(active_linebox_ratio - 0.80) > 0.02:
+    if not spec_cache_hit and design_spec is not None and book_design_spec is None and abs(active_linebox_ratio - 0.80) > 0.02:
         for _tmpl in design_spec.templates.values():
             if _tmpl.semantic_role == "toc" and _tmpl.toc_row_gap_pt is not None:
                 _toc_sz = float(_tmpl.toc_font_size_pt or template.body_size_pt)
@@ -3888,7 +3896,7 @@ def run_hierarchical_vlm_harness(
         base_mb = pg_spec.margin_bottom_pt
         g_des = global_override if global_override is not None else (design_spec.global_design if design_spec else None)
         vlm_ptype = st_dict["plan"].page_type if st_dict.get("plan") is not None else None
-        if v17_mode and st_dict.get("template") is not None and g_des is not None:
+        if st_dict.get("template") is not None and g_des is not None:
             eff_g = resolve_effective_page_geometry(
                 st_dict["template"],
                 g_des,
@@ -3953,9 +3961,12 @@ def run_hierarchical_vlm_harness(
         tmpl_match = None
         init_solver_params = TypographyParams()
         page_feat = None
-        if v17_mode and discovery is not None and design_spec is not None:
+        # Matching and semantic reconciliation can register new templates. On a
+        # cache hit an exceptional page must never teach the next target page.
+        page_design = design_spec.model_copy(deep=True) if spec_cache_hit and design_spec else design_spec
+        if discovery is not None and page_design is not None:
             page_feat = extract_page_layout_features(scan_g, page_number=pnum, width_bp=pw, height_bp=ph)
-            page_tmpl, tmpl_match = match_or_register_page_template(page_feat, discovery, design_spec)
+            page_tmpl, tmpl_match = match_or_register_page_template(page_feat, discovery, page_design)
             eff_g = resolve_effective_page_geometry(
                 page_tmpl,
                 design_spec.global_design,
@@ -3985,7 +3996,7 @@ def run_hierarchical_vlm_harness(
         prebuilt_tables: dict[int, tuple[str, list[str]]] = {}
         nt_blocks = prog_page.get("nontext_blocks", []) or []
         n_tbls_on_page = sum(1 for nt in nt_blocks if nt.get("kind") == "table")
-        if enable_table_subinspector and n_tbls_on_page > 0 and vlm_is_configured(vlm_config):
+        if enable_table_subinspector and n_tbls_on_page > 0:
             for nt_idx, nt in enumerate(nt_blocks):
                 if nt.get("kind") != "table":
                     continue
@@ -4063,7 +4074,7 @@ def run_hierarchical_vlm_harness(
         )
         # V17.5 Robust Joint Body Frame Estimation (Common-Frame-First + Region Reprojection!)
         frame_est = None
-        if v17_mode and (page_tmpl is None or page_tmpl.layout_mode != "blank"):
+        if page_tmpl is None or page_tmpl.layout_mode != "blank":
             g_ml_p = pg_locked.margin_inner_pt if is_odd else pg_locked.margin_outer_pt
             g_mr_p = pg_locked.margin_outer_pt if is_odd else pg_locked.margin_inner_pt
             tmpl_locked_frame = bool(
@@ -4124,10 +4135,11 @@ def run_hierarchical_vlm_harness(
         ]
         if len(formula_refs) > len(ref_formulas):
             ref_formulas = [item.latex for item in formula_refs]
-        fragments = collect_fragments(prog_page, page_layout_boxes or []) if v17_mode else []
+        fragments = collect_fragments(prog_page, page_layout_boxes or [])
         manifest_txt += source_fragment_prompt(fragments)
+        manifest_txt += margin_strip_prompt(measure_strips(prog_page, m_l, m_r))
         figures = figure_catalog(prog_page, asset_dir)
-        if v17_mode and figures:
+        if figures:
             manifest_txt += "\n" + compound_side_prompt() + "\n" + spatial_hints(prog_page, figures)
         expected_figs = collect_expected_figures(prog_page, asset_dir)
         expected_tables = len(re.findall(r"\[TABLE #\d+\]", manifest_txt))
@@ -4146,37 +4158,36 @@ def run_hierarchical_vlm_harness(
             cv2.resize(scan_g, (max(200, round(sw_i * sc_img)), max(280, round(sh_i * sc_img))), interpolation=cv2.INTER_AREA),
             cv2.COLOR_GRAY2BGR,
         )
-        if v17_mode and evidence_store is not None:
-            pe = PageEvidence(
-                page_number=pnum,
-                width_bp=pw,
-                height_bp=ph,
-                dpi=float(ppi),
-                ink_ratio=float(page_feat.ink_ratio) if page_feat is not None else 0.0,
-                is_blank_candidate=bool(page_feat.is_blank) if page_feat is not None else False,
-                ocr_line_count=len([ln for ln in (prog_page.get("lines") or []) if not ln.get("is_watermark_artifact")]),
-                layout_box_count=len(page_layout_boxes),
-                formula_count=len(ref_formulas),
-                table_count=expected_tables,
-                figure_count=len(figures),
-                char_boxes_measured=True,
-                measurements={
-                    "margin_left": EvidenceValue(
-                        value=m_l, unit="pt", source="template_geometry", provenance_kind="statistical",
-                        confidence=0.84, page_id=pnum, applicable_scope="page",
-                    ),
-                    "margin_right": EvidenceValue(
-                        value=m_r, unit="pt", source="template_geometry", provenance_kind="statistical",
-                        confidence=0.84, page_id=pnum, applicable_scope="page",
-                    ),
-                    "body_width": EvidenceValue(
-                        value=round(max(80.0, pw - m_l - m_r), 2), unit="pt", source="template_geometry",
-                        provenance_kind="statistical", confidence=0.78, page_id=pnum, applicable_scope="page",
-                        locked=False,
-                    ),
-                },
-            )
-            evidence_store.save_page_evidence(pe, module_version="17.0")
+        pe = PageEvidence(
+            page_number=pnum,
+            width_bp=pw,
+            height_bp=ph,
+            dpi=float(ppi),
+            ink_ratio=float(page_feat.ink_ratio) if page_feat is not None else 0.0,
+            is_blank_candidate=bool(page_feat.is_blank) if page_feat is not None else False,
+            ocr_line_count=len([ln for ln in (prog_page.get("lines") or []) if not ln.get("is_watermark_artifact")]),
+            layout_box_count=len(page_layout_boxes),
+            formula_count=len(ref_formulas),
+            table_count=expected_tables,
+            figure_count=len(figures),
+            char_boxes_measured=True,
+            measurements={
+                "margin_left": EvidenceValue(
+                    value=m_l, unit="pt", source="template_geometry", provenance_kind="statistical",
+                    confidence=0.84, page_id=pnum, applicable_scope="page",
+                ),
+                "margin_right": EvidenceValue(
+                    value=m_r, unit="pt", source="template_geometry", provenance_kind="statistical",
+                    confidence=0.84, page_id=pnum, applicable_scope="page",
+                ),
+                "body_width": EvidenceValue(
+                    value=round(max(80.0, pw - m_l - m_r), 2), unit="pt", source="template_geometry",
+                    provenance_kind="statistical", confidence=0.78, page_id=pnum, applicable_scope="page",
+                    locked=False,
+                ),
+            },
+        )
+        evidence_store.save_page_evidence(pe, module_version="17.0")
 
         page_states.append(
             {
@@ -4198,6 +4209,7 @@ def run_hierarchical_vlm_harness(
                 "template_id": page_tmpl.template_id if page_tmpl is not None else None,
                 "template_match": tmpl_match,
                 "page_feat": page_feat,
+                "page_design": page_design,
                 "frame_estimate": frame_est,
                 "global_m_l": pg_locked.margin_inner_pt if is_odd else pg_locked.margin_outer_pt,
                 "global_m_r": pg_locked.margin_outer_pt if is_odd else pg_locked.margin_inner_pt,
@@ -4239,23 +4251,22 @@ def run_hierarchical_vlm_harness(
             }
         )
 
-    if v17_mode and evidence_store is not None:
-        if design_spec is not None:
-            evidence_store.save_json_artifact("verified_book_design", design_spec.model_dump(), module_version="17.1")
-            book_design_path = evidence_store.save_run_artifact("book_design.json", design_spec.model_dump())
-        template_assignments_path = evidence_store.save_run_artifact(
-            "template_assignments.json", template_assignments
-        )
+    if design_spec is not None:
+        evidence_store.save_json_artifact("verified_book_design", design_spec.model_dump(), module_version="17.1")
+        book_design_path = evidence_store.save_run_artifact("book_design.json", design_spec.model_dump())
+    template_assignments_path = evidence_store.save_run_artifact(
+        "template_assignments.json", template_assignments
+    )
 
     def _plan_to_grounded_ir(st: dict[str, Any], plan: PagePlan) -> PageIR:
         """Lift `PagePlan` into a template-reconciled, frame-consistent, scan-grounded `PageIR`."""
         # V17.5: Reconcile visual cluster template against real VLM semantic `plan.page_type`!
-        if v17_mode and design_spec is not None and st.get("template") is not None and st.get("template_match") is not None:
+        if design_spec is not None and st.get("template") is not None and st.get("template_match") is not None:
             resolved_t, res_rec = reconcile_page_template_with_vlm_semantics(
                 page_number=st["pnum"],
                 current_template=st["template"],
                 match=st["template_match"],
-                design_spec=design_spec,
+                design_spec=st["page_design"],
                 vlm_page_type=plan.page_type,
                 page_feat=st.get("page_feat"),
             )
@@ -4373,56 +4384,68 @@ def run_hierarchical_vlm_harness(
                     calibrate_code_size(node, st["source_page"], family, tuple(palette.font_dirs))
         return pir
 
+    def _page_call(st: dict[str, Any], prompt: str, images: list[np.ndarray], rnd: int, budget: int = 4096) -> str | None:
+        """Discard token-limited replies before a valid-looking prefix can become a candidate."""
+        status: dict[str, Any] = {}
+        retry = st.pop("truncated", False)
+        if retry:
+            prompt += "\n" + truncated_plan_prompt()
+        raw = call_mllm_vision(prompt, images, vlm_config, max_tokens=min(budget, vlm_config.max_tokens),
+                               temperature=0.2 if retry else 0.0, diagnostics=status)
+        outcome = status.get("outcome")
+        if outcome == "truncated":
+            st["truncated"] = True
+            _append_trace(trace_file, {"stage": "vlm_truncated", "page": st["pnum"], "round": rnd})
+            return None
+        if outcome and outcome not in {"received", "empty_response"}:
+            _append_trace(trace_file, {"stage": "vlm_unavailable", "page": st["pnum"],
+                                       "round": rnd, "outcome": outcome})
+            raise RuntimeError(f"VLM unavailable for page {st['pnum']} in round {rnd} ({outcome})")
+        return raw
+
     def _compile_page_candidate(
         st: dict[str, Any],
-        cand_raw: str | PagePlan | PageIR,
+        cand_raw: PagePlan | PageIR,
         cur_theme_typ: str,
         rnd: int,
         allow_micro_fit: bool = False,
         solver_bounds_override: SolverParameterBounds | None = None,
     ) -> tuple[str | None, str | None, TypstCompileResult | None, int]:
-        plan: PagePlan | None = None
-        page_ir: PageIR | None = None
         if isinstance(cand_raw, PageIR):
             page_ir = cand_raw
             plan = st.get("plan")
-        elif isinstance(cand_raw, PagePlan):
+        else:
             plan = cand_raw
-            if v17_mode:
-                page_ir = _plan_to_grounded_ir(st, plan)
+            page_ir = _plan_to_grounded_ir(st, plan)
         st["trial_plan"] = plan
         st["trial_page_ir"] = page_ir
         cur_params: TypographyParams = st.get("solver_params") or TypographyParams()
 
-        if v17_mode and page_ir is not None:
-            eff_ml_c = max(18.0, st["m_l"] - 0.5 * cur_params.margin_width_delta_pt + cur_params.margin_left_delta_pt)
-            eff_mr_c = max(18.0, st["m_r"] - 0.5 * cur_params.margin_width_delta_pt + cur_params.margin_right_delta_pt)
-            active_regs = (
-                reproject_text_regions_to_frame(
-                    st.get("text_regions"),
-                    page_width_pt=st["pw"],
-                    frame_left_pt=eff_ml_c,
-                    frame_right_pt=st["pw"] - eff_mr_c,
-                    body_size_pt=float(template.body_size_pt),
-                    body_pitch_pt=float(template.body_leading_pt),
-                )
-                if st.get("text_regions")
-                else st.get("text_regions")
+        eff_ml_c = max(18.0, st["m_l"] - 0.5 * cur_params.margin_width_delta_pt + cur_params.margin_left_delta_pt)
+        eff_mr_c = max(18.0, st["m_r"] - 0.5 * cur_params.margin_width_delta_pt + cur_params.margin_right_delta_pt)
+        active_regs = (
+            reproject_text_regions_to_frame(
+                st.get("text_regions"),
+                page_width_pt=st["pw"],
+                frame_left_pt=eff_ml_c,
+                frame_right_pt=st["pw"] - eff_mr_c,
+                body_size_pt=float(template.body_size_pt),
+                body_pitch_pt=float(template.body_leading_pt),
             )
-            st["trial_regions"] = active_regs
-            raw_compiled = compile_page_ir(
-                page_ir,
-                figures=st["figures"],
-                regions=active_regs,
-                use_mitex=use_mitex,
-                template=st.get("template"),
-                solver_params=cur_params,
-                default_body_style_id=style_dict.body_style_id if style_dict is not None else "S01",
-            )
-            eff_page_type = page_ir.semantic_role if page_ir.semantic_role != "body" else (plan.page_type if plan else None)
-        else:
-            raw_compiled = plan.compile() if plan is not None else str(cand_raw)
-            eff_page_type = plan.page_type if plan else None
+            if st.get("text_regions")
+            else st.get("text_regions")
+        )
+        st["trial_regions"] = active_regs
+        raw_compiled = compile_page_ir(
+            page_ir,
+            figures=st["figures"],
+            regions=active_regs,
+            use_mitex=use_mitex,
+            template=st.get("template"),
+            solver_params=cur_params,
+            default_body_style_id=style_dict.body_style_id if style_dict is not None else "S01",
+        )
+        eff_page_type = page_ir.semantic_role if page_ir.semantic_role != "body" else (plan.page_type if plan else None)
 
         cand_body, violations, s_err = enforce_page_hierarchy_constraints(
             fix_spacing_call(raw_compiled),
@@ -4480,7 +4503,7 @@ def run_hierarchical_vlm_harness(
                         res.page_count == 1
                         and plan is not None
                         and plan.page_type in STANDALONE_PAGE_TYPES
-                        and not (page_ir is not None and page_ir.layout_mode == "anchored")
+                        and page_ir.layout_mode != "anchored"
                     ):
                         sp_body, sp_setup, sp_res, sp_outcome = try_standalone_spacing_variant(
                             plan=plan,
@@ -4543,10 +4566,8 @@ def run_hierarchical_vlm_harness(
                             res = sp_res
 
                     # V17 Stage 4: Real Typst-in-the-loop constraint solver (replaces crude hardcoded fit_schedule!)
-                    should_run_v17_solver = bool(
-                        v17_mode
-                        and page_ir is not None
-                        and page_ir.layout_mode != "blank"
+                    run_solver = bool(
+                        page_ir.layout_mode != "blank"
                         and (
                             res.page_count > 1
                             or solver_bounds_override is not None
@@ -4554,7 +4575,7 @@ def run_hierarchical_vlm_harness(
                             or allow_micro_fit
                         )
                     )
-                    if should_run_v17_solver and page_ir is not None:
+                    if run_solver:
                         s_bounds = solver_bounds_override or SolverParameterBounds.from_evidence(
                             leading_evidence=design_spec.global_design.base_leading_pt if design_spec else None,
                         )
@@ -4625,9 +4646,8 @@ def run_hierarchical_vlm_harness(
                             split_slots_fn=_split_page_slots,
                         )
                         st["solver_evaluations"] = int(st.get("solver_evaluations", 0)) + solve_out.evaluations
-                        if evidence_store is not None:
-                            for tr in solve_out.trace_records:
-                                evidence_store.append_trace_line("solver_trace.jsonl", tr)
+                        for tr in solve_out.trace_records:
+                            evidence_store.append_trace_line("solver_trace.jsonl", tr)
                         _append_trace(
                             trace_file,
                             {
@@ -4655,12 +4675,6 @@ def run_hierarchical_vlm_harness(
                         else:
                             # Restore original base compile in work dir if solver kept baseline
                             res = compile_book_typst(full_doc, palette, st["p_work"], ppi=ppi)
-                    elif not v17_mode:
-                        setup, res = _fit_legacy_overflow(
-                            st, res, setup, allow_micro_fit=allow_micro_fit, hdr_c=hdr_c,
-                            ftr_c=ftr_c, cur_theme_typ=cur_theme_typ, clean_body=clean_body,
-                            full_doc=full_doc, palette=palette, ppi=ppi, trace_file=trace_file,
-                        )
                     return cand_body, setup, res, violations
                 except Exception as exc:  # noqa: BLE001
                     err_msg = typst_error(exc)
@@ -4683,24 +4697,21 @@ def run_hierarchical_vlm_harness(
                     if plan is None:
                         return None, None, None, violations
                     fix_p = repair_plan_prompt(plan.numbered(), detailed_err, use_mitex=use_mitex)
-                    reply = call_mllm_vision(fix_p, [], vlm_config, max_tokens=4096, temperature=0.0)
+                    reply = _page_call(st, fix_p, [], rnd)
                     try:
                         revised = plan.patch(unwrap_plan_response(reply))
-                        if v17_mode:
-                            revised = expand_references(revised, st["fragments"]).separate_figure_text()
-                            page_ir = st["trial_page_ir"] = _plan_to_grounded_ir(st, revised)
-                            fixed = fix_spacing_call(
-                                compile_page_ir(
-                                    page_ir,
-                                    figures=st["figures"],
-                                    regions=st.get("text_regions"),
-                                    use_mitex=use_mitex,
-                                    template=st.get("template"),
-                                    solver_params=cur_params,
-                                )
+                        revised = expand_references(revised, st["fragments"]).separate_figure_text()
+                        page_ir = st["trial_page_ir"] = _plan_to_grounded_ir(st, revised)
+                        fixed = fix_spacing_call(
+                            compile_page_ir(
+                                page_ir,
+                                figures=st["figures"],
+                                regions=st.get("text_regions"),
+                                use_mitex=use_mitex,
+                                template=st.get("template"),
+                                solver_params=cur_params,
                             )
-                        else:
-                            fixed = fix_spacing_call(revised.compile())
+                        )
                     except ValueError:
                         return None, None, None, violations
                     if fixed == cand_body:
@@ -4728,12 +4739,11 @@ def run_hierarchical_vlm_harness(
         violations: int,
         rnd: int,
         qa_defects: int = 0,
-        fallback: bool = False,
         retry_recovered: bool = False,
     ) -> None:
-        ren_g = cv2.imread(comp_res.page_images[0], cv2.IMREAD_GRAYSCALE)
-        if ren_g is None:
-            raise RuntimeError(f"Missing rendered page for {st['pnum']}")
+        with pdfium.PdfDocument(comp_res.pdf_path) as trial_pdf:
+            renders = _render_pdf_range(trial_pdf, 0, comp_res.page_count, ppi)
+        ren_g = renders[0]
         trial_ir: PageIR | None = st.get("trial_page_ir")
         is_blank = bool(
             (trial_ir is not None and trial_ir.layout_mode == "blank")
@@ -4755,6 +4765,8 @@ def run_hierarchical_vlm_harness(
             is_blank_page=is_blank,
             template_id=st.get("template_id"),
         )
+        if st.get("trial_plan"):
+            tel.unverified_figures.extend(st["trial_plan"].unbound_assets())
         tel.lost_dark_region = lost_dominant_dark_region(st["scan_g"], ren_g)
         # Compute layout & physical character-alignment metrology (V17.4 scan_gray char_metrology!)
         # For verified blank pages whose scan ink was exclusively low-contrast watermark artifacts
@@ -4774,9 +4786,9 @@ def run_hierarchical_vlm_harness(
                     pdf.pages[0].chars,
                     page_count=tel.page_count,
                     regions=st.get("text_regions"),
-                    scan_gray=st["scan_g"] if v17_mode else None,
+                    scan_gray=st["scan_g"],
                 )
-        if st.get("trial_plan") is not None and not fallback:
+        if st.get("trial_plan") is not None:
             tel.region_feedback = associate_regions_to_blocks(
                 st["trial_plan"].blocks,
                 st.get("text_regions") or {},
@@ -4785,8 +4797,7 @@ def run_hierarchical_vlm_harness(
                 page_count=tel.page_count,
                 overflow_comparable_only=bool(tel.layout and tel.layout.overflow_comparable_only),
             )
-        tel.compiled_via_fallback = fallback
-        tel.compiled_via_ir = bool(v17_mode and trial_ir is not None and not fallback)
+        tel.compiled_via_ir = trial_ir is not None
         tel.rounds_executed = rnd
         tel.qa_defects_found = qa_defects
         tel.template_id = st.get("template_id")
@@ -4819,8 +4830,6 @@ def run_hierarchical_vlm_harness(
         ]
         tel.page_status = _classify_page_status(tel)
 
-        panel = _build_clean_side_by_side(st["scan_g"], ren_g)
-        spills = [cv2.imread(p, cv2.IMREAD_COLOR) for p in comp_res.page_images[1:]]
         sc = _structural_score(tel)
         selected, selection_reason = _prefer_candidate_with_reason(tel, st["best_tel"])
         _append_trace(
@@ -4833,7 +4842,6 @@ def run_hierarchical_vlm_harness(
                 "fragment_issues": tel.fragment_issues,
                 "missing_token_count": sum(tel.text_deficits.values()),
                 "bigram_recall": tel.bigram_recall,
-                "fallback": fallback,
                 "compiled_via_ir": tel.compiled_via_ir,
                 "template_id": tel.template_id,
                 "page_status": tel.page_status,
@@ -4855,12 +4863,7 @@ def run_hierarchical_vlm_harness(
         )
         if selected:
             prev_sha = str(st.get("render_sha256") or "")
-            new_sha = compute_render_artifact_sha256(
-                cand_body,
-                setup,
-                theme_typ=theme_typ,
-                figure_paths=sorted(f.path for f in (st.get("figures") or {}).values()),
-            )
+            new_sha = _render_digest(renders)
             if new_sha != prev_sha:
                 st["render_revision"] = int(st.get("render_revision", 0)) + 1
                 st["render_sha256"] = new_sha
@@ -4872,8 +4875,8 @@ def run_hierarchical_vlm_harness(
             tel.render_revision = int(st.get("render_revision", 0))
             st["cur_body"] = cand_body
             st["cur_tel"] = tel
-            st["cur_panel"] = panel
-            st["spills"] = [img for img in spills if img is not None]
+            st["cur_panel"] = _build_clean_side_by_side(st["scan_g"], ren_g)
+            st["spills"] = renders[1:]
             st["plan"] = st.get("trial_plan")
             if trial_ir is not None:
                 st["page_ir"] = trial_ir
@@ -4902,6 +4905,7 @@ def run_hierarchical_vlm_harness(
                 available_regions=avail_regs,
                 valid_block_targets=valid_targets,
             )
+            st["last_plan_failure"] = fb_empty
             _append_trace(
                 trace_file,
                 {
@@ -4912,7 +4916,7 @@ def run_hierarchical_vlm_harness(
                     "category": fb_empty.category,
                     "code": fb_empty.code,
                     "retry_after_failure": had_prior_failure,
-                    "outcome": "empty_ignored",
+                    "outcome": "empty_response",
                 },
             )
             return
@@ -4923,38 +4927,30 @@ def run_hierarchical_vlm_harness(
                 if patch
                 else PagePlan.compose(records, st["figures"], st.get("text_regions"))
             )
-            if v17_mode:
-                # Invalid source IDs must not enter figure/region recovery as literal text.
-                plan = expand_references(plan, st["fragments"])
+            # Invalid source IDs must not enter figure/region recovery as literal text.
+            plan = expand_references(plan, st["fragments"])
             try:
-                if v17_mode:
-                    separated = plan.separate_figure_text()
-                    if separated is not plan:
-                        _append_trace(trace_file, {
-                            "stage": "figure_text_separated", "page": st["pnum"], "round": rnd,
-                            "blocks": len(separated.blocks) - len(plan.blocks),
-                        })
-                        plan = separated
-                    _pir_check = _plan_to_grounded_ir(st, plan)
-                    compile_page_ir(
-                        _pir_check,
-                        figures=st["figures"],
-                        regions=st.get("text_regions"),
-                        use_mitex=use_mitex,
-                        template=st.get("template"),
-                        solver_params=st.get("solver_params"),
-                    )
-                else:
-                    plan.compile()
+                separated = plan.separate_figure_text()
+                if separated is not plan:
+                    _append_trace(trace_file, {
+                        "stage": "figure_text_separated", "page": st["pnum"], "round": rnd,
+                        "blocks": len(separated.blocks) - len(plan.blocks),
+                    })
+                    plan = separated
+                _pir_check = _plan_to_grounded_ir(st, plan)
+                compile_page_ir(
+                    _pir_check,
+                    figures=st["figures"],
+                    regions=st.get("text_regions"),
+                    use_mitex=use_mitex,
+                    template=st.get("template"),
+                    solver_params=st.get("solver_params"),
+                )
             except ValueError as ref_err:
                 err_s = str(ref_err)
                 is_fig_ref_err = "figure" in err_s.lower()
-                # Allow VLM to receive structured retry feedback on invalid region refs while rounds remain;
-                # engage local deterministic reference recovery on figure ref errors (after prior failure or
-                # on the final round) so valid semantic pages NEVER drop to OCR fallback!
                 should_recover_locally = bool(
-                    v17_mode
-                    and not patch
+                    not patch
                     and (
                         rnd >= max_rounds
                         or (had_prior_failure and is_fig_ref_err)
@@ -5069,27 +5065,16 @@ def run_hierarchical_vlm_harness(
         }
         st["compose_prompt_kwargs"] = compose_kwargs
         prompt_r1 = build_stage2_compose_prompt(**compose_kwargs)
-        st["compose_prompt"] = prompt_r1
-        raw = call_mllm_vision(prompt_r1, [st["scan_clean_bgr"]], vlm_config, max_tokens=4096, temperature=0.0)
+        raw = _page_call(st, prompt_r1, [st["scan_clean_bgr"]], 1)
         compose(st, raw, 1)
-        if st["cur_tel"] is None:
-            # Provisional OCR transcript for diagnosis only. Retry from the original scan.
-            fb_body = _build_fallback_page_body(st, st["is_odd"])
-            fb_cb, fb_setup, fb_res, fb_viol = _compile_page_candidate(
-                st, fb_body, theme_typ, rnd=1, allow_micro_fit=True
-            )
-            if fb_cb and fb_setup and fb_res and fb_res.page_images:
-                _evaluate_and_update_state(st, fb_cb, fb_setup, fb_res, fb_viol, rnd=1, fallback=True)
-                _append_trace(trace_file, {"stage": "page_compiled_via_fallback", "page": st["pnum"]})
     _mark_timing("stage3_round1_compose")
 
     # === V17 STAGE 6A: Multi-Scale Error Attribution & Executable FeedbackRouter ===
     feedback_router = FeedbackRouter(max_attempts_per_key=2)
 
     def _log_feedback_records(recs: list[Any]) -> None:
-        if evidence_store is not None:
-            for r in recs:
-                evidence_store.append_trace_line("feedback_trace.jsonl", r.model_dump())
+        for r in recs:
+            evidence_store.append_trace_line("feedback_trace.jsonl", r.model_dump())
 
     def _router_recompile_ir(st_p: dict[str, Any], new_ir: PageIR) -> tuple[bool, Any]:
         prev_best = st_p.get("best_tel")
@@ -5225,7 +5210,7 @@ def run_hierarchical_vlm_harness(
         nonlocal spec, theme_typ
         if spec_cache_hit:
             return False, {}, {"skipped": "spec_cache_hit"}
-        valid_states = [s for s in page_states if s.get("best_tel") and not s["best_tel"].compiled_via_fallback]
+        valid_states = [s for s in page_states if s.get("best_tel")]
         if len(valid_states) < 2:
             return False, {}, {"skipped": "insufficient_pages"}
         cand_spec = spec
@@ -5288,7 +5273,7 @@ def run_hierarchical_vlm_harness(
                 _clamp_page_geometry(cand_spec.page_geometry, tr_s["pw"], tr_s["ph"]),
                 global_override=cand_global,
             )
-            target_obj = tr_s.get("page_ir") if (v17_mode and tr_s.get("page_ir") is not None) else tr_s["plan"]
+            target_obj = tr_s["page_ir"]
             cb_b, setup_b, cres_b, viol_b = _compile_page_candidate(tr_s, target_obj, trial_theme, rnd=1)
             if not (cb_b and setup_b and cres_b and cres_b.page_images):
                 return False, {"score": round(before_score, 2)}, {"error": "compile_failed"}
@@ -5312,28 +5297,29 @@ def run_hierarchical_vlm_harness(
             theme_path.write_text(theme_typ, encoding="utf-8")
         return accepted, {"score": round(before_score, 2)}, {"score": round(after_score, 2)}
 
-    def _run_v17_feedback_pass() -> None:
-        if not v17_mode or design_spec is None:
+    def _run_feedback_pass() -> None:
+        if design_spec is None:
             return
-        tels_dump = [s["best_tel"].model_dump() for s in page_states if s.get("best_tel") is not None]
-        p2t = {int(s["pnum"]): str(s["template_id"]) for s in page_states if s.get("template_id")}
-        sigs = {
-            int(s["pnum"]): s["best_tel"].layout.char_pos.error_signature
-            for s in page_states
-            if s.get("best_tel") and s["best_tel"].layout and s["best_tel"].layout.char_pos
-            and s["best_tel"].layout.char_pos.error_signature is not None
-        }
-        book_rep = attribute_book_errors(tels_dump, page_to_template=p2t, char_signatures_by_page=sigs)
-        bt_recs = feedback_router.route_book_and_template_errors(
-            book_rep,
-            design_spec=design_spec,
-            apply_template_update_fn=_router_apply_template_update,
-            apply_book_update_fn=_router_apply_book_update,
-            base_leading_pt=base_body_lead_pt,
-        )
-        _log_feedback_records(bt_recs)
+        if not spec_cache_hit:
+            tels_dump = [s["best_tel"].model_dump() for s in page_states if s.get("best_tel") is not None]
+            p2t = {int(s["pnum"]): str(s["template_id"]) for s in page_states if s.get("template_id")}
+            sigs = {
+                int(s["pnum"]): s["best_tel"].layout.char_pos.error_signature
+                for s in page_states
+                if s.get("best_tel") and s["best_tel"].layout and s["best_tel"].layout.char_pos
+                and s["best_tel"].layout.char_pos.error_signature is not None
+            }
+            book_rep = attribute_book_errors(tels_dump, page_to_template=p2t, char_signatures_by_page=sigs)
+            bt_recs = feedback_router.route_book_and_template_errors(
+                book_rep,
+                design_spec=design_spec,
+                apply_template_update_fn=_router_apply_template_update,
+                apply_book_update_fn=_router_apply_book_update,
+                base_leading_pt=base_body_lead_pt,
+            )
+            _log_feedback_records(bt_recs)
         for st_p in page_states:
-            if st_p.get("best_tel") is None or st_p["best_tel"].compiled_via_fallback:
+            if st_p.get("best_tel") is None:
                 continue
             p_errs = [AttributedError.model_validate(e) for e in (st_p["best_tel"].attributed_errors or [])]
             if not p_errs:
@@ -5341,7 +5327,7 @@ def run_hierarchical_vlm_harness(
             p_recs = feedback_router.route_page_errors(
                 p_errs,
                 page_state=st_p,
-                design_spec=design_spec,
+                design_spec=st_p["page_design"],
                 discovery=discovery,
                 run_solver_fn=_router_solve_page,
                 recompile_ir_fn=_router_recompile_ir,
@@ -5350,18 +5336,15 @@ def run_hierarchical_vlm_harness(
                 cjk_font_face_index=_active_cjk_font_face_index,
                 figure_policy=figure_policy,  # type: ignore[arg-type]
             )
-            if any(r.accepted for r in p_recs):
-                st_p["repaired_after_qa"] = True
             _log_feedback_records(p_recs)
 
-    if v17_mode:
-        _run_v17_feedback_pass()
-        _mark_timing("stage6a_feedback_router")
+    _run_feedback_pass()
+    _mark_timing("stage6a_feedback_router")
 
     # === TIER A: Cross-Page Global Book Theme Calibration (ONCE for entire book — skipped when locked cache hit!) ===
     r1_panels = [
         (st["pnum"], st["cur_panel"]) for st in page_states
-        if st["cur_tel"] and not st["cur_tel"].compiled_via_fallback and st["cur_tel"].page_count == 1
+        if st["cur_tel"] and st["cur_tel"].page_count == 1
     ]
     if max_rounds >= 2 and len(r1_panels) >= 2 and not spec_cache_hit:
         new_spec = _calibrate_global_hierarchy_across_pages(
@@ -5378,7 +5361,6 @@ def run_hierarchical_vlm_harness(
             for st in page_states
             if st["cur_tel"] and st["cur_tel"].layout
             and st["cur_tel"].page_count == 1
-            and not st["cur_tel"].compiled_via_fallback
             and "#LEAD_SCALE_STATE.update(1.000)" in st["best_setup"]
         ]
         solved = solve_book_leading(evidence, spec.body_leading_scale, theme_typ)
@@ -5397,7 +5379,7 @@ def run_hierarchical_vlm_harness(
             )
             trial_states = []
             for old in page_states:
-                if not old["cur_body"] or old["cur_tel"].compiled_via_fallback:
+                if not old["cur_body"]:
                     break
                 st = dict(old, best_tel=None, cur_tel=None)
                 _apply_book_master_margins(st, _clamp_page_geometry(new_spec.page_geometry, st["pw"], st["ph"]))
@@ -5407,7 +5389,6 @@ def run_hierarchical_vlm_harness(
                 _evaluate_and_update_state(st, cb, setup, cres, viol, rnd=1)
                 tel = st["best_tel"]
                 prev = old["best_tel"]
-                tel.compiled_via_fallback = prev.compiled_via_fallback
                 if (
                     tel.page_count > prev.page_count
                     or tel.char_overlap_collisions > prev.char_overlap_collisions
@@ -5429,63 +5410,36 @@ def run_hierarchical_vlm_harness(
     # === TIER B (Rounds 2..N): Per-Page Relational & Spatial Visual QA (ZERO Red/Blue Diff!) ===
     for rnd in range(2, max(1, max_rounds) + 1):
         for st in page_states:
-            if st["done"] or st["cur_body"] is None or st["cur_panel"] is None or st["cur_tel"] is None:
+            if st["done"]:
                 continue
-            tel: RelationalPageTelemetry = st["cur_tel"]
+            tel: RelationalPageTelemetry | None = st["cur_tel"]
 
             crops, bands = omission_crops(
                 st["scan_g"], st["source_page"], st["ref_to_source"], tel.missing_ref_indices,
                 fragments=st["fragments"], fragment_issues=tel.fragment_issues,
-            ) if v17_mode and not tel.compiled_via_fallback else ([], [])
+            ) if tel is not None else ([], [])
             if bands:
                 _append_trace(trace_file, {
                     "stage": "omission_crops", "page": st["pnum"], "round": rnd, "bands": bands,
                 })
-            if _needs_fresh_composition(tel, st["ref_lines"]):
+            if tel is None or _needs_fresh_composition(tel, st["ref_lines"]):
                 _append_trace(trace_file, {
                     "stage": "fresh_composition", "page": st["pnum"], "round": rnd,
-                    "reason": "fallback" if tel.compiled_via_fallback else "majority_text_missing",
+                    "reason": "no_valid_plan" if tel is None else "majority_text_missing",
                 })
                 # Retry from the original scan within the existing round budget.
                 retry_prompt = build_stage2_compose_prompt(
                     **st["compose_prompt_kwargs"],
                     prior_failure=st.get("last_plan_failure"),
                 )
-                if not tel.compiled_via_fallback:
+                if tel is not None:
                     retry_prompt += incomplete_plan_retry_prompt()
-                retry_prompt += source_fragment_prompt(st["fragments"], tel.fragment_issues)
+                    retry_prompt += source_fragment_prompt(st["fragments"], tel.fragment_issues)
                 retry_prompt += omission_evidence_prompt(bands)
-                raw = call_mllm_vision(retry_prompt, [st["scan_clean_bgr"], *crops], vlm_config,
-                                       max_tokens=4096, temperature=0.0)
+                raw = _page_call(st, retry_prompt, [st["scan_clean_bgr"], *crops], rnd)
                 compose(st, raw, rnd)
                 continue
-            hard_issues: list[str] = []
-            if tel.fragment_issues:
-                hard_issues.append(f"check source multiplicity: {tel.fragment_issues}")
-            if tel.lost_dark_region:
-                hard_issues.append("unaccounted_dark_region")
-            if tel.missing_blockquote:
-                hard_issues.append("possible missing blockquote")
-            if tel.page_count > 1:
-                hard_issues.append(f"overflow: {tel.page_count} pages")
-            if tel.missing_figures:
-                missing = [k for k, f in st["figures"].items() if f.path in tel.missing_figures]
-                if missing:
-                    hard_issues.append(f"missing figure IDs: {missing}")
-                else:
-                    hard_issues.append(f"missing figure assets: {len(tel.missing_figures)}")
-            if tel.unverified_figures:
-                hard_issues.append(f"unverified figures: {len(tel.unverified_figures)}")
-            if tel.missing_tables:
-                hard_issues.append(f"missing tables: {tel.missing_tables}")
-            if tel.char_overlap_collisions >= 15:
-                hard_issues.append(f"possible overlaps: {tel.char_overlap_collisions}")
-            if tel.bare_math_leaks or tel.literal_dollar_leaks:
-                hard_issues.append("possible unrendered math")
-            if tel.missing_formulas or tel.formula_recall < 1.0:
-                hard_issues.append(f"formula candidates: {tel.missing_formulas}")
-            if tel.missing_lines or tel.cjk_recall < 0.96 or tel.bigram_recall < 0.93:
-                hard_issues.append(f"possible omissions: {tel.missing_lines}")
+            hard_issues = _visual_blockers(tel, st["figures"], figure_policy)
             qa_prompt = build_stage3b_relational_qa_prompt(
                 rnd=rnd,
                 pnum=st["pnum"],
@@ -5506,14 +5460,12 @@ def run_hierarchical_vlm_harness(
                 and tel.visual_verified
             ):
                 continue
-            if v17_mode and st["figures"]:
+            if st["figures"]:
                 qa_prompt += "\n" + compound_side_prompt()
+            qa_prompt += margin_strip_prompt(measure_strips(st["source_page"], st["m_l"], st["m_r"]))
             qa_prompt += source_fragment_prompt(st["fragments"], tel.fragment_issues)
             qa_prompt += omission_evidence_prompt(bands)
-            raw_qa = call_mllm_vision(
-                qa_prompt, [st["cur_panel"], *st["spills"], *crops], vlm_config,
-                max_tokens=4096, temperature=0.0,
-            )
+            raw_qa = _page_call(st, qa_prompt, [st["cur_panel"], *st["spills"], *crops], rnd)
             st["last_qa_render_sha256"] = str(st.get("render_sha256") or "")
             if not (raw_qa or "").strip():
                 compose(st, raw_qa, rnd, patch=True)
@@ -5541,7 +5493,6 @@ def run_hierarchical_vlm_harness(
                     # V18.0: Visual opinion `NO DEFECTS` MUST NOT skip solver when reliable geometry triggers!
                     tel.visual_verify_blocker = f"geometry_trigger_pending:{','.join(geom_reasons)}"
                     tel.page_status = _classify_page_status(tel)
-                    st["repaired_after_qa"] = False
                     _append_trace(
                         trace_file,
                         {
@@ -5556,89 +5507,36 @@ def run_hierarchical_vlm_harness(
             tel.visual_verify_blocker = (
                 f"hard_issues:{hard_issues}" if hard_issues else "vlm_proposed_patch_awaiting_reverify"
             )
-            st["repaired_after_qa"] = False
+            if raw_qa.strip().upper() == "NO DEFECTS":
+                _append_trace(trace_file, {"stage": "qa_blocked", "page": st["pnum"], "round": rnd,
+                                           "issue_count": len(hard_issues)})
+                continue
             compose(st, raw_qa, rnd, patch=True)
-        if v17_mode:
-            _run_v17_feedback_pass()
+        _run_feedback_pass()
 
-    # V17.6: Post-repair visual verification pass — ONLY for pages actually modified by a post-QA
-    # FeedbackRouter repair (avoiding redundant VLM calls when the render did not change after QA!).
-    if max_rounds >= 2 and vlm_is_configured(vlm_config):
-        for st in page_states:
-            tel = st.get("best_tel")
-            if (
-                st.get("done")
-                or not st.get("repaired_after_qa")
-                or (st.get("render_sha256") and st["render_sha256"] == st.get("last_qa_render_sha256"))
-                or tel is None
-                or tel.visual_verified
-                or tel.compiled_via_fallback
-                or tel.layout_mode == "blank"
-                or st.get("cur_panel") is None
-            ):
-                continue
-            rem_hard: list[str] = []
-            if tel.page_count > 1:
-                rem_hard.append(f"overflow:{tel.page_count}")
-            if tel.missing_figures:
-                rem_hard.append(f"missing_figures:{len(tel.missing_figures)}")
-            if tel.missing_tables:
-                rem_hard.append(f"missing_tables:{tel.missing_tables}")
-            if tel.char_overlap_collisions >= 15:
-                rem_hard.append(f"overlaps:{tel.char_overlap_collisions}")
-            if tel.fragment_issues or tel.missing_lines or tel.cjk_recall < 0.96 or tel.bigram_recall < 0.93:
-                rem_hard.append("content_omission")
-            if tel.bare_math_leaks or tel.literal_dollar_leaks or tel.missing_formulas or tel.formula_recall < 1.0:
-                rem_hard.append("math_unresolved")
-            if rem_hard:
-                tel.visual_verify_blocker = f"hard_issues:{rem_hard}"
-                continue
-            post_qa_prompt = build_stage3b_relational_qa_prompt(
-                rnd=max_rounds + 1,
-                pnum=st["pnum"],
-                hard_issues=["unaccounted_dark_region"] if tel.lost_dark_region else [],
-                layout_hint=_build_layout_hint(tel.layout),
-                cur_body=st["plan"].numbered() if st.get("plan") is not None else "",
-                figure_ids=spatial_hints(st["source_page"], st["figures"]),
-                region_ids=", ".join(st.get("text_regions") or {}),
-                include_blockquote=bool(st.get("has_quote_blocks", False)),
-                use_mitex=use_mitex,
-                custom_api_summary=spec.custom_api_summary,
-                prior_failure=None,
-                region_feedback=tel.region_feedback,
-            )
-            post_reply = call_mllm_vision(
-                post_qa_prompt, [st["cur_panel"]], vlm_config, max_tokens=512, temperature=0.0
-            )
-            st["last_qa_render_sha256"] = str(st.get("render_sha256") or "")
-            if (post_reply or "").strip().upper() == "NO DEFECTS" and not tel.lost_dark_region:
-                tel.visual_verified = True
-                tel.verified_render_sha256 = str(st.get("render_sha256") or "")
-                st["had_visual_approval"] = True
-                geom_trig_post, geom_reasons_post = has_reliable_geometry_trigger(tel)
-                tel.visual_verify_blocker = (
-                    f"geometry_trigger_pending:{','.join(geom_reasons_post)}" if geom_trig_post else ""
-                )
-                tel.page_status = _classify_page_status(tel)
-                st["done"] = not geom_trig_post
-                _append_trace(
-                    trace_file,
-                    {
-                        "stage": "post_repair_visual_verified",
-                        "page": st["pnum"],
-                        "render_revision": st.get("render_revision", 0),
-                        "geometry_pending": geom_reasons_post,
-                    },
-                )
-            else:
-                tel.visual_verify_blocker = "vlm_post_repair_reported_defects"
-                _append_trace(trace_file, {"stage": "post_repair_visual_unverified", "page": st["pnum"]})
-    _mark_timing("stage3b_qa_and_feedback")
+    missing = [s for s in page_states if s["best_tel"] is None]
+    if missing:
+        failures = []
+        for state in missing:
+            failure = state["last_plan_failure"]
+            code = failure.code if failure else "no_compilable_plan"
+            failures.append(FailureRecord(
+                page_number=state["pnum"], stage="compose", scope="page", code=code,
+                category={"empty_response": "empty_response", "invalid_reference": "invalid_reference",
+                          "compile_failed": "compile_error"}.get(failure.category, "protocol_error")
+                if failure else "protocol_error",
+                metrics={"rounds": max_rounds},
+            ))
+            _append_trace(trace_file, {"stage": "composition_failed", "page": state["pnum"],
+                                       "rounds": max_rounds, "code": code})
+        evidence_store.save_failures(failures)
+        reasons = ", ".join(f"{f.page_number} ({f.code})" for f in failures)
+        raise RuntimeError(f"No compilable VLM plan after {max_rounds} rounds for pages {reasons}")
 
     # Trial on the selected body only. Never rewrite cells or call the VLM for a spacing proposal.
     for st in page_states:
         prev = st["best_tel"]
-        if not prev or not prev.layout or prev.compiled_via_fallback or st["expected_tables"] != 1:
+        if not prev or not prev.layout or st["expected_tables"] != 1:
             continue
         for fraction in (1.0, 0.5, 0.25):
             trial_body = propose_table_inset(st["best_body"], prev.layout, st["ph"], fraction)
@@ -5652,7 +5550,8 @@ def run_hierarchical_vlm_harness(
             except (RuntimeError, ValueError, OSError):
                 _append_trace(trace_file, {"stage": "table_trial_failed", "page": st["pnum"]})
                 break
-            trial = dict(st, best_tel=None, trial_plan=st["plan"])
+            trial = dict(st, best_tel=None, trial_plan=st["plan"], trial_page_ir=st["page_ir"],
+                         trial_regions=st.get("selected_regions"))
             _evaluate_and_update_state(
                 trial, trial_body, st["best_setup"], trial_res, prev.style_violations_stripped, prev.rounds_executed
             )
@@ -5671,6 +5570,8 @@ def run_hierarchical_vlm_harness(
                 st.update(trial)
                 break
 
+    _mark_timing("stage3b_qa_and_feedback")
+
     # === FINAL ASSEMBLY: Single Book PDF under ONE Locked `book_theme.typ` ===
     book_typ_path, final_compile, page_tels = _assemble_selected_pages(page_states, theme_typ, palette, out, ppi)
     compare_images: list[str] = []
@@ -5682,9 +5583,18 @@ def run_hierarchical_vlm_harness(
     )
     book_pdf_reader = PdfReader(str(final_compile.pdf_path)) if has_pdf_figs else None
     asset_sha_cache: dict[Path, tuple[str | None, str | None]] = {}
-    with pdfplumber.open(final_compile.pdf_path) as pdf:
+    with pdfplumber.open(final_compile.pdf_path) as pdf, pdfium.PdfDocument(final_compile.pdf_path) as assembled:
         for st, tel in zip(page_states, page_tels, strict=True):
             tel.output_page_start = offset + 1
+            tel.image_xobjects = sum(len(pg.images) for pg in pdf.pages[offset:offset + tel.page_count])
+            renders = _render_pdf_range(assembled, offset, tel.page_count, ppi)
+            digest = _render_digest(renders)
+            if digest != st["render_sha256"]:
+                st["render_revision"] += 1
+                st["render_sha256"] = digest
+                tel.render_revision = st["render_revision"]
+                _append_trace(trace_file, {"stage": "assembled_render_changed", "page": st["pnum"]})
+            _check_assembled_render(tel, digest)
             final_check = _verify_page_structural(
                 Path(final_compile.pdf_path), st["pnum"], st["ref_cjk"], st["ref_lines"],
                 st["ref_formulas"], st["expected_figs"], st["best_body"], tel.page_count,
@@ -5698,7 +5608,12 @@ def run_hierarchical_vlm_harness(
                           "missing_ref_indices", "fragment_coverage", "fragment_issues", "text_deficits", "char_overlap_collisions", "figure_recall", "missing_figures",
                           "unverified_figures", "figure_verifications", "bare_math_leaks", "literal_dollar_leaks"):
                 setattr(tel, field, getattr(final_check, field))
-            ren = cv2.imread(final_compile.page_images[offset], cv2.IMREAD_GRAYSCALE)
+            tel.formula_recall = final_check.formula_recall
+            tel.missing_formulas = final_check.missing_formulas
+            tel.missing_tables = final_check.missing_tables
+            tel.missing_blockquote = final_check.missing_blockquote
+            tel.unverified_figures.extend(st["plan"].unbound_assets())
+            ren = renders[0]
             if offset < len(pdf.pages):
                 tel.lost_dark_region = lost_dominant_dark_region(st["scan_g"], ren)
                 if style_dict is not None and st.get("page_ir") is not None:
@@ -5720,7 +5635,7 @@ def run_hierarchical_vlm_harness(
                     pdf.pages[offset].chars,
                     page_count=tel.page_count,
                     regions=st.get("text_regions"),
-                    scan_gray=st["scan_g"] if v17_mode else None,
+                    scan_gray=st["scan_g"],
                 )
             tel.template_id = st.get("template_id")
             if st.get("template_match") is not None:
@@ -5745,7 +5660,7 @@ def run_hierarchical_vlm_harness(
                 )
             ]
             tel.page_status = _classify_page_status(tel)
-            if evidence_store is not None and st.get("page_ir") is not None:
+            if st.get("page_ir") is not None:
                 evidence_store.save_page_ir(st["pnum"], st["page_ir"].model_dump())
             if st["plan"] is not None:
                 tel.region_feedback = associate_regions_to_blocks(
@@ -5775,10 +5690,35 @@ def run_hierarchical_vlm_harness(
                 })
             for output_page in pdf.pages[offset:offset + tel.page_count]:
                 output_page.close()
-            cmp_p = out / f"compare-p{st['pnum']:04d}.png"
-            cv2.imwrite(str(cmp_p), _build_clean_side_by_side(st["scan_g"], ren))
-            compare_images.append(str(cmp_p))
+            compare_images.extend(_write_comparisons(out, st["pnum"], st["scan_g"], renders))
             offset += tel.page_count
+
+    # One read-only review for the final PDF if its exact render has never been
+    # reviewed. This covers one-round runs, final repairs and assembly changes.
+    for st, tel in zip(page_states, page_tels, strict=True):
+        digest = st["render_sha256"]
+        if st["last_qa_render_sha256"] == digest:
+            continue
+        first = tel.output_page_start - 1
+        panels = [cv2.imread(path) for path in compare_images[first:first + tel.page_count]]
+        if any(panel is None for panel in panels):
+            raise RuntimeError(f"Missing final visual evidence for page {tel.page_number}")
+        reply = _page_call(st, final_review_prompt(tel.page_number), panels, max_rounds + 1, 512)
+        blockers = _visual_blockers(tel, st["figures"], figure_policy)
+        verdict = (reply or "").strip().upper()
+        tel.visual_verified = verdict == "NO DEFECTS" and not blockers
+        if tel.visual_verified:
+            tel.verified_render_sha256 = digest
+            tel.visual_verify_blocker = ""
+        elif blockers:
+            tel.visual_verify_blocker = f"hard_issues:{blockers}"
+        else:
+            tel.visual_verify_blocker = "vlm_reported_defects" if verdict else "empty_final_review"
+        tel.page_status = _classify_page_status(tel)
+        _append_trace(trace_file, {
+            "stage": "assembled_visual_review", "page": tel.page_number, "outputs": tel.page_count,
+            "render_sha256": digest, "verified": tel.visual_verified, "issue_count": len(blockers),
+        })
 
     # Final multi-scale book attribution & auditable verification artifacts (V17)
     final_book_attr = attribute_book_errors(
@@ -5791,234 +5731,221 @@ def run_hierarchical_vlm_harness(
         },
     )
     verification_path: Path | None = None
-    if v17_mode and evidence_store is not None:
-        if design_spec is not None:
-            book_design_path = evidence_store.save_run_artifact("book_design.json", design_spec.model_dump())
-        template_assignments_path = evidence_store.save_run_artifact(
-            "template_assignments.json", template_assignments
-        )
-        embedded_font_audit = verify_pdf_embedded_fonts(
+    if design_spec is not None:
+        book_design_path = evidence_store.save_run_artifact("book_design.json", design_spec.model_dump())
+    template_assignments_path = evidence_store.save_run_artifact(
+        "template_assignments.json", template_assignments
+    )
+    embedded_font_audit = verify_pdf_embedded_fonts(
+        final_compile.pdf_path,
+        requested_families={
+            "body": palette.songti_family,
+            "heading": palette.heiti_family,
+            "secondary": palette.kaiti_family,
+            "latin_serif": palette.latin_family,
+            "latin_sans": palette.latin_sans_family,
+            "mono": palette.latin_mono_family,
+        },
+        resolved_families={
+            k: str(v.get("resolved") or "") for k, v in font_preflight_report.items() if isinstance(v, dict)
+        }
+        or None,
+        requested_weights={
+            "body": inferred_fonts.body_cjk_weight if inferred_fonts is not None else "regular",
+            "heading": inferred_fonts.heading_cjk_weight if inferred_fonts is not None else "bold",
+        },
+        role_matches={
+            k: v for k, v in role_font_matches.items() if not k.startswith("_") and isinstance(v, dict)
+        },
+    )
+    for st_f in page_states:
+        bt_f = st_f.get("best_tel")
+        if bt_f is not None and st_f.get("figure_fidelity_verdicts"):
+            bt_f.figure_fidelity_verdicts = list(st_f["figure_fidelity_verdicts"])
+    # V18.0: Audit discovered `StyleDictionary` directly against embedded faces & sizes in final `book.pdf`
+    used_style_ids: set[str] = set()
+    for st_f in page_states:
+        pir_f = st_f.get("page_ir")
+        if pir_f is not None:
+            for nd_f in pir_f.iter_nodes():
+                if getattr(nd_f, "style_ref", None):
+                    used_style_ids.add(str(nd_f.style_ref))
+    if style_dict is not None:
+        if any(st_f.get("page_ir") is not None for st_f in page_states):
+            used_style_ids.add(style_dict.body_style_id)
+        style_dict = audit_style_dictionary_in_pdf(
+            style_dict,
             final_compile.pdf_path,
-            requested_families={
-                "body": palette.songti_family,
-                "heading": palette.heiti_family,
-                "secondary": palette.kaiti_family,
-                "latin_serif": palette.latin_family,
-                "latin_sans": palette.latin_sans_family,
-                "mono": palette.latin_mono_family,
-            },
-            resolved_families={
-                k: str(v.get("resolved") or "") for k, v in font_preflight_report.items() if isinstance(v, dict)
-            }
-            or None,
-            requested_weights={
-                "body": inferred_fonts.body_cjk_weight if inferred_fonts is not None else "regular",
-                "heading": inferred_fonts.heading_cjk_weight if inferred_fonts is not None else "bold",
-            },
-            role_matches={
-                k: v for k, v in role_font_matches.items() if not k.startswith("_") and isinstance(v, dict)
-            },
+            used_style_ids=used_style_ids,
+            catalog=catalog,
         )
-        for st_f in page_states:
-            bt_f = st_f.get("best_tel")
-            if bt_f is not None and st_f.get("figure_fidelity_verdicts"):
-                bt_f.figure_fidelity_verdicts = list(st_f["figure_fidelity_verdicts"])
-
-        # V18.0: Audit discovered `StyleDictionary` directly against embedded faces & sizes in final `book.pdf`
-        used_style_ids: set[str] = set()
-        for st_f in page_states:
-            pir_f = st_f.get("page_ir")
-            if pir_f is not None:
-                for nd_f in pir_f.iter_nodes():
-                    if getattr(nd_f, "style_ref", None):
-                        used_style_ids.add(str(nd_f.style_ref))
-        if style_dict is not None:
-            if any(st_f.get("page_ir") is not None for st_f in page_states):
-                used_style_ids.add(style_dict.body_style_id)
-            style_dict = audit_style_dictionary_in_pdf(
-                style_dict,
-                final_compile.pdf_path,
-                used_style_ids=used_style_ids,
-                catalog=catalog,
-            )
-            style_dictionary_path = evidence_store.save_run_artifact(
-                "style_dictionary.json", style_dict.model_dump()
-            )
-
-        # V18.0: Build explicit 5-dimension per-page verdicts (content/geometry/typography/graphics/visual)
-        # so overall pass NEVER masks a failing dimension, plus by-page-type summary!
-        eff_style_ids = (
-            {s.style_id for s in style_dict.styles if s.effective_in_pdf}
-            if style_dict is not None
-            else set()
+        style_dictionary_path = evidence_store.save_run_artifact(
+            "style_dictionary.json", style_dict.model_dump()
         )
-        page_dims_list = []
-        page_dims_map: dict[str, dict[str, Any]] = {}
-        for st_f in page_states:
-            bt_f = st_f.get("best_tel")
-            if bt_f is None:
-                continue
-            p_type = (
-                st_f["plan"].page_type
-                if (st_f.get("plan") is not None and getattr(st_f["plan"], "page_type", None))
-                else (
-                    st_f["template"].semantic_role
-                    if st_f.get("template") is not None
-                    else ("blank" if bt_f.is_blank_page else "body")
+    # V18.0: Build explicit 5-dimension per-page verdicts (content/geometry/typography/graphics/visual)
+    # so overall pass NEVER masks a failing dimension, plus by-page-type summary!
+    eff_style_ids = (
+        {s.style_id for s in style_dict.styles if s.effective_in_pdf}
+        if style_dict is not None
+        else set()
+    )
+    page_dims_list = []
+    page_dims_map: dict[str, dict[str, Any]] = {}
+    for st_f in page_states:
+        bt_f = st_f.get("best_tel")
+        if bt_f is None:
+            continue
+        p_type = (
+            st_f["plan"].page_type
+            if (st_f.get("plan") is not None and getattr(st_f["plan"], "page_type", None))
+            else (
+                st_f["template"].semantic_role
+                if st_f.get("template") is not None
+                else ("blank" if bt_f.is_blank_page else "body")
+            )
+        )
+        page_sids: list[str] = []
+        pir_f = st_f.get("page_ir")
+        if pir_f is not None:
+            page_sids = sorted({str(nd.style_ref) for nd in pir_f.iter_nodes() if getattr(nd, "style_ref", None)})
+        dim_rec = build_page_verification_dimensions(
+            bt_f,
+            semantic_role=str(p_type),
+            figure_policy=figure_policy,
+            embedded_font_audit=embedded_font_audit.model_dump(),
+            style_ids_on_page=page_sids,
+            effective_style_ids=eff_style_ids,
+            style_run_audits=st_f.get("style_run_audits"),
+            lost_dark_region=bt_f.lost_dark_region,
+            render_revision=int(st_f.get("render_revision", 0)),
+            current_render_sha256=str(st_f.get("render_sha256") or ""),
+            verified_render_sha256=str(bt_f.verified_render_sha256 or ""),
+        )
+        bt_f.verification_dimensions = dim_rec.model_dump()
+        if not dim_rec.overall_passed and bt_f.page_status == "verified":
+            bt_f.page_status = "review_required"
+        page_dims_list.append(dim_rec)
+        page_dims_map[str(bt_f.page_number)] = dim_rec.model_dump()
+    by_page_type_summary = summarize_verification_by_page_type(
+        page_dims_list,
+        page_tels,
+        feedback_history=[r.model_dump() for r in feedback_router.history],
+    )
+    verification_path = evidence_store.save_run_artifact(
+        "verification.json",
+        {
+            # Preserve the historical key for readers that use it to decode this file.
+            "engine_version": _VERIFICATION_SCHEMA_VERSION,
+            "verification_schema_version": _VERIFICATION_SCHEMA_VERSION,
+            "reconstruction_engine_version": _IR_ENGINE_VERSION,
+            "figure_policy": figure_policy,
+            "book_attribution": final_book_attr.model_dump(),
+            "feedback_actions": [r.model_dump() for r in feedback_router.history],
+            "page_statuses": {str(t.page_number): t.page_status for t in page_tels},
+            "page_dimensions": page_dims_map,
+            "assembled_pdf_sha256": final_compile.pdf_sha256,
+            "overall_passed": (
+                len(page_dims_map) == len(page_tels)
+                and all(record.overall_passed for record in page_dims_list)
+                and all(t.page_status == "verified" for t in page_tels)
+            ),
+            "by_page_type_summary": by_page_type_summary,
+            "style_dictionary_summary": (
+                {
+                    "total_styles": len(style_dict.styles),
+                    "effective_styles": sum(1 for s in style_dict.styles if s.effective_in_pdf),
+                    "styles": [
+                        {
+                            "style_id": s.style_id,
+                            "semantic_role": s.semantic_role,
+                            "status": s.status,
+                            "cjk_family": s.cjk_family,
+                            "font_weight": s.font_weight,
+                            "font_size_pt": s.font_size_pt,
+                            "effective_in_pdf": s.effective_in_pdf,
+                            "ineffective_reason": s.ineffective_reason,
+                        }
+                        for s in style_dict.styles
+                    ],
+                }
+                if style_dict is not None
+                else None
+            ),
+            "visual_verify_blockers": {
+                str(t.page_number): (t.visual_verify_blocker or ("verified" if t.visual_verified else "unverified"))
+                for t in page_tels
+            },
+            "figure_fidelity_summary": {
+                str(t.page_number): t.figure_fidelity_verdicts
+                for t in page_tels
+                if t.figure_fidelity_verdicts
+            },
+            "font_preflight": font_preflight_report,
+            "embedded_font_audit": embedded_font_audit.model_dump(),
+            "char_metrology_summary": {
+                str(t.page_number): {
+                    "kind": t.layout.char_pos.source_char_position_kind,
+                    "measured_chars": t.layout.char_pos.measured_chars,
+                    "estimated_chars": t.layout.char_pos.estimated_chars,
+                    "measured_char_ratio": t.layout.char_pos.measured_char_ratio,
+                    "unmatched_char_rate": t.layout.char_pos.unmatched_char_rate,
+                    "cross_row_mismatch_count": t.layout.char_pos.cross_row_mismatch_count,
+                    "p50_pt": t.layout.char_pos.p50_pt,
+                    "p90_pt": t.layout.char_pos.p90_pt,
+                    "p95_pt": t.layout.char_pos.p95_pt,
+                }
+                for t in page_tels
+                if t.layout and t.layout.char_pos
+            },
+        },
+    )
+    fail_records: list[FailureRecord] = []
+    for t in page_tels:
+        if t.page_count > 1:
+            fail_records.append(
+                FailureRecord(
+                    page_number=t.page_number,
+                    stage="solver",
+                    scope="page",
+                    category="overflow",
+                    code=f"pages_{t.page_count}",
+                    blocking=True,
+                    metrics={"overflow_pt": t.overflow_pt},
                 )
             )
-            page_sids: list[str] = []
-            pir_f = st_f.get("page_ir")
-            if pir_f is not None:
-                page_sids = sorted({str(nd.style_ref) for nd in pir_f.iter_nodes() if getattr(nd, "style_ref", None)})
-            dim_rec = build_page_verification_dimensions(
-                bt_f,
-                semantic_role=str(p_type),
-                figure_policy=figure_policy,
-                embedded_font_audit=embedded_font_audit.model_dump(),
-                style_ids_on_page=page_sids,
-                effective_style_ids=eff_style_ids,
-                style_run_audits=st_f.get("style_run_audits"),
-                lost_dark_region=bt_f.lost_dark_region,
-                render_revision=int(st_f.get("render_revision", 0)),
-                current_render_sha256=str(st_f.get("render_sha256") or ""),
-                verified_render_sha256=str(bt_f.verified_render_sha256 or ""),
+        if t.missing_figures:
+            fail_records.append(
+                FailureRecord(
+                    page_number=t.page_number,
+                    stage="verify",
+                    scope="page",
+                    category="figure_missing",
+                    code="missing_figure_assets",
+                    blocking=True,
+                    metrics={"missing_figures": t.missing_figures},
+                )
             )
-            bt_f.verification_dimensions = dim_rec.model_dump()
-            if not dim_rec.overall_passed and bt_f.page_status == "verified":
-                bt_f.page_status = "review_required"
-            page_dims_list.append(dim_rec)
-            page_dims_map[str(bt_f.page_number)] = dim_rec.model_dump()
-        by_page_type_summary = summarize_verification_by_page_type(
-            page_dims_list,
-            page_tels,
-            feedback_history=[r.model_dump() for r in feedback_router.history],
-        )
-
-        verification_path = evidence_store.save_run_artifact(
-            "verification.json",
-            {
-                # Preserve the historical key for readers that use it to decode this file.
-                "engine_version": _VERIFICATION_SCHEMA_VERSION,
-                "verification_schema_version": _VERIFICATION_SCHEMA_VERSION,
-                "reconstruction_engine_version": _IR_ENGINE_VERSION,
-                "figure_policy": figure_policy,
-                "book_attribution": final_book_attr.model_dump(),
-                "feedback_actions": [r.model_dump() for r in feedback_router.history],
-                "page_statuses": {str(t.page_number): t.page_status for t in page_tels},
-                "page_dimensions": page_dims_map,
-                "by_page_type_summary": by_page_type_summary,
-                "style_dictionary_summary": (
-                    {
-                        "total_styles": len(style_dict.styles),
-                        "effective_styles": sum(1 for s in style_dict.styles if s.effective_in_pdf),
-                        "styles": [
-                            {
-                                "style_id": s.style_id,
-                                "semantic_role": s.semantic_role,
-                                "status": s.status,
-                                "cjk_family": s.cjk_family,
-                                "font_weight": s.font_weight,
-                                "font_size_pt": s.font_size_pt,
-                                "effective_in_pdf": s.effective_in_pdf,
-                                "ineffective_reason": s.ineffective_reason,
-                            }
-                            for s in style_dict.styles
-                        ],
-                    }
-                    if style_dict is not None
-                    else None
-                ),
-                "visual_verify_blockers": {
-                    str(t.page_number): (t.visual_verify_blocker or ("verified" if t.visual_verified else "unverified"))
-                    for t in page_tels
-                },
-                "figure_fidelity_summary": {
-                    str(t.page_number): t.figure_fidelity_verdicts
-                    for t in page_tels
-                    if t.figure_fidelity_verdicts
-                },
-                "font_preflight": font_preflight_report,
-                "embedded_font_audit": embedded_font_audit.model_dump(),
-                "char_metrology_summary": {
-                    str(t.page_number): {
-                        "kind": t.layout.char_pos.source_char_position_kind,
-                        "measured_chars": t.layout.char_pos.measured_chars,
-                        "estimated_chars": t.layout.char_pos.estimated_chars,
-                        "measured_char_ratio": t.layout.char_pos.measured_char_ratio,
-                        "unmatched_char_rate": t.layout.char_pos.unmatched_char_rate,
-                        "cross_row_mismatch_count": t.layout.char_pos.cross_row_mismatch_count,
-                        "p50_pt": t.layout.char_pos.p50_pt,
-                        "p90_pt": t.layout.char_pos.p90_pt,
-                        "p95_pt": t.layout.char_pos.p95_pt,
-                    }
-                    for t in page_tels
-                    if t.layout and t.layout.char_pos
-                },
-            },
-        )
-        fail_records: list[FailureRecord] = []
-        for t in page_tels:
-            if t.compiled_via_fallback:
-                fail_records.append(
-                    FailureRecord(
-                        page_number=t.page_number,
-                        stage="compose",
-                        scope="page",
-                        category="diagnostic_fallback",
-                        code="ocr_fallback",
-                        blocking=True,
-                        is_diagnostic_fallback=True,
-                    )
-                )
-            if t.page_count > 1:
-                fail_records.append(
-                    FailureRecord(
-                        page_number=t.page_number,
-                        stage="solver",
-                        scope="page",
-                        category="overflow",
-                        code=f"pages_{t.page_count}",
-                        blocking=True,
-                        metrics={"overflow_pt": t.overflow_pt},
-                    )
-                )
-            if t.missing_figures:
-                fail_records.append(
-                    FailureRecord(
-                        page_number=t.page_number,
-                        stage="verify",
-                        scope="page",
-                        category="figure_missing",
-                        code="missing_figure_assets",
-                        blocking=True,
-                        metrics={"missing_figures": t.missing_figures},
-                    )
-                )
-        evidence_store.save_failures(fail_records)
-        _mark_timing("stage7_final_assembly_and_verify")
-        evidence_store.save_run_artifact("stage_timings.json", stage_timings)
-        evidence_store.save_run_artifact(
-            "execution_manifest.json",
-            {
-                "engine_version": _IR_ENGINE_VERSION,
-                "v17_active": True,
-                "source_sha256": program.source_sha256,
-                "physical_pages": [t.page_number for t in page_tels],
-                "model_id": vlm_config.model or None,
-                "use_mitex": use_mitex,
-                "max_rounds": max_rounds,
-                "ppi": ppi,
-                "spec_cache_hit": spec_cache_hit,
-                "total_duration_seconds": round(time.monotonic() - t_harness_start, 3),
-                "feedback_actions_total": len(feedback_router.history),
-            },
-        )
+    evidence_store.save_failures(fail_records)
+    _mark_timing("stage7_final_assembly_and_verify")
+    evidence_store.save_run_artifact("stage_timings.json", stage_timings)
+    evidence_store.save_run_artifact(
+        "execution_manifest.json",
+        {
+            "engine_version": _IR_ENGINE_VERSION,
+            "source_sha256": program.source_sha256,
+            "physical_pages": [t.page_number for t in page_tels],
+            "model_id": vlm_config.model or None,
+            "use_mitex": use_mitex,
+            "max_rounds": max_rounds,
+            "ppi": ppi,
+            "spec_cache_hit": spec_cache_hit,
+            "total_duration_seconds": round(time.monotonic() - t_harness_start, 3),
+            "feedback_actions_total": len(feedback_router.history),
+        },
+    )
 
     n_ok = len(page_tels)
     result = HierarchicalVLMResult(
-        engine_version=_IR_ENGINE_VERSION if v17_mode else "16.0",
-        v17_active=v17_mode,
         figure_policy=figure_policy,
         book_typ_path=str(book_typ_path),
         book_pdf_path=str(final_compile.pdf_path),
@@ -6051,9 +5978,8 @@ def run_hierarchical_vlm_harness(
     )
     quality = assess_report(result.model_dump())
     write_json(out / "quality.json", quality)
-    decoded = [int(p["page_number"]) for p in program.content.get("pages", [])]
     # A withheld target can be decoded and verified, but never used to seed its own cache.
-    can_publish = not (set(decoded) & set(blocked)) and not quality["diagnostic"] and vlm_is_configured(vlm_config)
+    can_publish = not withheld and not quality["diagnostic"]
     if cache_dir is not None and (spec_cache_hit or can_publish):
         if not spec_cache_hit:
             publish_theme(out, cache_dir, program.source_sha256)

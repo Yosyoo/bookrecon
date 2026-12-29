@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field
 
 from ..design.specs import LayoutMode
+from .marginalia import MarginStrip
 
 AnchorZone = Literal["top", "upper_center", "center", "lower_center", "bottom"]
 AlignKind = Literal["left", "center", "right", "justify"]
@@ -264,6 +265,7 @@ class PageIR(BaseModel):
     layout_mode: LayoutMode = "flow"
     top_offset_pt: float | None = None
     toc_row_gap_pt: float | None = None
+    margins: list[MarginStrip] = Field(default_factory=list)
     header: HeaderSlotNode | None = None
     footer: FooterSlotNode | None = None
     root_nodes: list[IRNode] = Field(default_factory=list)

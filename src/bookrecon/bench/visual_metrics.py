@@ -1,4 +1,4 @@
-"""Diagnostic page-pair visual comparison metrics (for offline facsimile diagnostics & reporting)."""
+"""Diagnostic page-pair visual comparison metrics."""
 
 from __future__ import annotations
 
@@ -165,7 +165,7 @@ def evaluate_page_pair(
 
 
 def build_red_blue_diff(scan_gray: np.ndarray, ren_gray: np.ndarray) -> np.ndarray:
-    """Diagnostic diff image for offline facsimile inspection (NEVER fed into v14 VLM prompts)."""
+    """Diagnostic diff image for local inspection only."""
     rh, rw = ren_gray.shape[:2]
     sc_rs = cv2.resize(scan_gray, (rw, rh), interpolation=cv2.INTER_AREA)
     s_ink = _to_ink_01(sc_rs)

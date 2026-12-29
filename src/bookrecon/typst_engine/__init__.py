@@ -4,8 +4,6 @@ from .compiler import TypstCompileResult, compile_book_typst
 from .math_conv import latex_math_to_typst
 from .palette import (
     BookTypstPalette,
-    GridColumnCell,
-    InlineStyleSpan,
     RichFrame,
     TableGridData,
     TypefaceClass,
@@ -14,8 +12,6 @@ from .palette import (
 
 __all__ = [
     "BookTypstPalette",
-    "GridColumnCell",
-    "InlineStyleSpan",
     "RichFrame",
     "TableGridData",
     "TypefaceClass",

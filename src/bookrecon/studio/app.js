@@ -39,14 +39,13 @@ let books = [],
 const dialog = $("popup");
 const mode = () => document.querySelector("[name=mode]:checked").value;
 const labels = {
-  facsimile: "历史对照基线",
   hierarchy: "多模态重建",
   census: "版式普查",
 };
 const states = {
   done: "已完成",
-  review: "待复核",
-  diagnostic: "未通过 · 仅诊断稿",
+  review: "验收失败 · 待复核",
+  diagnostic: "验收失败 · 仅供诊断",
   running: "运行中",
   failed: "失败",
   cancelled: "已停止",
@@ -241,7 +240,7 @@ async function historyView() {
         row,
         "span",
         [
-          labels[j.mode],
+          labels[j.mode] || "历史任务",
           j.pages === "全书" ? j.pages : "第 " + range + " 页",
           states[j.state],
         ].join(" · "),

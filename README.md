@@ -1,6 +1,10 @@
 # 循墨成章——基于分析-合成范式与多模态视觉反馈的扫描件版式反演与保真重建
 
-BookRecon 从扫描书页反推整本书的版式，生成可编辑的 Typst 源码和 PDF。默认引擎 `hierarchy` 使用真实多模态模型理解页面结构，使用 Typst 0.15 排版。当前主要面向横排简体中文书籍，复杂版面仍处于实验阶段。
+BookRecon 从扫描书页反推整本书的版式，生成可编辑的 Typst 源码和 PDF。唯一生产路径 `hierarchy` 使用真实多模态模型理解页面结构，使用 Typst 0.15 排版。当前主要面向横排简体中文书籍，复杂版面仍处于实验阶段。
+
+## 交付条件
+
+运行前用 `.venv/bin/bookrecon auth --show` 检查配置，用 `.venv/bin/bookrecon vision-check` 核实图像输入。每次重建还会自动进行图片验证。请为每次实验指定新目录。模型不可用、无有效计划、合订失败或质量未达标时，命令返回非零。仅当 `quality.json` 的 `accepted` 为真时，顶层才有 `book.pdf` 与 `book.typ`。有合订稿时，`hierarchy_typst/` 保留逐页诊断，含全部溢出页。参见[运行指南](docs/USAGE.md)。
 
 ## 重建流程
 
@@ -17,11 +21,15 @@ BookRecon 从扫描书页反推整本书的版式，生成可编辑的 Typst 源
 
 同一侧栏里有多段说明和一张图时，模型可以给出主栏、侧栏及图在侧栏中的顺序。编译器把它们组织成嵌套网格。系统保留 OCR 合行前的文字框，以便模型核对侧栏、标题和图注。内容检查覆盖同一原页对应的全部续页。
 
-对于 `columns`，优先使用与各栏唯一匹配且几何并列的文字区域。如果 OCR 把多栏合成一行，程序还会检查多行中反复出现的空隙。只有各段文字能唯一对应到模型选定的栏，且存在共同的栏间空白时，才用这些行估计比例。证据不足时保留等宽分栏。可对照最终 `page_ir/` 的 `track_weights`、`evidence_refs` 和 `plan-p*.json` 的 `compiled_body` 核实实际渲染路径。
+在 `columns` 中，模型可在栏内独占一行写 `{{figure F<id>}}`，显式指定插图在可编辑段落中的先后位置。对于 `columns`，优先使用与各栏唯一匹配且几何并列的文字区域。如果 OCR 把多栏合成一行，程序还会检查多行中反复出现的空隙。只有各段文字能唯一对应到模型选定的栏，且存在共同的栏间空白时，才用这些行估计比例。证据不足时保留等宽分栏。可对照最终 `page_ir/` 的 `track_weights`、`evidence_refs` 和 `plan-p*.json` 的 `compiled_body` 核实实际渲染路径。
 
 候选选择保护已找回的图和文字。补齐内容后若仍有溢出，保留续页并标为诊断稿。检查 `hierarchy_typst/trace.jsonl` 的 `selection_reason` 和 `verification.json`，并按 `output_page_start` 和 `page_count` 查看所有输出页。
 
-## 最近一次真实模型回归
+## 当前开发集复测
+
+[真实视觉推理、合订审计和失败记录](docs/GENERALIZATION_REVIEW.md#真实视觉复测)包含基线、修订版和未合订任务。当前页边区使用独立实测窄列，可保留可编辑的直立中文和横排数字。模型选择、几何净空与出版效果需分别验证。
+
+## 历史真实模型回归
 
 使用 `deepseek-flash`、144 DPI、两轮重建和 `strict-vector`。三本书首轮各测三页。随后复测生物和唐诗，最后的引用类型与嵌套网格修改只复测了生物。表中列出每组最后一次运行，页码均为 PDF 物理页码。
 
@@ -59,7 +67,7 @@ BookRecon 从扫描书页反推整本书的版式，生成可编辑的 Typst 源
 .venv/bin/bookrecon census "data/books/高等数学·上册 第七版 (同济大学数学系).pdf" \
   --output results/runs/census-math
 
-# 3. 全书层级约束 VLM 重建（默认 --engine hierarchy，支持 --spec-cache 跨章锁定主题复用）
+# 3. 全书层级约束 VLM 重建（支持 --spec-cache 跨章锁定主题复用）
 # 一次性长期保存 API 配置到本地 .env（已忽略 Git，权限 600）；也可临时 export BOOKRECON_VLM_API_KEY
 .venv/bin/bookrecon auth
 .venv/bin/bookrecon run "data/books/高等数学·上册 第七版 (同济大学数学系).pdf" \
@@ -68,25 +76,19 @@ BookRecon 从扫描书页反推整本书的版式，生成可编辑的 Typst 源
   --output results/runs/demo-math-ch6 \
   --pages 298-302
 
-# 4. 仅供研究对照的 v12 离线基线（--engine facsimile）
-.venv/bin/bookrecon run "data/books/当兵_华北根据地农民如何走向战场.pdf" \
-  --engine facsimile \
-  --output results/runs/demo-social-offline \
-  --pages 50,450
-
-# 5. 300-DPI 零膨胀严格评测
+# 4. 300-DPI 零膨胀严格评测
 .venv/bin/bookrecon eval \
   "data/books/高等数学·上册 第七版 (同济大学数学系).pdf" \
   results/runs/demo-math-ch6/book.pdf \
   --pages 298-302
 
-# 6. 离线核验合订 PDF 的区域偏差与中文断行，无需 VLM
+# 5. 离线核验合订 PDF 的区域偏差与中文断行，无需 VLM
 .venv/bin/bookrecon layout-audit "data/books/高等数学·上册 第七版 (同济大学数学系).pdf" \
   results/runs/demo-math-ch6/book.pdf \
   --program results/runs/demo-math-ch6/book.program.json \
   --output results/runs/demo-math-ch6/layout-audit.json
 
-# 7. 代码规范与单元测试
+# 6. 代码规范与单元测试
 .venv/bin/ruff check src/ tests/
 .venv/bin/pytest tests/ -q
 ```
@@ -96,7 +98,7 @@ BookRecon 从扫描书页反推整本书的版式，生成可编辑的 Typst 源
 ```text
 src/bookrecon/
 ├── cli.py                 # CLI: doctor / census / measure / spec / fonts / decode / run / eval
-├── v2_pipeline.py         # 主流水线 (hierarchy 默认 / hierarchy_v16 与 facsimile 对照)
+├── v2_pipeline.py         # 真实 VLM、Typst 合订与交付验收
 ├── vlm_client.py          # OpenAI 兼容多模态 VLM 统一客户端
 ├── measure/               # S2 亚像素字距/行距/奇偶页版心测绘
 ├── spec/                  # S3 离散出版规格、全书版式普查 (book_census) 与全书模板
@@ -109,9 +111,8 @@ src/bookrecon/
 ├── solver/                # 真实试排、内容保护、分页与几何约束
 ├── verification/          # 反馈修复与分项验收
 ├── harness/               # [主引擎] page_metrology + table_builder + hierarchical_vlm
-├── facsimile/             # [离线基线 v12] 离散样式表 + 纯矢量 PDF 描摹
 ├── bench/                 # strict_eval (300-DPI 零膨胀评测) + visual_metrics
-└── native_pdf.py / native_text.py  # 底层纯矢量 PDF 与 HarfBuzz 字形写入器
+└── native_pdf.py / native_text.py  # 插图矢量绘制与文字标签
 ```
 
 ## 版式复核

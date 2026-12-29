@@ -15,7 +15,7 @@ from bookrecon.harness.theme_cache import (
     theme_directory,
     valid_theme,
 )
-from bookrecon.quality import assess_report
+from bookrecon.quality import DIMENSIONS, assess_report
 from bookrecon.util import file_hash
 
 
@@ -53,26 +53,10 @@ def test_error_context_and_safe_spacing():
     assert "line 1," in _format_typst_compile_error(message, body, 1)
 
 
-def test_transcription_never_wins_against_semantic_plan():
-    fallback = RelationalPageTelemetry(
-        page_number=1,
-        compiled=True,
-        compiled_via_fallback=True,
-        cjk_recall=1,
-        bigram_recall=1,
-        formula_recall=0,
-        figure_recall=0,
+def test_selection_guards_figure_and_formula_recall():
+    recovered = RelationalPageTelemetry(
+        page_number=1, compiled=True, cjk_recall=0.993, bigram_recall=1, formula_recall=0.8,
     )
-    recovered = fallback.model_copy(
-        update={
-            "compiled_via_fallback": False,
-            "cjk_recall": 0.993,
-            "formula_recall": 0.8,
-            "figure_recall": 1,
-        }
-    )
-    assert _prefer_candidate(recovered, fallback)
-    assert not _prefer_candidate(fallback, recovered)
     assert not _prefer_candidate(
         recovered.model_copy(update={"missing_figures": ["lost"]}), recovered
     )
@@ -88,10 +72,15 @@ def test_quality_requires_evidence():
 
     def state(**kwargs):
         return assess_report(
-            {"page_telemetry": [tel.model_copy(update=kwargs).model_dump()], "pages": 1}
+            {"page_telemetry": [{**tel.model_dump(), **kwargs}], "pages": 1}
         )["state"]
 
+    assert state() == "review"
+    dimensions = {key: {"status": "pass"} for key in DIMENSIONS}
+    dimensions["overall_passed"] = True
+    tel.verification_dimensions = dimensions
     assert state() == "done"
+    assert state(verification_dimensions={**dimensions, "geometry": {"status": "unknown"}}) == "review"
     assert state(visual_verified=False) == "review"
     assert state(formula_recall=0.7) == "review"
     for change in (

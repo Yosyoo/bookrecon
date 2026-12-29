@@ -1,27 +1,21 @@
 """Universal non-text element reconstructors:
   1. Tables -> PaddleOCR-VL OTSL parsing -> clean LaTeX (`full_grid` / `open_sides` / `booktabs`)
   2. Vector Diagrams -> 2x subpixel-smoothed pure-vector PDF (`evenodd` paths, ZERO raster images)
-                        + optional MLLM-to-TikZ upgrade when VLM API is configured
   3. Photographs -> clean deskewed, contrast-purified raster asset (`assets/photo-*.png`)
 """
 
 from __future__ import annotations
 
-import base64
-import json
 import logging
-import os
 import re
 from pathlib import Path
 from typing import Any, Literal
-from urllib.request import Request, urlopen
 
 import cv2
 import numpy as np
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from ..config import VLMConfig
 from ..fonts import file_sha256
 from ..glyphs.atlas import _get_rapidocr_engine, _is_cjk_ideograph
 from ..models import FontSpec
@@ -59,7 +53,6 @@ class ReconstructedNonText(BaseModel):
     col_alignments: list[str] | None = None
     # Diagram / scalar photo asset payload (publishing spec)
     asset_path: str | None = None
-    tikz_code: str | None = None
     width_bp: float = 0.0
     height_bp: float = 0.0
     color_mode: Literal["vector", "gray", "rgb"] = "vector"
@@ -588,56 +581,6 @@ def reconstruct_table(
     )
 
 
-def query_mllm_diagram_tikz(
-    crop_path: Path,
-    vlm_config: VLMConfig,
-) -> str | None:
-    """Optional MLLM hook: translate a clean mathematical/structural diagram into editable TikZ code."""
-    api_key = os.environ.get(vlm_config.api_key_env, "")
-    if not vlm_config.base_url or not vlm_config.model or not api_key or not crop_path.is_file():
-        return None
-    prompt = (
-        "Convert this scanned textbook diagram into clean, self-contained LaTeX TikZ code "
-        "(\\begin{tikzpicture}...\\end{tikzpicture}) preserving all axes, curves, boxes, arrows, "
-        "open/filled circles, and labels accurately. Output ONLY the tikzpicture environment."
-    )
-    b64 = base64.b64encode(crop_path.read_bytes()).decode("ascii")
-    payload = {
-        "model": vlm_config.model,
-        "thinking": {"type": vlm_config.thinking_mode or "disabled"},
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-                ],
-            }
-        ],
-        "temperature": 0.0,
-        "max_tokens": 1500,
-    }
-    url = vlm_config.base_url.rstrip("/")
-    if not url.endswith("/chat/completions"):
-        url = f"{url}/chat/completions"
-    req = Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-        method="POST",
-    )
-    try:
-        with urlopen(req, timeout=getattr(vlm_config, "timeout", 120)) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        raw = str(data["choices"][0]["message"]["content"]).strip()
-        raw = re.sub(r"^```(?:latex|tex)?\s*|\s*```$", "", raw, flags=re.DOTALL).strip()
-        if r"\begin{tikzpicture}" in raw and r"\end{tikzpicture}" in raw:
-            return raw
-    except (OSError, ValueError, KeyError, IndexError):
-        return None
-    return None
-
-
 def _extract_diagram_text_labels(
     roi: np.ndarray,
 ) -> list[dict[str, Any]]:
@@ -885,7 +828,6 @@ def reconstruct_vector_diagram(
     *,
     caption: str = "",
     caption_bbox_bp: tuple[float, float, float, float] | None = None,
-    vlm_config: VLMConfig | None = None,
     cjk_font_path: str | None = None,
     cjk_font_face_index: int = 0,
     separate_text: bool = True,
@@ -1186,12 +1128,6 @@ def reconstruct_vector_diagram(
         out_pdf,
     )
 
-    tikz_code: str | None = None
-    if vlm_config is not None:
-        tmp_png = out_pdf.with_suffix(".preview.png")
-        cv2.imwrite(str(tmp_png), roi)
-        tikz_code = query_mllm_diagram_tikz(tmp_png, vlm_config)
-
     bbox_bp = (
         round(x0 * scale_pt_per_px, 2),
         round(y0 * scale_pt_per_px, 2),
@@ -1205,7 +1141,6 @@ def reconstruct_vector_diagram(
         caption=caption,
         caption_bbox_bp=caption_bbox_bp,
         asset_path=str(out_pdf),
-        tikz_code=tikz_code,
         width_bp=w_bp,
         height_bp=h_bp,
         color_mode="vector",

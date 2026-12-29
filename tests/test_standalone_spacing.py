@@ -832,8 +832,9 @@ def test_standalone_spacing_end_to_end_harness_consistency(
 
     def _fake_vlm(prompt: str, *_args: Any, **_kwargs: Any) -> str:
         calls.append(prompt)
-        return stage2_reply
+        return "NO DEFECTS" if "Review assembled PDF" in prompt else stage2_reply
 
+    monkeypatch.setattr(hvlm, "vlm_is_configured", lambda cfg: True)
     monkeypatch.setattr(hvlm, "call_mllm_vision", _fake_vlm)
 
     out_dir = tmp_path / "harness_out"
@@ -849,7 +850,7 @@ def test_standalone_spacing_end_to_end_harness_consistency(
     )
 
     assert res.spec_cache_hit is True
-    assert len(calls) == 1
+    assert len(calls) == 2 and "Review assembled PDF" in calls[1]
     assert res.pages == 1
     assert res.overflow_pages == 0
 

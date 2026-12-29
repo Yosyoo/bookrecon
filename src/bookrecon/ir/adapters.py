@@ -1,4 +1,4 @@
-"""Adapters converting legacy flat `PagePlan` records into hierarchical `PageIR` trees
+"""Adapters converting model-selected `PagePlan` records into hierarchical `PageIR` trees
 with objective scan-geometry grounding for anchored groups and structured TOC rows."""
 
 from __future__ import annotations
@@ -330,6 +330,28 @@ def _parallel_regions(cells, regions):
     return matches
 
 
+_COLUMN_FIGURE = re.compile(r"(?m)^[ \t]*\{\{figure (F[1-9]\d*)\}\}[ \t]*$")
+
+
+def _column_stack(cell, node_id, figures, caption_gap, refs):
+    """Keep asset identities and model-selected reading order inside one grid track."""
+    children = []
+    parts = _COLUMN_FIGURE.split(cell)
+    for index, part in enumerate(parts):
+        child_id = f"{node_id}.{index}"
+        if index % 2:
+            if part not in figures:
+                raise ValueError("Unknown figure reference in column")
+            children.append(FigureGroupNode(id=child_id, asset_refs=[part],
+                                            caption_gap_pt=caption_gap, evidence_refs=[part]))
+        elif part.strip():
+            if "{{figure" in part:
+                raise ValueError("Malformed column figure")
+            children.append(RichTypstNode(id=child_id, markup=part.strip(), semantic_role="column",
+                                          evidence_refs=refs))
+    return FlowGroupNode(id=node_id, semantic_role="column", children=children, evidence_refs=refs)
+
+
 def page_plan_to_ir(
     plan: PagePlan,
     *,
@@ -346,6 +368,10 @@ def page_plan_to_ir(
     style_dict: StyleDictionary | None = None,
 ) -> PageIR:
     """Lift a flat `PagePlan` into a typed hierarchical `PageIR` without losing any metadata."""
+    from .marginalia import measure_strips
+
+    margins = []
+    strips = measure_strips(source_page or {}, margin_left_pt, margin_right_pt)
     header: HeaderSlotNode | None = None
     footer: FooterSlotNode | None = None
     root_nodes: list[IRNode] = []
@@ -355,12 +381,33 @@ def page_plan_to_ir(
     eff_tid = template_id or (template.template_id if template is not None else None)
     cap_gap = template.figure_caption_gap_pt if template is not None else None
 
+    if any(sum(b.role == role for b in plan.blocks) > 1 for role in ("header", "footer")):
+        raise ValueError("Duplicate page slot")
+    if all(b.role in ("header", "footer", "margin-left", "margin-right") for b in plan.blocks):
+        raise ValueError("Missing page content")
     for idx, block in enumerate(plan.blocks, 1):
+        if block.role != "code" and re.search(
+            r"#(?:image|block-figure|side-figure|figure-row|header-slot|footer-slot|text-region)\s*[(\[]",
+            block.text,
+        ):
+            raise ValueError("Use structural references")
+        if block.role not in {"blank", "row", "figure"} and not block.text.strip():
+            raise ValueError("Invalid text block")
+        if block.role not in {"columns", "code", "side-left", "side-right"} and "{{figure" in block.text:
+            raise ValueError("Malformed column figure")
         nid = f"B{idx}"
         rid = block.region_ref(plan.regions)
         ev_refs = ([rid] if rid else []) + block.source_ids
         source_ids = set(plan.regions[rid].evidence_line_ids) if rid else None
 
+        if block.role in {"margin-left", "margin-right"}:
+            side = block.role.removeprefix("margin-")
+            groups = [g.strip() for g in block.text.split("||")]
+            if (side not in strips or any(not group for group in groups)
+                    or re.search(r"[#@|`$\\]", "".join(groups))):
+                raise ValueError("Missing or invalid independent margin strip")
+            margins.append(strips.pop(side).model_copy(update={"groups": groups}))
+            continue
         if block.role == "header":
             header = HeaderSlotNode(id=nid, text=block.text)
             continue
@@ -502,26 +549,36 @@ def page_plan_to_ir(
             )
             continue
         if block.role == "columns":
-            cells = [c.strip() for c in re.split(r"(?m)^\|\|[ \t]*$", block.text) if c.strip()]
-            tracks = _parallel_regions(cells, plan.regions) if not rid and len(cells) in (2, 3) else []
+            cells = [c.strip() for c in re.split(r"(?m)^[ \t]*\|\|[ \t]*$", block.text)]
+            if len(cells) not in (2, 3) or not all(cells):
+                raise ValueError("Expected complete parallel columns")
+            marked = any("{{figure" in c for c in cells)
+            prose = [_COLUMN_FIGURE.sub("", c) for c in cells]
+            tracks = _parallel_regions(prose, plan.regions) if not rid else []
             measurement = None
             if tracks:
                 gaps = [b.bbox_bp[0] - a.bbox_bp[2] for a, b in itertools.pairwise(tracks)]
                 measurement = [t.width_bp for t in tracks], min(gaps), [t.region_id for t in tracks]
-            elif len(cells) in (2, 3) and (not rid or (source_ids and plan.regions[rid].reliable)):
+            elif not rid or (source_ids and plan.regions[rid].reliable):
                 # Only use lines that belong to the containing frame.
-                measurement = measured_tracks(cells, source_page, body_size_pt, source_ids)
+                measurement = measured_tracks(prose, source_page, body_size_pt, source_ids)
             if not measurement and not rid:
-                measurement = fragment_tracks(source_page, cells, body_size_pt)
-            if measurement:
-                weights, gutter, refs = measurement
+                measurement = fragment_tracks(source_page, prose, body_size_pt)
+            if measurement or marked:
+                weights, gutter, refs = measurement or ([], 12.0, [])
+                children = []
+                for i, cell in enumerate(cells):
+                    evidence = [refs[i]] if tracks else refs
+                    node_id = f"{nid}.{i}"
+                    if marked:
+                        children.append(_column_stack(cell, node_id, plan.figures, cap_gap, evidence))
+                    else:
+                        children.append(RichTypstNode(id=node_id, markup=cell, semantic_role="column",
+                                                      evidence_refs=evidence))
                 root_nodes.append(GridGroupNode(
                     id=nid, semantic_role="columns", columns=len(cells),
                     track_weights=weights, column_gutter_pt=gutter, region_ref=rid,
-                    evidence_refs=[*ev_refs, *refs],
-                    children=[RichTypstNode(id=f"{nid}.{i}", markup=cell, semantic_role="column",
-                                            evidence_refs=[refs[i]] if tracks else refs)
-                              for i, cell in enumerate(cells)],
+                    evidence_refs=[*ev_refs, *refs], children=children,
                 ))
                 continue
             root_nodes.append(
@@ -551,8 +608,9 @@ def page_plan_to_ir(
                         row_cells.extend([k.strip(), v.strip()])
                     else:
                         row_cells.append(seg_s)
-                if row_cells:
-                    rows.append(row_cells)
+                if len(row_cells) < 2:
+                    raise ValueError("Expected key-value or multi-column rows")
+                rows.append(row_cells)
             root_nodes.append(
                 KVGridNode(
                     id=nid,
@@ -803,6 +861,7 @@ def page_plan_to_ir(
         layout_mode=mode,  # type: ignore[arg-type]
         top_offset_pt=top_offset,
         toc_row_gap_pt=toc_row_gap,
+        margins=margins,
         header=header,
         footer=footer,
         root_nodes=root_nodes,

@@ -10,7 +10,7 @@ import pypdfium2 as pdfium
 from .config import VLMConfig
 from .util import file_hash, parse_pages, write_json
 from .v2_pipeline import run_v2_book_pipeline
-from .vlm_client import record_model_calls, vision_probe
+from .vlm_client import record_model_calls, reuse_probe, vision_probe
 
 
 def _scope(folder: Path, held: list[int]) -> dict:
@@ -46,7 +46,8 @@ def run_heldout(pdf: Path, output: Path, calibration: str, targets: str, rounds:
     path = output / "heldout.json"
     write_json(path, record)
     try:
-        record["probe"] = vision_probe(cfg)
+        with record_model_calls(output / "probe"):
+            record["probe"] = vision_probe(cfg)
         if not record["probe"]["vision_verified"]:
             record["status"] = "vision_unverified"
             return record
@@ -55,11 +56,11 @@ def run_heldout(pdf: Path, output: Path, calibration: str, targets: str, rounds:
             folder = output / phase
             current = record["phases"][phase] = {"pages": pages}
             write_json(path, record)
-            with record_model_calls() as calls:
+            with reuse_probe(cfg, record["probe"]), record_model_calls(folder / "vlm") as calls:
                 current["vlm_client_calls"] = calls
                 run_v2_book_pipeline(
                     pdf, folder, decode_pages=pages, measure_excluded=held, vlm_config=cfg,
-                    engine="hierarchy", refine_max_rounds=rounds, figure_policy="strict-vector",
+                    refine_max_rounds=rounds, figure_policy="strict-vector",
                     book_spec_cache=output / "theme", frozen_manifest=frozen,
                 )
             current["sampled"] = _scope(folder, held)
@@ -83,10 +84,20 @@ def run_heldout(pdf: Path, output: Path, calibration: str, targets: str, rounds:
             elif (not current["cache_hit"] or current["manifest"] != frozen
                   or current["theme_sha256"] != record["phases"]["calibration"]["theme_sha256"]):
                 raise ValueError("Target phase did not reuse the frozen theme")
+        record["accepted"] = current["quality"].get("accepted") is True
         record["status"] = "completed"
         return record
     except Exception as exc:
         record.update(status="failed", error_type=type(exc).__name__)
         raise
     finally:
+        statuses = [record["probe"]] if "probe" in record else []
+        statuses.extend(call["status"] for phase in record["phases"].values()
+                        for call in phase.get("vlm_client_calls", []))
+        record["usage"] = {
+            "calls": len(statuses),
+            "attempts": sum(s.get("attempts", 0) for s in statuses),
+            "responses_with_usage": sum("total_tokens" in s.get("usage", {}) for s in statuses),
+            "reported_tokens": sum(s.get("usage", {}).get("total_tokens", 0) for s in statuses),
+        }
         write_json(path, record)

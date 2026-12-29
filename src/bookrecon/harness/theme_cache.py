@@ -15,7 +15,7 @@ REQUIRED = {"hierarchy_spec.json", "font_palette.json", "book_theme.typ"}
 def theme_directory(
     root: Path, source_hash: str, model: str, mitex: bool, *, excluded: Sequence[int] = (),
 ) -> Path:
-    scope = ["page-plan-v4", source_hash, model, mitex]
+    scope = ["page-plan-v5", source_hash, model, mitex]
     if excluded:
         scope.append(sorted(set(excluded)))
     return root / stable_hash(scope)
@@ -41,8 +41,10 @@ def valid_theme(folder: Path, source_hash: str) -> bool:
 def publish_theme(source: Path, folder: Path, source_hash: str) -> None:
     folder.mkdir(exist_ok=True, parents=True)
     names = sorted(REQUIRED)
-    if (source / "whole_book_census.json").is_file():
-        names.append("whole_book_census.json")
+    for name in ("whole_book_census.json", "template.json", "discovery.json", "book_design.json",
+                 "role_font_matches.json", "style_dictionary.json"):
+        if (source / name).is_file():
+            names.append(name)
     names.extend(
         str(p.relative_to(source)) for p in (source / "assets").glob("master_header_logo_*.svg")
     )

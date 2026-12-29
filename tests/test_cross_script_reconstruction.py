@@ -156,3 +156,38 @@ def test_legacy_glued_reference_and_source_currency_do_not_trigger_retry(tmp_pat
     assert tel.cjk_recall < 1  # keep the independent token metric
     extra = _verify_page_structural(pdf, 1, "", ["Sea air"], [], [], "", 1, 0, 0)
     assert extra.literal_dollar_leaks == 1
+
+
+@pytest.mark.parametrize("mitex", [True, False])
+@pytest.mark.parametrize("tag", ["(A.4)", "IV-2"])
+def test_display_tag_and_command_spans_round_trip(tag, mitex, tmp_path):
+    raw = ("@@paragraph\n" + r"Cost \$5. $\sqrt{a+b}$ and $a+b$." +
+           "\n@@equation\n" + f"#eq-tag(tag: [{tag}])[#mitex(`y=z`)]")
+    plan = PagePlan.compose(raw, {})
+    assert plan.blocks[0].formulas() == [(False, r"\sqrt{a+b}")]
+    assert plan.blocks[1].formulas() == [(True, "y=z" + r"\tag{" + tag + "}")]
+    assert plan.patch(plan.numbered()) == plan
+    src = compile_page_ir(page_plan_to_ir(plan), use_mitex=mitex)
+    assert src.count("#eq-tag(") == 1 and r"\tag" not in src and r"\$5" in src
+    prefix = '#import "@preview/mitex:0.2.6": mi, mitex\n' if mitex else ""
+    path = tmp_path / "tag.pdf"
+    path.write_bytes(typst.compile((prefix + "#let eq-tag(tag: none, body) = [#body #tag]\n" + src).encode()))
+    import pdfplumber
+    with pdfplumber.open(path) as pdf:
+        text = "".join(c["text"] for c in pdf.pages[0].chars)
+        assert text.count(tag) == 1 and "qrt" not in text
+
+
+def test_formula_conversion_leaves_code_and_rejects_ambiguous_tags():
+    raw = r"Literal `$\alpha$` and $a/b$"
+    assert PagePlan.compose("@@paragraph\n" + raw, {}).blocks[0].text == raw
+    with pytest.raises(ValueError):
+        PagePlan.compose("@@equation\n" + r"#eq-tag(tag: [1])[#mitex(`z\tag{2}`)]", {})
+
+
+def test_tex_delimiters_preserve_commands_and_slot_edits():
+    raw = r"@@paragraph" + "\n" + r"Test \(\widetilde{U}\), \(y\) and \[\mathbb{Q}\]."
+    plan = PagePlan.compose(raw, {})
+    assert plan.blocks[0].formulas() == [(False, r"\widetilde{U}"), (False, "y"), (True, r"\mathbb{Q}")]
+    assert plan.patch("@@B1.M2 latex\nz").compile() == plan.compile().replace("`y`", "`z`")
+    assert r"#mi(`\widetilde{U}`)" in plan.compile()

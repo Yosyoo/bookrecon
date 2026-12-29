@@ -12,15 +12,12 @@ Implements the two-stage inverse typesetting principle:
 
 from __future__ import annotations
 
-import base64
 import json
 import math
-import os
 import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
-from urllib.request import Request, urlopen
 
 import cv2
 import numpy as np
@@ -217,51 +214,25 @@ def query_mllm_hierarchy_priors(
     vlm_config: VLMConfig,
 ) -> dict[str, Literal["songti", "heiti", "kaiti", "fangsong"]] | None:
     """Query an OpenAI-compatible MLLM on the Stage-A swatch sheet to classify each level's CJK typeface class."""
-    api_key = os.environ.get(vlm_config.api_key_env, "")
-    p = Path(swatch_path)
-    if not vlm_config.base_url or not vlm_config.model or not api_key or not p.is_file():
-        return None
     from ..harness.prompts import build_hierarchy_priors_prompt
+    from ..vlm_client import call_mllm_vision
 
-    prompt = build_hierarchy_priors_prompt(level_ids)
-    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-    payload: dict[str, Any] = {
-        "model": vlm_config.model,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-                ],
-            }
-        ],
-        "temperature": 0.0,
-        "max_tokens": 512,
-    }
-    if vlm_config.thinking_mode:
-        payload["thinking"] = {"type": vlm_config.thinking_mode}
-    url = vlm_config.base_url.rstrip("/")
-    if not url.endswith("/chat/completions"):
-        url = f"{url}/chat/completions"
-    req = Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-        method="POST",
-    )
-    try:
-        with urlopen(req, timeout=getattr(vlm_config, "timeout", 120)) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        raw = str(data["choices"][0]["message"]["content"]).strip()
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.DOTALL).strip()
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            return None
-        valid = {"songti", "heiti", "kaiti", "fangsong"}
-        return {str(k): v for k, v in parsed.items() if v in valid}  # type: ignore[misc]
-    except (OSError, ValueError, KeyError, IndexError):
+    if not level_ids or not Path(swatch_path).is_file():
         return None
+    raw = call_mllm_vision(
+        build_hierarchy_priors_prompt(level_ids), [swatch_path], vlm_config,
+        max_tokens=512, lossless=True,
+    )
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", raw).strip())
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    valid = {"songti", "heiti", "kaiti", "fangsong"}
+    return {k: v for k, v in parsed.items() if k in level_ids and isinstance(v, str) and v in valid}
 
 
 def _classify_heading_level(text: str, raw_size_pt: float, body_pt: float) -> str:
@@ -899,8 +870,13 @@ def invert_book_hierarchy(
             Path(swatch_output_path),
         )
         swatch_path_str = str(sp)
-        if vlm_config is not None:
-            mllm_priors = query_mllm_hierarchy_priors(sp, swatch_levels, vlm_config)
+        # Body is anchored by S4. Only request priors for visible levels with usable crops.
+        eligible = [
+            k for k in swatch_levels
+            if k != "body" and level_strips.get(k) and len(level_crops_raw.get(k, [])) >= 2
+        ]
+        if vlm_config is not None and eligible:
+            mllm_priors = query_mllm_hierarchy_priors(sp, eligible, vlm_config)
 
     levels_out: dict[str, HierarchyLevel] = {}
 

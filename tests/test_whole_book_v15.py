@@ -266,13 +266,12 @@ def test_vector_diagram_boundary_rescue_and_caption_trim(tmp_path: Path) -> None
     assert "2.1" in rec_b.caption or "Fig" in rec_b.caption
 
 
-def test_book_spec_cache_roundtrip(tmp_path: Path) -> None:
-    """Verify BookHierarchySpec + font palette cache write/read produces zero-drift identical specs."""
+def test_locked_theme_never_substitutes_for_vlm(tmp_path: Path) -> None:
+    """Even a locked theme and a blank scan require VLM page composition."""
     from bookrecon.glyphs.font_catalog import InferredFontPalette
     from bookrecon.harness import run_hierarchical_vlm_harness
 
     prog, tmpl = _make_minimal_book_context()
-    # Provide 1 synthetic page with empty VLMConfig (offline path -> exercises cache save + cache hit!)
     prog.content["pages"] = [
         {
             "page_number": 2,
@@ -286,7 +285,7 @@ def test_book_spec_cache_roundtrip(tmp_path: Path) -> None:
     cache_dir = tmp_path / "book_cache"
     cfg = VLMConfig(api_key_env="__BOOKRECON_TEST_UNSET_KEY__", base_url="", model="")
 
-    # Pre-seed cache with a distinctive locked spec and verify cache-hit loads it verbatim
+    # Pre-seed a valid cache to exercise the potential bypass.
     cache_dir.mkdir(parents=True, exist_ok=True)
     locked = BookHierarchySpec(
         book_genre="Locked Cached Monograph",
@@ -307,27 +306,12 @@ def test_book_spec_cache_roundtrip(tmp_path: Path) -> None:
     (seed / "book_theme.typ").write_text(theme, encoding="utf-8")
     publish_theme(seed, theme_directory(cache_dir, prog.source_sha256, cfg.model, mitex_available()), prog.source_sha256)
 
-    # Calling run_hierarchical_vlm_harness with offline VLMConfig hits cache on Stage 0/1
-    # (0 pages composed when VLM is unconfigured; compile may raise RuntimeError on empty book)
-    res = None
-    try:
-        res = run_hierarchical_vlm_harness(
-            prog,
-            tmpl,
-            {2: blank_scan},
-            tmp_path / "run_out",
-            vlm_config=cfg,
-            max_rounds=1,
-            book_spec_cache=cache_dir,
+    with pytest.raises(RuntimeError, match="requires a configured multimodal VLM"):
+        run_hierarchical_vlm_harness(
+            prog, tmpl, {2: blank_scan}, tmp_path / "run_out",
+            vlm_config=cfg, max_rounds=1, book_spec_cache=cache_dir,
         )
-    except RuntimeError as exc:
-        assert "compile" in str(exc).lower() or "typst" in str(exc).lower() or "empty" in str(exc).lower()
-    if res is not None:
-        assert res.spec_cache_hit is True
-    loaded = BookHierarchySpec.model_validate_json((tmp_path / "run_out" / "hierarchy_spec.json").read_text(encoding="utf-8"))
-    assert loaded.book_genre == "Locked Cached Monograph"
-    assert loaded.header.rule_style == "flanking_short"
-    assert loaded.period_char == "．"
+    assert not (tmp_path / "run_out").exists()
 
 
 def test_auto_fix_unknown_math_var() -> None:
@@ -666,10 +650,7 @@ def test_onnx_line_font_manifest_gating_and_header_weight(tmp_path: Path) -> Non
 
 
 def test_zero_overfit_generalization_and_vlm_local_feature_delegation() -> None:
-    """Verify anti-overfit fixes: safe math regexes, op() preservation, footer-only circled footnotes, and stylesheet derivation."""
-    from bookrecon.facsimile.residual_healer import _RE_MATH_FRAG_SIGNAL
-    from bookrecon.facsimile.stylesheet import build_book_stylesheet
-    from bookrecon.glyphs.font_catalog import InferredFontPalette
+    """Check math normalization and footer-zone hints."""
     from bookrecon.harness.hierarchical_vlm import (
         _auto_fix_unknown_math_var,
         _detect_circled_footnotes,
@@ -688,7 +669,7 @@ def test_zero_overfit_generalization_and_vlm_local_feature_delegation() -> None:
     assert _auto_fix_unknown_math_var("$integral x dx$", "error: unknown variable: dx") == "$integral x dif x$"
 
     # 3. Inline body prose `①②③` enumerations must NOT trigger circled-footnote detection or forced superscript
-    prog, tmpl = _make_minimal_book_context()
+    prog, _tmpl = _make_minimal_book_context()
     prog.content["pages"] = [
         {
             "page_number": 1,
@@ -708,24 +689,6 @@ def test_zero_overfit_generalization_and_vlm_local_feature_delegation() -> None:
         {"text": "① 页底真实脚注示例。", "source_bbox_bp": [56.0, 520.0, 240.0, 530.0], "style_id": "body"}
     )
     assert _detect_circled_footnotes(prog) is True
-
-    # 4. English prose lines without math operators must NOT be mistaken for math fragments
-    assert _RE_MATH_FRAG_SIGNAL.search("This chapter studies") is None
-    assert _RE_MATH_FRAG_SIGNAL.search("y = ax + b") is not None
-
-    # 5. BookStyleSheet derives role fonts from InferredFontPalette rather than hardcoded defaults
-    pal_inf = InferredFontPalette(
-        header_cjk_role="heading",
-        header_cjk_weight="bold",
-        footnote_cjk_role="fangsong",
-        caption_cjk_role="body",
-        quote_cjk_role="secondary",
-    )
-    ss = build_book_stylesheet(prog, tmpl, pal_inf, {})
-    assert ss.styles["header"].font_role == "heading" and ss.styles["header"].bold is True
-    assert ss.styles["footnote"].font_role == "fangsong"
-    assert ss.styles["caption"].font_role == "body" and ss.styles["caption"].bold is False
-    assert ss.styles["sidebar"].font_role == "secondary"
 
 
 def test_doclayout_25_class_manifest_and_onnx_formula_recognizer(

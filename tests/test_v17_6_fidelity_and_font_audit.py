@@ -167,7 +167,7 @@ def test_v17_6_figure_policy_strict_vector_vs_fidelity_and_router_chaining(tmp_p
         dict(rep_strict["page_telemetry"][0], figure_fidelity_verdicts=[verdict_fid.model_dump()])
     ]
     q_fid = assess_report(rep_fid)
-    assert q_fid["state"] == "done", q_fid
+    assert q_fid["state"] == "review", q_fid  # No independent verification dimensions
     assert not q_fid["diagnostic"]
 
     # Verify FeedbackRouter chains figure_asset_recovery -> asset_reextraction in one pass

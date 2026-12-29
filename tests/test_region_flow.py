@@ -164,3 +164,60 @@ def test_independent_column_boxes_need_two_unique_matches_per_track():
     fragments[0]["text"] = "cccc"
     fragments[0]["bbox_bp"] = fragments[2]["bbox_bp"]
     assert "#two-col" in compile_page_ir(page_plan_to_ir(plan, source_page={"source_fragments": fragments}))
+
+
+@pytest.mark.parametrize("lanes,width", [(2, 250), (3, 350)])
+def test_column_asset_stacks_and_order(tmp_path, lanes, width):
+    from bookrecon.ir import PageIR
+
+    figures = {}
+    cells = []
+    for i in range(1, lanes+1):
+        name = f"panel-{i}.png"
+        Image.new("RGB", (80, 40), (i*40, 100, 180)).save(tmp_path/name)
+        figures[f"F{i}"] = Figure(path=name, box=(0, 10, 40+i*5, 30), caption="")
+        cells.append(f"Top{i}\n{{{{figure F{i}}}}}\nEnd{i}")
+    plan = PagePlan.compose("@@columns\n" + "\n||\n".join(cells), figures)
+    ir = PageIR.model_validate_json(page_plan_to_ir(plan).model_dump_json())
+    text = compile_page_ir(ir, figures=figures)
+    assert "{{" not in text
+    path = tmp_path/"layout.typ"
+    path.write_text(f'#set page(width:{width}pt,height:210pt,margin:10pt)\n'
+                    '#let block-figure(fig:none,width:auto)=align(center,image(fig,width:width))\n' + text)
+    with pdfplumber.open(io.BytesIO(typst.compile(str(path)))) as pdf:
+        pg, = pdf.pages
+        assert len(pg.images) == lanes
+        assert "".join(c["text"] for c in pg.chars) == "".join(f"Top{i}End{i}" for i in range(1, lanes+1))
+        for i, asset in enumerate(pg.images, 1):
+            assert asset["x1"] - asset["x0"] == pytest.approx(40+i*5, abs=0.1)
+            assert all(c["bottom"] <= asset["top"] or c["top"] >= asset["bottom"]
+                       or c["x1"] <= asset["x0"] or c["x0"] >= asset["x1"] for c in pg.chars)
+
+
+@pytest.mark.parametrize("content", ["a\n||", "a\n||\n@@figure F1", "a\n||\n{{figure F3}}",
+                                     "{{figure F1}}\n||\n{{figure F1}}", "a\n||\nb {{figure F1}}"])
+def test_reject_incomplete_or_ambiguous_columns(content):
+    figures = {"F1": Figure(path="test.png", box=(0, 0, 40, 20), caption="")}
+    with pytest.raises(ValueError):
+        compile_page_ir(page_plan_to_ir(PagePlan.compose("@@columns\n"+content, figures)), figures=figures)
+
+
+def test_column_terminator_and_unresolved_figure_are_auditable():
+    p = PagePlan.compose("@@columns\nFirst\n||\nLast\n@@\n@@figure\nCaption", {}).separate_figure_text()
+    assert p.unbound_assets() == ["B2"]
+    assert p.compile().count("Caption") == 1
+    assert p.patch("@@B2 paragraph\nCaption").unbound_assets() == []
+    with pytest.raises(ValueError, match="Malformed block"):
+        PagePlan.compose("@@columns\nFirst\n@@\nOther\n||\nLast", {})
+    with pytest.raises(ValueError, match="Malformed block"):
+        PagePlan.compose("@@paragraph\nFirst\n@@", {})
+
+
+def test_column_asset_reservation_survives_recovery():
+    from bookrecon.harness.page_plan import recover_plan_references
+
+    figures = {"F1": Figure(path="test.png", box=(0, 0, 40, 20), caption="")}
+    plan = PagePlan.compose("@@figure F1\n@@columns\nA\n||\n{{figure F1}}", figures)
+    fixed, notes = recover_plan_references(plan)
+    assert "dropped_duplicate_figure:F1" in notes
+    assert fixed.compile().count("test.png") == 1

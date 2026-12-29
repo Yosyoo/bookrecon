@@ -340,7 +340,9 @@ def test_harness_retry_feedback_isolation_recovery_and_zero_leakage(
     page_calls = {1: 0, 2: 0}
 
     def fake_call_mllm(prompt: str, images: list, cfg, **kwargs):
-        if "Book Typographic Architect" in prompt or "GLOBAL STYLE CALIBRATION" in prompt:
+        if "Book Typographic Architect" in prompt:
+            return '{"header":{"present":true}}'
+        if "GLOBAL STYLE CALIBRATION" in prompt:
             return "{}"
         pnum = 1 if "PDF page 1" in prompt else 2
         page_calls[pnum] += 1
