@@ -909,3 +909,42 @@ def margin_strip_prompt(strips: dict) -> str:
         "If unrelated to a vertical strip, choose the correct semantic role instead.\n"
         + "\n".join(f"@@margin-{side} possible groups: {strip.hints}" for side, strip in strips.items())
     )
+
+
+def stream_inversion_prompt() -> str:
+    return (
+        "Inspect the scanned publication. Infer physical text columns numbered from 1 left to right, "
+        "then group columns that continue one article in reading order. Distinguish independent "
+        "side material by topic, transitions and design. A mid-sentence column start may continue "
+        "the preceding text. Return JSON only with key streams, an array of objects with role "
+        "(body or aside), columns (ordered integer array), and opening (first three printed words "
+        "of this stream). Assign each column exactly once. Do not transcribe the rest."
+    )
+
+
+def stream_feedback_prompt() -> str:
+    return (
+        "The images are the original, a rejected rendering and a longer independent article "
+        "on the same master. Compare column widths, alignment and semantic continuations. "
+        "Infer shared slots including any unused on the original. Use original opening words. "
+        + stream_inversion_prompt()
+    )
+
+
+def measured_stream_prompt(spans: list[list[int]]) -> str:
+    return (
+        "First image: dense calibration scan. Second: shorter article with the same master. "
+        "The calibration scan's ink clusters have horizontal extents in pixels, from left to "
+        f"right: {spans}. Inspect the dense scan first. Account for unused slots on the "
+        "shorter scan. Report the master chains with opening words from the shorter article. "
+        + stream_inversion_prompt()
+    )
+
+
+def complete_stream_prompt(count: int) -> str:
+    return (
+        f"The previous plan did not partition the measured columns. This scan has {count} "
+        f"occupied columns. Include every integer from 1 through {count} exactly once. "
+        "Use the continuity of sentences at the bottom and top to link frames. "
+        + stream_inversion_prompt()
+    )

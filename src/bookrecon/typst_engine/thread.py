@@ -97,6 +97,31 @@ def _tree(bands, width, height, gap, keys, dims, book, checks, peers, scope):
     return f"stack(dir: ttb,spacing: {gap}pt,{','.join(items)})"
 
 
+def _graph(graph, width, height, gap, names, dims, peers, page):
+    """Lower shared boundaries directly, including non-slicing floorplans."""
+    net = width - gap * (len(graph.columns) - 1)
+    cols = [net * v / sum(graph.columns) for v in graph.columns]
+    rows = [
+        f"(({height} - {(len(graph.rows) - 1) * gap}pt) * {v / sum(graph.rows)})"
+        for v in graph.rows
+    ]
+    items = []
+    for key, r in zip(names, graph.regions, strict=True):
+        w = f"{sum(cols[r.x : r.x + r.cols]) + gap * (r.cols - 1)}pt"
+        h = "(" + " + ".join(rows[r.y : r.y + r.rows]) + f" + {gap * (r.rows - 1)}pt)"
+        if r.kind == "figure":
+            obj = f'rect(width:{w},height:{h},fill:rgb("a2c9cd"))'
+        else:
+            dims[key] = f"({quote(key)}, {w}, {h})"
+            peers[key] = (page, r.y, r.rows)
+            obj = f"cells.at({quote(key)})"
+        items.append(
+            f"grid.cell(x:{r.x},y:{r.y},colspan:{r.cols},rowspan:{r.rows},block(width:{w},height:{h},breakable:false,{obj}))"
+        )
+    widths = ",".join(f"{c}pt" for c in cols)
+    return f"grid(columns:({widths},),rows:({','.join(rows)},),gutter:{gap}pt,{','.join(items)})"
+
+
 def _annotated(book, stream):
     # Keep an anchor with its preceding opportunity. No note appears until
     # the page actually contains that opportunity.
@@ -136,11 +161,17 @@ def compile_threads(book: BookIR) -> str:
         return "\n".join(code[1:])
     dynamic = book.pagination == "repeat" or bool(book.footnotes)
     if dynamic:
-        if len(book.streams) != 1 or book.tables or any(s.bottom_note for s in book.sheets):
-            raise ValueError("dynamic frames need one flow and no fixed table or bottom note")
+        if not book.streams or book.tables or any(s.bottom_note for s in book.sheets):
+            raise ValueError("dynamic frames need flows and no fixed table or bottom note")
         if len(book.sheets) > 2 or book.pagination != "repeat" and len(book.sheets) > 1:
             raise ValueError("expected an opener and optional repeat master")
-        if next(iter(book.streams.values())).balance_last_band:
+        streams = sorted(
+            book.streams.values(),
+            key=lambda s: (not any(r.note_id for p in s.paragraphs for r in p), s.role != "body"),
+        )
+        if any(r.note_id for s in streams[1:] for p in s.paragraphs for r in p):
+            raise ValueError("only one annotated flow can own the shared note area")
+        if any(s.balance_last_band for s in streams):
             raise ValueError("dynamic balancing is not supported")
         code.append(Path(__file__).with_name("paginate.typ").read_text())
     code.extend(["#context {", "let cells = (:)"])
@@ -162,30 +193,48 @@ def compile_threads(book: BookIR) -> str:
         ]
         items = [f"block(width: {width}pt, {header})"] if sheet.heading else []
         checks = []
-        tree = _tree(
-            bs,
-            width,
-            "room" if dynamic else f"free{i}",
-            d.gutter,
-            iter(sheet.frames),
-            dims,
-            book,
-            checks,
-            peers,
-            (i,),
+        graph = book.masters[sheet.master].graph
+        tree = (
+            _graph(
+                graph,
+                width,
+                "room" if dynamic else f"free{i}",
+                d.gutter,
+                sheet.frames,
+                dims,
+                peers,
+                i,
+            )
+            if graph
+            else _tree(
+                bs,
+                width,
+                "room" if dynamic else f"free{i}",
+                d.gutter,
+                iter(sheet.frames),
+                dims,
+                book,
+                checks,
+                peers,
+                (i,),
+            )
         )
         if dynamic:
-            stream = next(iter(book.streams.values()))
-            slots = ",".join(dims[k] for k in stream.frames if k in sheet.frames and k in dims)
-            if not slots:
-                raise ValueError("no frame to extend")
+            chains = []
+            for stream in streams:
+                chain = ",".join(dims[k] for k in stream.frames if k in sheet.frames)
+                if not chain:
+                    raise ValueError("every live flow needs a frame on each template")
+                chains.append(f"({chain},)")
+            slots = chains[0]
+            parallel = "(" + ",".join(chains[1:]) + ",)" if chains[1:] else "()"
             cap = f"free{i}" if sheet.heading else f"{height}pt"
             pages.append(
-                f"(capacity: {cap}, slots: room => ({slots},), draw: (room,cells) => {tree}, title: {items[0] if items else 'none'})"
+                f"(capacity: {cap}, slots: room => {slots}, parallel: room => {parallel}, draw: (room,cells) => {tree}, title: {items[0] if items else 'none'})"
             )
             if len(book.sheets) == 1 and sheet.heading and book.pagination == "repeat":
                 pages.append(
-                    f"(capacity: {height}pt, slots: room => ({slots},), draw: (room,cells) => {tree}, title: none)"
+                    f"(capacity: {height}pt, slots: room => {slots}, parallel: room => {parallel}, draw: (room,cells) => {tree}, title: none)"
                 )
             continue
         code.extend(checks)
@@ -194,9 +243,14 @@ def compile_threads(book: BookIR) -> str:
             items.append(f"block(width: {width}pt, {note})")
         pages.append(f"stack(dir: ttb,spacing: {d.gutter}pt,{','.join(items)})")
     if dynamic:
-        chunks = ",\n".join(_annotated(book, next(iter(book.streams.values()))))
+        chunks = ",\n".join(_annotated(book, streams[0]))
+        others = ["(" + ",".join(_annotated(book, flow)) + ",)" for flow in streams[1:]]
+        concurrent = "(" + ",".join(others) + ",)" if others else "()"
         code.extend(
-            [f"paginate(({chunks},), ({','.join(pages)},), {width}pt, {d.gutter}pt, {limit})", "}"]
+            [
+                f"paginate(({chunks},), {concurrent}, ({','.join(pages)},), {width}pt, {d.gutter}pt, {limit})",
+                "}",
+            ]
         )
         return "\n".join(code)
     for stream in book.streams.values():

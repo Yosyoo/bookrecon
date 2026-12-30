@@ -1,6 +1,6 @@
 // In a nonuniform region tree, the native page footnote allocator cannot
 // resize already fixed cells. Probe page capacity jointly with the references.
-#let paginate(runs, templates, width, gap, limit) = {
+#let paginate(runs, parallel, templates, width, gap, limit) = {
   let body = ()
   let notes = ()
   let ends = ()
@@ -14,15 +14,25 @@
       notes.push((body.len(), (first,) + note.slice(1)))
     }
   }
+  let flows = parallel.map(seq => {
+    let text = ()
+    let stops = ()
+    for (pieces, _, complete) in seq {
+      text += pieces
+      if complete { stops.push(text.len()) }
+    }
+    (parts: text, ends: stops, cursor: 0)
+  })
+  let pending(flows) = flows.any(f => f.cursor < f.parts.len())
   let carry = ()
   let page-index = 0
   let cursor = 0
   let next-note = 0
-  while cursor < body.len() or carry.len() > 0 {
+  while cursor < body.len() or carry.len() > 0 or pending(flows) {
     assert(page-index < limit, message: "stream overflow")
     let master = templates.at(calc.min(page-index, templates.len()-1))
     let capacity = master.capacity
-    let max-note = if cursor == body.len() { capacity - gap } else { capacity * 0.4 }
+    let max-note = if cursor == body.len() and not pending(flows) { capacity - gap } else { capacity * 0.4 }
     let styled(parts) = text(size: 0.82em, parts.join([]))
     let depth(parts) = if parts.len() == 0 { 0pt } else {
       measure(block(width: width, styled(parts))).height + gap
@@ -89,14 +99,29 @@
     if next-note > 0 {
       assert(notes.at(next-note - 1).first() <= cursor + count, message: "detached note")
     }
-    if count == 0 and carry.len() > 0 {
+    // All streams share the same residual height and advance atomically.
+    // A note-only page must not advance the other streams' cursors.
+    let advanced = 0
+    if count > 0 or carry.len() == 0 or cursor == body.len() {
+      let chains = (master.parallel)(room)
+      for i in range(flows.len()) {
+        let f = flows.at(i)
+        let chain = chains.at(i)
+        assert(chain.all(s => s.last() > 0pt), message: "no parallel space")
+        let (more, used) = thread(f.parts.slice(f.cursor), chain, partial: true, ends:f.ends, offset:f.cursor)
+        cells += more
+        flows.at(i).cursor += used
+        advanced += used
+      }
+    }
+    if count + advanced == 0 and carry.len() > 0 {
       n = reserve(allocated, capacity)
     }
-    assert(count > 0 or n > 0, message: "pagination made no progress")
+    assert(count + advanced > 0 or n > 0, message: "pagination made no progress")
     if page-index > 0 { pagebreak() }
     let rows = ()
     if master.title != none { rows.push(master.title) }
-    if count > 0 { rows.push((master.draw)(room,cells)) }
+    if count + advanced > 0 { rows.push((master.draw)(room,cells)) }
     if n > 0 { rows.push(block(width: width, styled(allocated.slice(0,n)))) }
     stack(dir: ttb, spacing: gap, ..rows)
     carry = allocated.slice(n)

@@ -62,8 +62,58 @@ def leaves(bands: list[Band], width: float, gap: float):
                 yield track
 
 
+class Region(Record):
+    """Half-open spans between shared grid lines, in physical order."""
+
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    cols: int = Field(default=1, ge=1)
+    rows: int = Field(default=1, ge=1)
+    kind: Literal["flow", "figure"] = "flow"
+
+
+class RegionGraph(Record):
+    columns: list[PositiveFloat] = Field(min_length=1)
+    rows: list[PositiveFloat] = Field(min_length=1)
+    regions: list[Region] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_boxes(self) -> Self:
+        used = set()
+        for r in self.regions:
+            if r.x + r.cols > len(self.columns) or r.y + r.rows > len(self.rows):
+                raise ValueError("region outside grid")
+            cells = {(x, y) for x in range(r.x, r.x + r.cols) for y in range(r.y, r.y + r.rows)}
+            if used & cells:
+                raise ValueError("overlapping regions")
+            used.update(cells)
+        return self
+
+    def edges(self, names: list[str]):
+        """Directed clearance edges and shared alignment lines, separate from flow."""
+        if len(names) != len(self.regions):
+            raise ValueError("region name count")
+        for i, a in enumerate(self.regions):
+            for j, b in enumerate(self.regions):
+                if a.x + a.cols == b.x and max(a.y, b.y) < min(a.y + a.rows, b.y + b.rows):
+                    yield names[i], "left_of", names[j]
+                if a.y + a.rows == b.y and max(a.x, b.x) < min(a.x + a.cols, b.x + b.cols):
+                    yield names[i], "above", names[j]
+                if i < j and a.y == b.y:
+                    yield names[i], "align_top", names[j]
+                if i < j and a.x == b.x:
+                    yield names[i], "align_left", names[j]
+
+
 class Master(Record):
-    bands: list[Band] = Field(min_length=1)
+    bands: list[Band] = Field(default_factory=list)
+    graph: RegionGraph | None = None
+
+    @model_validator(mode="after")
+    def layout(self) -> Self:
+        if bool(self.bands) == bool(self.graph):
+            raise ValueError("choose a region graph or a band tree")
+        return self
 
 
 class Design(Record):
@@ -121,8 +171,13 @@ class BookIR(Record):
         for i, sheet in enumerate(self.sheets):
             if sheet.master not in self.masters:
                 raise ValueError("unknown master")
-            bands = self.masters[sheet.master].bands
-            tracks = list(leaves(bands, d.width - 2 * d.margin, d.gutter))
+            master = self.masters[sheet.master]
+            if master.graph:
+                tracks = master.graph.regions
+                if d.width - 2 * d.margin <= (len(master.graph.columns) - 1) * d.gutter:
+                    raise ValueError("no grid width")
+            else:
+                tracks = list(leaves(master.bands, d.width - 2 * d.margin, d.gutter))
             if len(tracks) != len(sheet.frames):
                 raise ValueError("frame count differs from master")
             for key, track in zip(sheet.frames, tracks, strict=True):
