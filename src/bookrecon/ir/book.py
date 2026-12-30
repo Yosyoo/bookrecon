@@ -14,6 +14,7 @@ class Record(BaseModel):
 class InlineRun(Record):
     kind: Literal["text", "strong", "emphasis", "math"] = "text"
     text: str = Field(min_length=1)
+    note_id: str | None = None
     source_ids: list[str] = Field(default_factory=list)
 
 
@@ -26,14 +27,39 @@ class ContentStream(Record):
     frames: list[str] = Field(min_length=1)
 
 
+class Footnote(Record):
+    paragraphs: list[Annotated[list[InlineRun], Field(min_length=1)]] = Field(min_length=1)
+
+
 class Track(Record):
     weight: PositiveFloat = 1
-    kind: Literal["flow", "figure", "table"] = "flow"
+    kind: Literal["flow", "figure", "table", "group"] = "flow"
+    bands: list["Band"] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def valid_children(self) -> Self:
+        if bool(self.bands) != (self.kind == "group"):
+            raise ValueError("only a group contains nonempty bands")
+        return self
 
 
 class Band(Record):
     tracks: list[Track] = Field(min_length=1)
     weight: PositiveFloat = 1
+
+
+def leaves(bands: list[Band], width: float, gap: float):
+    """Depth-first physical frame names belong to leaves only."""
+    for band in bands:
+        available = width - (len(band.tracks) - 1) * gap
+        if available <= 0:
+            raise ValueError("no track space")
+        weight = sum(t.weight for t in band.tracks)
+        for track in band.tracks:
+            if track.bands:
+                yield from leaves(track.bands, available * track.weight / weight, gap)
+            else:
+                yield track
 
 
 class Master(Record):
@@ -67,6 +93,9 @@ class BookIR(Record):
     masters: dict[str, Master] = Field(default_factory=dict)
     sheets: list[Sheet] = Field(default_factory=list)
     streams: dict[str, ContentStream] = Field(default_factory=dict)
+    pagination: Literal["fixed", "repeat"] = "fixed"
+    page_limit: int = Field(default=128, ge=1)
+    footnotes: dict[str, Footnote] = Field(default_factory=dict)
     tables: dict[str, list[list[str]]] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -82,7 +111,7 @@ class BookIR(Record):
         tables = set()
         d = self.design
         if not self.sheets:
-            if self.streams or self.tables:
+            if self.streams or self.tables or self.footnotes or self.pagination != "fixed":
                 raise ValueError("bindings without physical sheets")
             return self
         if d is None:
@@ -93,11 +122,9 @@ class BookIR(Record):
             if sheet.master not in self.masters:
                 raise ValueError("unknown master")
             bands = self.masters[sheet.master].bands
-            tracks = [t for b in bands for t in b.tracks]
+            tracks = list(leaves(bands, d.width - 2 * d.margin, d.gutter))
             if len(tracks) != len(sheet.frames):
                 raise ValueError("frame count differs from master")
-            if any((len(b.tracks) - 1) * d.gutter >= d.width - 2 * d.margin for b in bands):
-                raise ValueError("no track space")
             for key, track in zip(sheet.frames, tracks, strict=True):
                 if not key or key in ids:
                     raise ValueError("duplicate or empty frame")
@@ -111,6 +138,19 @@ class BookIR(Record):
         for rows in self.tables.values():
             if not rows or not rows[0] or len({len(row) for row in rows}) != 1:
                 raise ValueError("invalid table shape")
+        refs = [
+            r.note_id
+            for s in self.streams.values()
+            for p in s.paragraphs
+            for r in p
+            if r.note_id is not None
+        ]
+        if len(refs) != len(set(refs)) or set(refs) != self.footnotes.keys() or "" in refs:
+            raise ValueError("footnotes require unique anchors")
+        if any(
+            r.note_id is not None for n in self.footnotes.values() for p in n.paragraphs for r in p
+        ):
+            raise ValueError("nested footnote reference")
         for stream in self.streams.values():
             last = -1
             for key in stream.frames:

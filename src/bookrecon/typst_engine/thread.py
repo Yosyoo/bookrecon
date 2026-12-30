@@ -7,7 +7,7 @@ from ..ir.book import BookIR, ContentStream
 from .literals import encode_typst_string_literal as quote
 
 
-def _parts(stream: ContentStream, *, split=True):
+def _parts(stream: ContentStream, *, split=True, notes=None):
     """One source literal per editable inline run, including in threaded frames."""
     for i, para in enumerate(stream.paragraphs):
         for j, run in enumerate(para):
@@ -24,6 +24,10 @@ def _parts(stream: ContentStream, *, split=True):
                     value = f"opportunities({literal}, {style})"
                 else:
                     value = f"{style}(text({literal}))"
+            if run.note_id is not None and not split:
+                note = notes[run.note_id]
+                content = " + ".join(_parts(note, split=False))
+                value = f"{value} + footnote({content})"
             if i and j == 0:
                 # Keep the paragraph boundary attached to the first fragment.
                 value = f"paragraph-start({value})" if split else f"parbreak() + {value}"
@@ -42,6 +46,7 @@ def _native_columns(book):
         or sheet.heading
         or sheet.bottom_note
         or len(bands) != 1
+        or any(t.kind != "flow" for t in bands[0].tracks)
         or stream.frames != sheet.frames
     ):
         return None
@@ -49,6 +54,60 @@ def _native_columns(book):
     if len({t.weight for t in tracks}) != 1:
         return None
     return len(tracks), stream
+
+
+def _tree(bands, width, height, gap, keys, dims, book, checks, peers, scope):
+    """Lower a slicing tree to local Typst grids. Heights remain expressions
+    of the remaining room after live page-note measurement."""
+    total = sum(b.weight for b in bands)
+    items = []
+    free = f"({height} - {(len(bands) - 1) * gap}pt)"
+    for idx, band in enumerate(bands):
+        h = f"({free} * {band.weight / total})"
+        net = width - gap * (len(band.tracks) - 1)
+        widths = []
+        cells = []
+        for pos, t in enumerate(band.tracks):
+            local = net * t.weight / sum(x.weight for x in band.tracks)
+            w = f"{local}pt"
+            widths.append(w)
+            if t.bands:
+                obj = _tree(
+                    t.bands, local, h, gap, keys, dims, book, checks, peers, (*scope, idx, pos)
+                )
+            else:
+                key = next(keys)
+                if t.kind == "figure":
+                    obj = f'rect(width: {w}, height: {h}, fill: rgb("a2c9cd"))'
+                elif t.kind == "table":
+                    rows = book.tables[key]
+                    data = ",".join(f"text({quote(x)})" for row in rows for x in row)
+                    obj = f"table(columns: ({len(rows[0])} * (1fr,)), {data})"
+                    checks.append(
+                        f'assert(measure(block(width: {w}, {obj})).height <= {h}, message: "table overflow")'
+                    )
+                else:
+                    peers[key] = (*scope, idx)
+                    dims[key] = f"({quote(key)}, {w}, {h})"
+                    obj = f"cells.at({quote(key)})"
+            cells.append(f"block(width: {w}, height: {h}, breakable: false, {obj})")
+        items.append(
+            f"grid(columns: ({','.join(widths)},), column-gutter: {gap}pt, {','.join(cells)})"
+        )
+    return f"stack(dir: ttb,spacing: {gap}pt,{','.join(items)})"
+
+
+def _annotated(book, stream):
+    # Keep an anchor with its preceding opportunity. No note appears until
+    # the page actually contains that opportunity.
+    spans = iter(_parts(stream))
+    for para in stream.paragraphs:
+        for i, run in enumerate(para):
+            note = "()"
+            if run.note_id is not None:
+                note = " + ".join(_parts(book.footnotes[run.note_id]))
+            end = "true" if i + 1 == len(para) else "false"
+            yield f"({next(spans)}, {note}, {end})"
 
 
 def compile_threads(book: BookIR) -> str:
@@ -63,17 +122,27 @@ def compile_threads(book: BookIR) -> str:
         f'#set text(font: ({quote(d.font)}, "Songti SC", "Source Han Serif CN"), size: {d.body_size}pt, hyphenate: false)',
         f'#set par(leading: {d.leading}pt, spacing: {d.leading}pt, linebreaks: "simple")',
     ]
+    limit = book.page_limit if book.pagination == "repeat" else len(book.sheets)
     if native := _native_columns(book):
         n, stream = native
         code.extend(
             [
                 f"#set page(columns: {n})",
                 f"#set columns(gutter: {d.gutter}pt)",
-                '#context assert(counter(page).final().first() <= 1, message: "stream overflow")',
-                "#(" + " + ".join(_parts(stream, split=False)) + ")",
+                f'#context assert(counter(page).final().first() <= {limit}, message: "stream overflow")',
+                "#(" + " + ".join(_parts(stream, split=False, notes=book.footnotes)) + ")",
             ]
         )
         return "\n".join(code[1:])
+    dynamic = book.pagination == "repeat" or bool(book.footnotes)
+    if dynamic:
+        if len(book.streams) != 1 or book.tables or any(s.bottom_note for s in book.sheets):
+            raise ValueError("dynamic frames need one flow and no fixed table or bottom note")
+        if len(book.sheets) > 2 or book.pagination != "repeat" and len(book.sheets) > 1:
+            raise ValueError("expected an opener and optional repeat master")
+        if next(iter(book.streams.values())).balance_last_band:
+            raise ValueError("dynamic balancing is not supported")
+        code.append(Path(__file__).with_name("paginate.typ").read_text())
     code.extend(["#context {", "let cells = (:)"])
     pages = []
     dims = {}
@@ -85,43 +154,51 @@ def compile_threads(book: BookIR) -> str:
         header = f'text(size: 1.4em, weight: "bold", {quote(sheet.heading)})'
         note = f"text(size: 0.8em, {quote(sheet.bottom_note)})"
         styles = [x for x, y in [(header, sheet.heading), (note, sheet.bottom_note)] if y]
-        count = len(styles) + len(bs) - 1
+        count = len(styles)
         reserve = "".join(f" - measure(block(width: {width}pt, {x})).height" for x in styles)
         code += [
             f"let free{i} = {height - count * d.gutter}pt{reserve}",
             f'assert(free{i} > 0pt, message: "no body space")',
         ]
         items = [f"block(width: {width}pt, {header})"] if sheet.heading else []
-        keys = iter(sheet.frames)
-        for band_idx, band in enumerate(bs):
-            h = f"(free{i} * {band.weight / sum(a.weight for a in bs)})"
-            net = width - d.gutter * (len(band.tracks) - 1)
-            widths = []
-            cells = []
-            for t in band.tracks:
-                key = next(keys)
-                w = f"{net * t.weight / sum(a.weight for a in band.tracks)}pt"
-                widths.append(w)
-                if t.kind == "figure":
-                    obj = f'rect(width: {w}, height: {h}, fill: rgb("a2c9cd"))'
-                elif t.kind == "table":
-                    rows = book.tables[key]
-                    data = ",".join(f"text({quote(x)})" for row in rows for x in row)
-                    obj = f"table(columns: ({len(rows[0])} * (1fr,)), {data})"
-                    code.append(
-                        f'assert(measure(block(width: {w}, {obj})).height <= {h}, message: "table overflow")'
-                    )
-                else:
-                    peers[key] = (i, band_idx)
-                    dims[key] = f"({quote(key)}, {w}, {h})"
-                    obj = f"cells.at({quote(key)})"
-                cells.append(f"block(width: {w}, height: {h}, breakable: false, {obj})")
-            items.append(
-                f"grid(columns: ({','.join(widths)},), column-gutter: {d.gutter}pt, {','.join(cells)})"
+        checks = []
+        tree = _tree(
+            bs,
+            width,
+            "room" if dynamic else f"free{i}",
+            d.gutter,
+            iter(sheet.frames),
+            dims,
+            book,
+            checks,
+            peers,
+            (i,),
+        )
+        if dynamic:
+            stream = next(iter(book.streams.values()))
+            slots = ",".join(dims[k] for k in stream.frames if k in sheet.frames and k in dims)
+            if not slots:
+                raise ValueError("no frame to extend")
+            cap = f"free{i}" if sheet.heading else f"{height}pt"
+            pages.append(
+                f"(capacity: {cap}, slots: room => ({slots},), draw: (room,cells) => {tree}, title: {items[0] if items else 'none'})"
             )
+            if len(book.sheets) == 1 and sheet.heading and book.pagination == "repeat":
+                pages.append(
+                    f"(capacity: {height}pt, slots: room => ({slots},), draw: (room,cells) => {tree}, title: none)"
+                )
+            continue
+        code.extend(checks)
+        items.append(tree)
         if sheet.bottom_note:
             items.append(f"block(width: {width}pt, {note})")
         pages.append(f"stack(dir: ttb,spacing: {d.gutter}pt,{','.join(items)})")
+    if dynamic:
+        chunks = ",\n".join(_annotated(book, next(iter(book.streams.values()))))
+        code.extend(
+            [f"paginate(({chunks},), ({','.join(pages)},), {width}pt, {d.gutter}pt, {limit})", "}"]
+        )
+        return "\n".join(code)
     for stream in book.streams.values():
         spans = " +\n".join(_parts(stream))
         frames = ",".join(dims[k] for k in stream.frames)
