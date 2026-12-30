@@ -1,6 +1,7 @@
 """Stage 3: Hierarchical semantic and spatial intermediate representation (PageIR) (V17.2)."""
 
 from .adapters import page_plan_to_ir
+from .book import BookIR, ContentStream
 from .nodes import (
     AnchoredGroupNode,
     AnchorZone,
@@ -31,8 +32,10 @@ __all__ = [
     "AnchorZone",
     "AnchoredGroupNode",
     "BlankPageNode",
+    "BookIR",
     "CodeBlockNode",
     "ColumnsNode",
+    "ContentStream",
     "EquationNode",
     "ExerciseNode",
     "FigureGroupNode",

@@ -5817,6 +5817,13 @@ def run_hierarchical_vlm_harness(
             compare_images.extend(_write_comparisons(out, st["pnum"], st["scan_g"], renders))
             offset += tel.page_count
 
+    # Retain only selected semantic pages. Never infer chain ownership from proximity.
+    if page_states and all(st.get("page_ir") is not None for st in page_states):
+        from ..ir.book import BookIR
+
+        selected_book = BookIR(pages=[st["page_ir"] for st in page_states])
+        write_json(out / "book_ir.json", selected_book.model_dump())
+
     # One read-only review for the final PDF if its exact render has never been
     # reviewed. This covers one-round runs, final repairs and assembly changes.
     for st, tel in zip(page_states, page_tels, strict=True):
