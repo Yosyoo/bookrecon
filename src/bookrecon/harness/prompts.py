@@ -948,3 +948,18 @@ def complete_stream_prompt(count: int) -> str:
         "Use the continuity of sentences at the bottom and top to link frames. "
         + stream_inversion_prompt()
     )
+
+
+def publication_estimate_prompt(width: float, height: float) -> str:
+    return (
+        stream_inversion_prompt()
+        + f" The page measures {width} by {height} pt. The font is Libertinus Serif. "
+        "Also estimate these top-level fields in points: margin (uniform), gutter (shared), "
+        "body_size, leading (extra between line boxes), widths (array of physical column "
+        "widths in left-to-right order, excluding gutters). Use numeric values only."
+    )
+
+
+def texocr_page_prompt() -> str:
+    """Official TexOCR-RL model-card inference instruction."""
+    return "Convert this document page image into compilable LaTeX code. "
