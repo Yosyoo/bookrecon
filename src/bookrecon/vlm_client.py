@@ -105,6 +105,7 @@ def call_mllm_vision(
     temperature: float = 0.0,
     lossless: bool = False,
     diagnostics: dict[str, Any] | None = None,
+    tools: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """Unified OpenAI-compatible multimodal chat helper honoring `VLMConfig.thinking_mode`."""
     status = diagnostics if diagnostics is not None else {}
@@ -132,6 +133,9 @@ def call_mllm_vision(
         "temperature": temperature,
         "max_tokens": tok_budget,
     }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
     if vlm_config.thinking_mode:
         payload["thinking"] = {"type": vlm_config.thinking_mode}
     directory = _archive.get()
@@ -160,6 +164,14 @@ def call_mllm_vision(
             with urlopen(req, timeout=remaining) as resp:
                 data = _read_response(resp, deadline)
             raw = str(data["choices"][0]["message"].get("content") or "").strip()
+            if tools:
+                # Preserve only function requests, never provider reasoning or free text.
+                requests = data["choices"][0]["message"].get("tool_calls") or []
+                functions = [
+                    {"name": c["function"]["name"], "arguments": c["function"]["arguments"]}
+                    for c in requests if c.get("type") == "function"
+                ]
+                raw = json.dumps(functions, ensure_ascii=False)
             usage = data.get("usage")
             if isinstance(usage, dict):
                 status["usage"] = {

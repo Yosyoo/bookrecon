@@ -11,7 +11,7 @@ from ..a92.scan import read, write
 from .render import trial
 
 
-def build(d, answer, evidence, body_pad=1 / 12):
+def build(d, answer, evidence, body_pad=1 / 12, *, graph=None, reserve=None):
     regions = {i: (rect, data) for i, rect, _, data in evidence}
     assets = read(d / "assets.json")
     embedded = {}
@@ -58,6 +58,21 @@ def build(d, answer, evidence, body_pad=1 / 12):
         stream["frames"] = chain
         for key in chain:
             padding[key] = (em * body_pad, em / 4) if stream["role"] == "body" else (3 * em, em / 2)
+            if graph:
+                choice = next(
+                    v for v in graph.composition.streams if v.order[0] == int(chain[0][1:])
+                )
+                if choice.style == "upright":
+                    padding[key] = (0, em)
+                elif choice.style == "display":
+                    padding[key] = (em * 5, em)
+                elif choice.role in ("aside", "note", "running"):
+                    padding[key] = (em / 3, em / 2)
+                extra = (reserve or {}).get(chain[0], 0)
+                if extra:
+                    horizontal, vertical = padding[key]
+                    dx = 0 if choice.style == "upright" else extra * em
+                    padding[key] = (horizontal + dx, vertical + min(extra, 1) * em)
     tree = partition(rects, [0, 0, *read(d / "ocr.json")["size"]], em * 0.5, padding=padding)
     plan = {"tree": tree, "streams": streams, "embedded": embedded}
     plan["note"] = read(d / "note.json").get("note")

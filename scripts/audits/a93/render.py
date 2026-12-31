@@ -11,6 +11,7 @@ from PIL import Image
 from bookrecon.glyphs.font_catalog import typst_family_name
 from bookrecon.ir.experimental_grid import validate_plan
 from bookrecon.ir.ocr_flow import join_fragments
+from bookrecon.typst_engine.components import background, paired_fields, spaced_fields, style_for
 from bookrecon.typst_engine.literals import encode_typst_string_literal as q
 
 from ..a92.anchors import score, windows
@@ -30,7 +31,7 @@ def grid(node, cells):
     )
 
 
-def compile_source(d, a, free):
+def compile_source(d, a, free, *, graph=None, probe=False):
     if not isinstance(a, dict):
         raise TypeError("Invalid or truncated: emit compact complete JSON")
     data = read(d / "ocr.json")
@@ -48,6 +49,14 @@ def compile_source(d, a, free):
 #set text(font:{q(typst_family_name(t["font"]))},size:{pt}pt,tracking:{t["tracking"]}pt,top-edge:0.85em,bottom-edge:-0.15em,lang:"zh")
 #set par(spacing:{lead}pt,leading:{lead}pt,justify:true)
 """
+    if graph:
+        params += background(graph)
+        if graph.formulas:
+            from bookrecon.typst_engine.compiler import MITEX_PACKAGE_SPEC, mitex_available
+
+            if not mitex_available():
+                raise ValueError("MiTeX unavailable")
+            params += f'#import "{MITEX_PACKAGE_SPEC}": mitex\n'
     cells = {k: f'align(center+horizon,image("{k}.png",width:{r[2]}pt))' for k, r in assets.items()}
     code = []
     for j, s in enumerate(a["streams"]):
@@ -67,18 +76,43 @@ def compile_source(d, a, free):
             if min(slots[k]) < (note[0] if note else pt):
                 raise ValueError(f"frame {k} smaller than one em")
         chunks = [
-            f"opportunities({p}," + ("it => text(size:1.2em,it)" if heading else "it => it") + ")"
+            f"opportunities({p},"
+            + ("it => text(size:1.2em,it)" if heading and not graph else "it => it")
+            + ")"
             for p in pars
         ]
         pieces = " + ".join((f"paragraph-start({c})" if i else c) for i, c in enumerate(chunks))
+        if graph:
+            first = int(chain[0][1:])
+            entry = next(st for st in graph.composition.streams if st.order[0] == first)
+            if entry.style == "formula":
+                from bookrecon.formula_markup import raw_latex
+
+                pieces = f"(mitex({q(raw_latex(graph.formulas[first]))}),)"
+            elif entry.style == "spaced":
+                pieces = spaced_fields(s["paragraphs"], data["rows"], pt)
+            elif entry.style == "paired":
+                pieces = paired_fields(s["paragraphs"], data["rows"], lead)
+            elif entry.style == "indented":
+                chunks = [
+                    f"(h(2em) + ({c}).first(),) + ({c}).slice(1)" if para[0] in entry.starts else c
+                    for c, para in zip(chunks, s["paragraphs"], strict=True)
+                ]
+                pieces = " + ".join(
+                    (f"paragraph-start({c})" if i else c) for i, c in enumerate(chunks)
+                )
         dims = "".join(f"({q(k)},{slots[k][0]}pt,{slots[k][1]}pt)," for k in chain)
         style = "it => it"
         if note:
             size, pitch = map(float, note)
             style = f"it => {{set text(size:{size}pt,tracking:0pt); set par(leading:{pitch - size}pt,spacing:{pitch - size}pt); it}}"
+        if graph:
+            style = f"it => {{let base = {style}; let it = base(it); {style_for(graph, first)}}}"
         code.append(
             f"let st{j} = {style}\nlet p{j} = {pieces}\nlet (v{j},n{j}) = thread(p{j},({dims}),partial:true,style:st{j})\nif n{j} < p{j}.len() {{ spill.push(st{j}(p{j}.slice(n{j}).join([]))) }}"
         )
+        if probe:
+            code.append(f"metadata(({q(chain[0])},p{j}.len()-n{j}))")
         for k in chain:
             cells[k] = f"v{j}.at({q(k)})"
     if not free:
@@ -105,7 +139,7 @@ def references(data):
     return {k: v[0] for k, v in index.items() if len(v) == 1}
 
 
-def trial(folder):
+def trial(folder, *, graph=None):
     d = folder.parent
     plan = read(folder / "proposal.json")
     if (
@@ -114,7 +148,7 @@ def trial(folder):
         and ("note" in plan or plan.get("embedded"))
     ):
         raise ValueError("untrusted typography or asset claims")
-    src = compile_source(d, plan, folder.name[0] in "BDFGH")
+    src = compile_source(d, plan, folder.name[0] in "BDFGH", graph=graph)
     (folder / "trial.typ").write_text(src)
     blob, warnings = typst.compile_with_warnings(
         src.encode(), root=str(d.resolve()), font_paths=["fonts"]
