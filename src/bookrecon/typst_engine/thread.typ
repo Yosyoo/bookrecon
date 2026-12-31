@@ -1,6 +1,6 @@
 // Keep shaping and line breaking in Typst. Search only for frame boundaries.
-#let thread(parts, frames, balance: 0, partial: false, ends: (), offset: 0) = {
-  let piece(a, b) = parts.slice(a, b).join([])
+#let thread(parts, frames, balance: 0, partial: false, ends: (), offset: 0, style: it => it) = {
+  let piece(a, b) = style(parts.slice(a, b).join([]))
   let fill(start, slots, ratio) = {
     let cuts = ()
     for (id, w, h) in slots {

@@ -3,6 +3,7 @@
 import re
 from pathlib import Path
 
+from ..glyphs.font_catalog import typst_family_name
 from ..ir.book import BookIR, ContentStream
 from .literals import encode_typst_string_literal as quote
 
@@ -144,7 +145,7 @@ def compile_threads(book: BookIR) -> str:
     code = [
         Path(__file__).with_suffix(".typ").read_text(),
         f"#set page(width: {d.width}pt, height: {d.height}pt, margin: {d.margin}pt)",
-        f'#set text(font: ({quote(d.font)}, "Songti SC", "Source Han Serif CN"), size: {d.body_size}pt, hyphenate: false)',
+        f'#set text(font: ({quote(typst_family_name(d.font))}, "Songti SC", "Source Han Serif"), size: {d.body_size}pt, hyphenate: false)',
         f'#set par(leading: {d.leading}pt, spacing: {d.leading}pt, linebreaks: "simple")',
     ]
     limit = book.page_limit if book.pagination == "repeat" else len(book.sheets)
