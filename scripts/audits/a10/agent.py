@@ -172,12 +172,14 @@ class Studio:
                 raise ValueError("expected short bare LaTeX")
             revised[i] = raw_latex(latex)
         updated = self.drafts | revised
-        result = self.render_graph(self.state["current"], self.state["fit_used"], updated)
+        result = self.render_graph(
+            self.state["current"], self.state["fit_used"], updated, scope=set(revised)
+        )
         self.drafts = updated
         self.state["formula_drafts"] = updated
         return {"diagnosis": defect, "corrected": list(revised), **result}
 
-    def render_graph(self, args, fit, drafts=None):
+    def render_graph(self, args, fit, drafts=None, *, scope=None):
         if len(self.colors) != len(self.rows):
             raise ValueError("measure all remaining regions before composition")
         composition = Composition.model_validate(args)
@@ -222,6 +224,10 @@ class Studio:
         if result["pages"] > 1:
             with pdfplumber.open(dest / "trial.pdf") as doc:
                 result["spill_text"] = [p.extract_text()[:120] for p in doc.pages[1:]]
+        if scope:
+            from .inverse import verify_scope
+
+            verify_scope(self.current, dest, self.size, scope)
         self.current = dest
         self.state["current"] = composition.model_dump()
         self.state["trial"] = dest.name
@@ -257,7 +263,10 @@ class Studio:
                 stream["order"] = order
             if starts is not None:
                 stream["starts"] = starts
-        return {"diagnosis": defect, **self.compose(**plan)}
+        if first is not None and width and width != self.state["current"]["width"]:
+            raise ValueError("change global width separately from a local edit")
+        scope = {first} if first is not None else None
+        return {"diagnosis": defect, **self.render_graph(plan, self.state["fit_used"], scope=scope)}
 
     def tools(self, remaining):
         if self.current and self.viewed != self.current and not self.pending:

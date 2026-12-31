@@ -358,3 +358,137 @@ def test_proof_reopens_and_checks_spills_and_digests(studio):
     (other / "0").symlink_to(studio.d, target_is_directory=True)
     with pytest.raises(ValueError, match="changed PDF"):
         assemble(other)
+
+
+@pytest.mark.parametrize("extra", [-4, 6, 30])
+def test_scoped_measurement_preserves_neighbor_slot(studio, extra):
+    from scripts.audits.a10.inverse import protect, slots
+
+    tree = ["x", [5, 40, 7, 48], ["_", "R1", "_", "R2"]]
+    bounds = dict(slots(tree, [0, 0, 100, 40], {"R1": extra}))
+    assert bounds["R2"] == pytest.approx([52, 0, 100, 40])
+    before = np.zeros((60, 150, 3), np.uint8)
+    after = before.copy()
+    after[6, 20] = 100
+    assert protect(before, after, [bounds["R1"]]) == 0
+    after[7, 90] = 150
+    assert protect(before, after, [bounds["R1"]]) == 1
+
+
+def test_joint_search_refuses_single_page_gain_with_peer_loss(studio):
+    from types import SimpleNamespace
+
+    from scripts.audits.a10.inverse import Style, optimize
+
+    origin = Style(12, 16, 0)
+
+    def page(sign):
+        return SimpleNamespace(
+            origin=origin,
+            family="Libertinus Serif",
+            start={"loss": 1},
+            votes=[],
+            local=False,
+            test=lambda s: 1 - sign * s.tracking if sign * s.tracking >= 0 else None,
+        )
+
+    assert optimize([page(1)]).tracking > 0
+    assert optimize([page(1), page(-1)]) == origin
+
+
+def test_scoped_recompile_and_guard(studio):
+    from scripts.audits.a10.inverse import Page, Style
+
+    studio.measure([])
+    studio.compose(streams=[{"role": "body", "order": [1], "starts": [1]}])
+    studio.inspect()
+    studio.delivered()
+    studio.fit("overflow")
+    d = studio.d
+    (d / "status.json").write_text(json.dumps({"selected": studio.current.name}))
+    (d / "type-evidence.json").write_text("{}")
+    page = Page(d)
+    assert page.test(page.origin) == pytest.approx(page.start["loss"])
+    assert page.test(Style(20, 15, 0)) is None
+    assert page.test(Style(11, 16, 0, family="Nonexistent Test Font")) is None
+    with pytest.raises(ValueError, match="target"):
+        Page(d, first=1)
+    page.save(page.origin, "H20")
+    assert (d / "H20" / "trial.pdf").exists()
+
+
+def test_distinct_samples_and_repeated_runs(studio):
+    from scripts.audits.a10.inverse import deviation, evidence
+
+    chars = [
+        {"x0": i, "x1": i + 1, "top": 0, "bottom": 2, "text": c}
+        for i, c in enumerate("abcdefghijklm")
+    ]
+    refs = list(evidence([[0, 0, 13, 2, "abcdefghijklm", 1]], [1]))
+    assert deviation(chars, refs, 1) == 0
+    assert deviation(chars * 2, refs, 1) > 0
+
+
+def test_font_registration_and_weight_choices(studio):
+    from scripts.audits.a10.type_evidence import resolve
+
+    faces = {
+        "source han serif": {300, 400, 700},
+        "pingfang sc": {400, 600},
+        "source han sans": {400, 700},
+    }
+    assert resolve("songti", "bold", faces) == ("Source Han Serif", 700)
+    assert resolve("heiti", "bold", faces) == ("Source Han Sans", 700)
+    assert resolve("heiti", "regular", faces) == ("PingFang SC", 400)
+    assert resolve("kaiti", "bold", faces) is None
+    assert resolve("songti", "light", {}) is None
+
+
+def test_explicit_weight_respects_role_size(studio):
+    from types import SimpleNamespace
+
+    from bookrecon.typst_engine.components import style_for
+
+    stream = SimpleNamespace(order=[1], role="heading", style="display")
+    graph = SimpleNamespace(composition=SimpleNamespace(streams=[stream]), edges=[])
+    assert "bold" in style_for(graph, 1)
+    resolved = style_for(graph, 1, explicit_weight=True)
+    assert "1.6em" in resolved and "bold" not in resolved
+
+
+def test_guard_rejects_redistribution_of_other_content(studio):
+    import shutil
+
+    from scripts.audits.a10.inverse import verify_scope
+
+    studio.measure([])
+    studio.compose(streams=[{"role": "body", "order": [1], "starts": [1]}])
+    studio.inspect()
+    studio.delivered()
+    studio.fit("overflow")
+    d = studio.current
+    copy = d.parent / "H30"
+    shutil.copytree(d, copy)
+    plan = json.loads((copy / "proposal.json").read_text())
+    plan["tree"] = "R2"
+    (copy / "proposal.json").write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="protected"):
+        verify_scope(d, copy, studio.size, {1})
+    assert json.loads((copy / "scope.json").read_text())["other_frames_changed"]
+
+
+def test_untrusted_numeric_style_and_missing_stage_denominator(studio):
+    from scripts.audits.a10.inverse import Style
+    from scripts.audits.a10.summary import summary
+
+    with pytest.raises(ValueError):
+        Style(11, 16, float("nan"))
+    with pytest.raises(ValueError):
+        Style(11, 16, "not a number")
+    root = studio.d / "frozen"
+    root.mkdir()
+    (root / "split.json").write_text('["sample"]')
+    (root / "0").mkdir()
+    (root / "0" / "ocr.json").write_bytes((studio.d / "ocr.json").read_bytes())
+    report = summary(root)
+    assert all(group["failed"] == 1 and group["anchors"] > 0 for group in report["totals"].values())

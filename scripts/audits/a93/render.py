@@ -31,7 +31,7 @@ def grid(node, cells):
     )
 
 
-def compile_source(d, a, free, *, graph=None, probe=False):
+def compile_source(d, a, free, *, graph=None, probe=False, typography=None):
     if not isinstance(a, dict):
         raise TypeError("Invalid or truncated: emit compact complete JSON")
     data = read(d / "ocr.json")
@@ -107,7 +107,11 @@ def compile_source(d, a, free, *, graph=None, probe=False):
             size, pitch = map(float, note)
             style = f"it => {{set text(size:{size}pt,tracking:0pt); set par(leading:{pitch - size}pt,spacing:{pitch - size}pt); it}}"
         if graph:
-            style = f"it => {{let base = {style}; let it = base(it); {style_for(graph, first)}}}"
+            override = (typography or {}).get(first)
+            settings = style_for(graph, first, explicit_weight=override is not None)
+            style = f"it => {{let base = {style}; let it = base(it); {settings}}}"
+            if override is not None:
+                style = override.wrap(style)
         code.append(
             f"let st{j} = {style}\nlet p{j} = {pieces}\nlet (v{j},n{j}) = thread(p{j},({dims}),partial:true,style:st{j})\nif n{j} < p{j}.len() {{ spill.push(st{j}(p{j}.slice(n{j}).join([]))) }}"
         )
@@ -139,7 +143,7 @@ def references(data):
     return {k: v[0] for k, v in index.items() if len(v) == 1}
 
 
-def trial(folder, *, graph=None):
+def trial(folder, *, graph=None, typography=None):
     d = folder.parent
     plan = read(folder / "proposal.json")
     if (
@@ -148,7 +152,7 @@ def trial(folder, *, graph=None):
         and ("note" in plan or plan.get("embedded"))
     ):
         raise ValueError("untrusted typography or asset claims")
-    src = compile_source(d, plan, folder.name[0] in "BDFGH", graph=graph)
+    src = compile_source(d, plan, folder.name[0] in "BDFGH", graph=graph, typography=typography)
     (folder / "trial.typ").write_text(src)
     blob, warnings = typst.compile_with_warnings(
         src.encode(), root=str(d.resolve()), font_paths=["fonts"]

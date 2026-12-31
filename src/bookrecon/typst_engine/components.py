@@ -21,13 +21,13 @@ def background(graph):
     )
 
 
-def style_for(graph, first):
+def style_for(graph, first, *, explicit_weight=False):
     item = next(s for s in graph.composition.streams if s.order[0] == first)
     style = item.style
     settings = []
     if item.role == "heading":
         settings.append("set text(size:1.6em)" if style == "display" else "set text(size:1.2em)")
-    if style in ("strong", "display"):
+    if style in ("strong", "display") and not explicit_weight:
         settings.append('set text(weight:"bold")')
     if style == "accent":
         color = graph.colors[first]
