@@ -89,7 +89,7 @@ class RegionGraph(Strict):
         for stream in composition.streams:
             available = set.union(*(rows[i] for i in stream.order))
             if len(set(stream.starts)) != len(stream.starts) or set(stream.starts) - available:
-                raise ValueError(f"invalid OCR paragraph starts for regions {stream.order}")
+                raise ValueError(f"invalid OCR paragraph starts for regions {stream.order}, choose distinct row IDs from {sorted(available)}")
             if stream.asset is not None and (
                 stream.asset not in assets or stream.role not in ("caption", "embedded")
             ):

@@ -53,7 +53,9 @@ def build(d, answer, evidence, body_pad=1 / 12, *, graph=None, reserve=None):
     em = theme["pt"]
     padding = {}
     chains = [s["frames"] for s in streams]
-    if graph and graph.composition.grid is not None:
+    program = graph.composition.grid if graph else None
+    measured = program is not None and program.startswith("auto:")
+    if program is not None and not measured:
         from bookrecon.ir.publication import relative_program
 
         return {
@@ -62,7 +64,8 @@ def build(d, answer, evidence, body_pad=1 / 12, *, graph=None, reserve=None):
             "embedded": embedded,
             "note": read(d / "note.json").get("note"),
         }
-    rects, chains = coalesce(rects, chains, theme["pitch"], em / 4)
+    if not measured:
+        rects, chains = coalesce(rects, chains, theme["pitch"], em / 4)
     for stream, chain in zip(streams, chains, strict=True):
         stream["frames"] = chain
         for key in chain:
@@ -73,6 +76,10 @@ def build(d, answer, evidence, body_pad=1 / 12, *, graph=None, reserve=None):
                 )
                 if choice.style == "upright":
                     padding[key] = (0, em)
+                elif choice.style == "formula":
+                    # Reserve surrounding whitespace at initial composition, before
+                    # seeing a correction. Partition boundaries protect other frames.
+                    padding[key] = (3 * em, em / 2)
                 elif choice.style == "display":
                     padding[key] = (em * 5, em)
                 elif choice.role in ("aside", "note", "running"):
@@ -82,7 +89,13 @@ def build(d, answer, evidence, body_pad=1 / 12, *, graph=None, reserve=None):
                     horizontal, vertical = padding[key]
                     dx = 0 if choice.style == "upright" else extra * em
                     padding[key] = (horizontal + dx, vertical + min(extra, 1) * em)
-    tree = partition(rects, [0, 0, *read(d / "ocr.json")["size"]], em * 0.5, padding=padding)
+    size = read(d / "ocr.json")["size"]
+    if measured:
+        from bookrecon.ir.measured_tracks import measured_tracks
+
+        tree = measured_tracks(program[5:], rects, size, em, padding)
+    else:
+        tree = partition(rects, [0, 0, *size], em * 0.5, padding=padding)
     plan = {"tree": tree, "streams": streams, "embedded": embedded}
     plan["note"] = read(d / "note.json").get("note")
     return plan

@@ -12,6 +12,7 @@ from .experimental_grid import walk
 class Mark(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     phrase: str = Field(min_length=1, max_length=96)
+    occurrence: int | None = Field(default=None, ge=1, le=1000)
     effect: Literal["bold", "italic", "sup", "sub", "bold-italic"]
 
 
@@ -24,7 +25,7 @@ class Treatment(BaseModel):
     marks: list[Mark] = Field(default_factory=list, max_length=16)
 
 
-def _tracks(raw):
+def _tracks(raw, *, measured=False):
     """Parse weighted children without evaluating expressions or doing IO."""
     token = re.compile(r"\s*([xy]|[IR][1-9][0-9]*|_|[0-9]+(?:\.[0-9]+)?|[(),])")
     pos = 0
@@ -49,7 +50,7 @@ def _tracks(raw):
             raise ValueError(f"expected opening parenthesis at {pos}")
         weights, children = [], []
         for _ in range(40):
-            weight = take()
+            weight = "1" if measured else take()
             if not weight[0].isdigit():
                 raise ValueError(f"missing track weight at {pos}")
             weights.append(float(weight))
@@ -67,12 +68,16 @@ def _tracks(raw):
     return tree
 
 
-def relative_program(raw, expected):
+def relative_program(raw, expected, *, measured=False):
     """Closed grammar with bounded depth, track count and leaf names. No IO operators."""
     if type(raw) is not str or len(raw) > 4096 or raw.count("[") > 160:
         raise ValueError("expected compact grid JSON")
     try:
-        tree = json.loads(raw) if raw.lstrip().startswith(("[", '"')) else _tracks(raw)
+        tree = (
+            json.loads(raw)
+            if not measured and raw.lstrip().startswith(("[", '"'))
+            else _tracks(raw, measured=measured)
+        )
     except RecursionError as exc:
         raise ValueError("grid nesting exceeded") from exc
 
@@ -118,10 +123,11 @@ def annotate(paragraphs, marks):
         hits = []
         for i, p in enumerate(paragraphs):
             start = p.find(mark.phrase)
-            if start >= 0:
-                if p.find(mark.phrase, start + 1) >= 0:
-                    raise ValueError(f"mark {index} matches multiple positions")
+            while start >= 0:
                 hits.append((i, start))
+                start = p.find(mark.phrase, start + 1)
+        if mark.occurrence is not None:
+            hits = hits[mark.occurrence - 1 : mark.occurrence]
         if len(hits) != 1 or mark.phrase != mark.phrase.strip():
             raise ValueError(
                 f"mark {index} needs an exact trimmed phrase, matching paragraphs={len(hits)}"

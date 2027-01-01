@@ -63,13 +63,18 @@ class JointPage(Page):
         }
 
 
-def starts(pages, reports):
+def starts(pages, reports, preferred=()):
     base = pages[0].origin
     observations = defaultdict(list)
     for p in pages:
         for option in candidates(reports[int(p.d.name)], set(p.ids)):
             observations[option["family"], option["weight"]].append(option)
     yield base
+
+    for opt in preferred:
+        key = opt["family"], opt["weight"]
+        if key in observations:
+            yield replace(base, family=key[0], weight=key[1])
 
     def rank(key):
         votes = observations[key]
@@ -165,7 +170,7 @@ def search(origin, seeds, evaluate, budget=96, pitch=None):
     }
 
 
-def solve(pages, reports):
+def solve(pages, reports, preferred=()):
     origin = pages[0].origin
     if any(p.origin != origin or p.family != pages[0].family for p in pages):
         raise ValueError("inconsistent book defaults")
@@ -181,8 +186,12 @@ def solve(pages, reports):
 
     estimates = [t / 1.5 for p in pages if (t := p.observation.pitch(origin.pitch * 1.5))]
     best, stats = search(
-        origin, starts(pages, reports), evaluate, pitch=median(estimates) if estimates else None
+        origin,
+        starts(pages, reports, preferred),
+        evaluate,
+        pitch=median(estimates) if estimates else None,
     )
+    stats["live_font_starts"] = list(preferred)
     for p in pages:
         write(p.d / "joint.json", stats)
         result = p.save(best, "H20")
@@ -191,7 +200,7 @@ def solve(pages, reports):
         verify_scope(p.base, p.d / "H20", p.rect[2:], p.active)
 
 
-def run(root, faces):
+def run(root, faces, *, ballot_cfg=None):
     groups = defaultdict(list)
     reports = {}
     failures = []
@@ -206,7 +215,15 @@ def run(root, faces):
             failures.append(i)
     for pages in groups.values():
         try:
-            solve(pages, reports)
+            preferred = []
+            if ballot_cfg is not None:
+                from .ballot import vote
+
+                for page in pages:
+                    pick = vote(page.d, reports[int(page.d.name)], set(page.ids), ballot_cfg)
+                    if pick:
+                        preferred.append(pick)
+            solve(pages, reports, preferred)
         except (ValueError, typst.TypstError) as exc:
             for page in pages:
                 write(page.d / "joint-failure.json", str(exc))

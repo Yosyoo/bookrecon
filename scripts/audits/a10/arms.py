@@ -139,6 +139,12 @@ def run(seed, root, budget, *, components_only=False, grid_only=False):
             "budget": budget,
             "arms": list(agents if revised else "ABCD"),
             "study": "interface revision" if revised else "matched",
+            "fonts": {
+                p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(Path("fonts").iterdir())
+                if p.suffix.lower() in (".otf", ".ttf", ".ttc") and p.is_file()
+            },
+            "model": _load_config(Path("configs/vision-probe.yaml")).vlm.model,
             "sources": {
                 str(p): hashlib.sha256(p.read_bytes()).hexdigest()
                 for folder in ("scripts/audits/a10", "scripts/audits/a93", "src/bookrecon")

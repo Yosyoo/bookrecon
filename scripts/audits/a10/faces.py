@@ -21,13 +21,17 @@ from ..a92.scan import read, write
 from .type_evidence import available_faces, resolve
 
 
-def specimens(samples, family, weight, pt, dest, *, italic=False):
+def specimens(samples, family, weight, pt, dest, *, italic=False, project=False, tracking=None):
     """Batch natural-advance probes, preserving the actual embedded face names."""
     settings = f"""#set page(width:auto,height:auto,margin:3pt)
 #set text(font:{quote(family)},weight:{weight},style:{'"italic"' if italic else '"normal"'},size:{pt}pt,lang:"zh")
 """
+    if tracking is not None:
+        settings += f"#set text(tracking:{tracking}pt)\n"
     code = settings + "\n#pagebreak()\n".join(f"#box(text({quote(text)}))" for text in samples)
-    blob, warnings = typst.compile_with_warnings(code.encode(), font_paths=["fonts"])
+    blob, warnings = typst.compile_with_warnings(
+        code.encode(), font_paths=["fonts"], ignore_system_fonts=project
+    )
     if any("unknown font" in str(w) for w in warnings):
         raise ValueError("unknown font")
     dest.write_bytes(blob)
@@ -40,7 +44,7 @@ def specimens(samples, family, weight, pt, dest, *, italic=False):
             yield image, layout.width - 6, names
 
 
-def measure(d, out):
+def measure(d, out, *, library=None):
     out.mkdir(parents=True)
     data, theme, votes = (
         read(d / name) for name in ["ocr.json", "theme.json", "type-evidence.json"]
@@ -77,24 +81,43 @@ def measure(d, out):
         for f in typst.Fonts(font_paths=["fonts"]).fonts()
         if f.style == "italic"
     }
-    for family in sorted(candidates):
+    for family in sorted(candidates if library is None else library):
         variants = [(w, False) for w in sorted(available_faces().get(family.casefold(), ()))]
         variants.extend((w, True) for name, w in sorted(italics) if name == family.casefold())
+        if library is not None:
+            variants = sorted(library[family])
         for weight, italic in variants:
-            if weight > 700:
+            if library is None and weight > 700:
                 continue
+            samples = selected
+            if library is not None:
+                accepted = library[family][weight, italic]
+                samples = {i: item for i, item in selected.items() if i in accepted}
+                if not samples:
+                    continue
             dest = out / f"sample-{len(report):02}.pdf"
             probes = specimens(
-                [s[0] for s in selected.values()], family, weight, pt, dest, italic=italic
+                [s[0] for s in samples.values()],
+                family,
+                weight,
+                pt,
+                dest,
+                italic=italic,
+                project=library is not None,
             )
             results = {}
             examples = []
             for (i, (text, crop, pixels)), (image, advance, names) in zip(
-                selected.items(), probes, strict=True
+                samples.items(), probes, strict=True
             ):
                 try:
                     rendered, _ = trimmed(image)
                     value = face_distance(crop, image)
+                    if library is not None:
+                        from bookrecon.measure.type_shape import strip_shape
+
+                        value["whole_shape"] = value["shape"]
+                        value.update(strip_shape(crop, image))
                 except ValueError:
                     continue
                 # Recover a logical size from ink height, separately from
