@@ -632,10 +632,24 @@ def test_onnx_line_font_manifest_gating_and_header_weight(tmp_path: Path) -> Non
         import pypdfium2 as pdfium
 
         crops: list[np.ndarray] = []
+        import typst
+
+        from bookrecon.glyphs.font_catalog import typst_family_name
+
+        installed = {f.family.casefold() for f in typst.Fonts(font_paths=pal.font_dirs).fonts()}
+        kai = next(
+            (
+                name
+                for name in ("FZKai-Z03", "KaiTi", "Kaiti SC", "FandolKai")
+                if name.casefold() in installed
+            ),
+            typst_family_name(pal.kaiti_family),
+        )
+
         samples = [
-            ('FZShuSong-Z01', 'regular', '传统学术书籍正文排版样例测试字符'),
-            ('FandolHei', 'bold', '第三章 线性空间与线性变换标题'),
-            ('FZKai-Z03', 'regular', '资料来源：历史档案文献引文楷体测试'),
+            (typst_family_name(pal.songti_family), "regular", "传统学术书籍正文排版样例测试字符"),
+            (typst_family_name(pal.heiti_family), "bold", "第三章 线性空间与线性变换标题"),
+            (kai, "regular", "资料来源：历史档案文献引文楷体测试"),
         ]
         for idx, (fam, wt, txt) in enumerate(samples):
             src = f'#set page(width: 320pt, height: 40pt, margin: 6pt)\n#text(font: "{fam}", weight: "{wt}", size: 12pt)[{txt}]\n'

@@ -79,7 +79,7 @@ def test_unknown_geometry_and_unbound_visual_are_not_success():
     assert not dims.overall_passed
 
 
-def test_truncated_prose_does_not_become_a_candidate(monkeypatch, tmp_path):
+def test_truncated_prose_does_not_become_a_candidate(assert_private, monkeypatch, tmp_path):
     cfg = VLMConfig(base_url="https://example.test", model="synthetic")
     marker = "synthetic-private-value"
     monkeypatch.setenv(cfg.api_key_env, marker)
@@ -105,7 +105,7 @@ def test_truncated_prose_does_not_become_a_candidate(monkeypatch, tmp_path):
     paths = list((tmp_path / "private").glob("*.json"))
     assert len(paths) == 2
     for path in paths:
-        assert not path.stat().st_mode & 0o077
+        assert_private(path)
         assert marker not in path.read_text() and "Authorization" not in path.read_text()
 
 

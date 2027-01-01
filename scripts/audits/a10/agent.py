@@ -50,7 +50,10 @@ def prepare(root, source):
 
 
 class Studio:
-    def __init__(self, d):
+    def __init__(self, d, arm="A"):
+        if arm not in ("A", "B", "C"):
+            raise ValueError("unknown arm")
+        self.arm = arm
         self.d = d
         self.rows = boxes(d)
         self.assets = read(d / "assets.json")
@@ -147,6 +150,12 @@ class Studio:
         }
 
     def compose(self, **args):
+        if ("grid" in args) != (self.arm == "C") or (self.arm == "C" and not args.get("grid")):
+            raise ValueError("only C requires a grid")
+        if self.arm == "C" and "width" in args:
+            raise ValueError("use relative tracks to change grid width")
+        if self.arm == "A" and "treatments" in args:
+            raise ValueError("treatments unavailable")
         return self.render_graph(args, self.state.get("fit_used", False))
 
     def fit(self, defect):
@@ -294,7 +303,9 @@ class Studio:
             and "compose" in allowed
         ):
             allowed.add("recognize")
-        return [t for t in designer_tools() if t["function"]["name"] in allowed]
+        if self.arm == "C":
+            allowed.difference_update({"fit", "refit"})
+        return [t for t in designer_tools(self.arm) if t["function"]["name"] in allowed]
 
     def inspect(self):
         if not self.current:
@@ -351,8 +362,8 @@ class Studio:
         return {"tool": name, "result": getattr(self, name)(**args)}
 
 
-def run(d, cfg, budget):
-    agent = Studio(d)
+def run(d, cfg, budget, arm="A"):
+    agent = Studio(d, arm)
     turns = d / "turns"
     turns.mkdir(mode=0o700)
     history = agent.state["log"]
@@ -367,7 +378,7 @@ def run(d, cfg, budget):
                 else:
                     agent.state.pop("awaiting_verdict", None)
                 raw = call_mllm_vision(
-                    designer_prompt(agent.state),
+                    designer_prompt(agent.state, arm),
                     [agent.scan, *agent.images],
                     cfg,
                     tools=allowed,
@@ -426,7 +437,7 @@ if __name__ == "__main__":
             raise RuntimeError("vision unavailable")
         failures = []
         for i in range(len(read(root / "split.json"))):
-            run(root / str(i), cfg, int(sys.argv[2]))
+            run(root / str(i), cfg, int(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else "A")
             if not read(root / str(i) / "status.json")["completed"]:
                 failures.append(i)
         if failures:

@@ -94,7 +94,7 @@ def test_model_settings_preserve_original_credentials_without_exposing_them(tmp_
     assert settings.api_key not in repr(settings)
 
 
-def test_model_settings_persist_to_env_file_and_reload(tmp_path, monkeypatch):
+def test_model_settings_persist_to_env_file_and_reload(assert_private, tmp_path, monkeypatch):
     from bookrecon.studio.settings import ModelSettings
 
     env_path = tmp_path / ".env"
@@ -118,7 +118,7 @@ def test_model_settings_persist_to_env_file_and_reload(tmp_path, monkeypatch):
     ).save()
     assert updated.ready
     assert updated.source == "file"
-    assert (env_path.stat().st_mode & 0o777) == 0o600
+    assert_private(env_path)
 
     reloaded = ModelSettings.from_environment()
     assert reloaded.ready
@@ -196,13 +196,27 @@ def test_historical_fallback_is_diagnostic_even_when_pdf_exists(book):
     assert "2" in entry["quality"]["diagnostic"]
 
 
-def test_unaccepted_results_expose_only_page_panels(tmp_path):
+def test_unaccepted_results_expose_only_page_panels(tmp_path, monkeypatch):
     folder = tmp_path / "hierarchy_typst"
     folder.mkdir()
-    for name in ("compare-p0007.png", "compare-p0007-spill01.png", "compare-pother.png", "page-1.png"):
+    for name in (
+        "compare-p0007.png",
+        "compare-p0007-spill01.png",
+        "compare-pother.png",
+        "page-1.png",
+    ):
         (folder / name).touch()
     (tmp_path / "book.pdf").touch()
-    (folder / "compare-p0008.png").symlink_to(tmp_path / "book.pdf")
+    link = folder / "compare-p0008.png"
+    try:
+        link.symlink_to(tmp_path / "book.pdf")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) not in (5, 1314):
+            raise
+        link.touch()
+        cls = type(link)
+        original = cls.is_symlink
+        monkeypatch.setattr(cls, "is_symlink", lambda self: self == link or original(self))
     job = {"mode": "hierarchy", "state": "review"}
     assert server.result_files(job, tmp_path) == {
         "compare-p0007.png": "第 7 页对照",

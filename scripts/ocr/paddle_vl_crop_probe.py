@@ -7,10 +7,10 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 import torch
+from bookrecon.phrase_observe import local_reader
 from PIL import Image
 
 from bookrecon.local_vl import LocalVL
-from bookrecon.phrase_observe import local_reader
 
 project = Path(__file__).resolve().parents[2]
 root = project / "results/ocr/vl16-probe"

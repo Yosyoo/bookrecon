@@ -38,7 +38,7 @@ def test_retired_pipeline_settings_are_rejected(obsolete):
         ReconstructionConfig.model_validate(obsolete)
 
 
-def test_env_store_persistence_and_precedence(tmp_path, monkeypatch):
+def test_env_store_persistence_and_precedence(assert_private, tmp_path, monkeypatch):
     from bookrecon.env_store import read_env_file, update_env_file
 
     env_path = tmp_path / ".env"
@@ -62,7 +62,7 @@ def test_env_store_persistence_and_precedence(tmp_path, monkeypatch):
         }
     )
     assert saved == env_path
-    assert (env_path.stat().st_mode & 0o777) == 0o600
+    assert_private(env_path)
     raw = env_path.read_text(encoding="utf-8")
     assert "# User comment" in raw
     assert "UNRELATED_FLAG=keep-me" in raw

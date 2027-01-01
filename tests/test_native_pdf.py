@@ -116,6 +116,7 @@ def test_native_cff_aliases_ligatures_exact_text_and_glyph_outlines(fonts, tmp_p
 
 def test_native_truetype_embedding_and_cluster_mapping(fonts, tmp_path):
     paths = [
+        Path("C:/Windows/Fonts/times.ttf"),
         Path("/System/Library/Fonts/Supplemental/Times New Roman.ttf"),
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
     ]

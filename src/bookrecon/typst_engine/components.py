@@ -40,7 +40,40 @@ def style_for(graph, first, *, explicit_weight=False):
         e.kind == "caption_of" and e.source == f"R{first}" for e in graph.edges
     ):
         settings.append("set align(center)")
+    for treatment in getattr(graph.composition, "treatments", ()):
+        if treatment.first != first:
+            continue
+        if treatment.align != "start":
+            settings.append(f"set align({treatment.align})")
+        if treatment.emphasis and not explicit_weight:
+            settings.append('set text(weight:"bold")')
+        if treatment.accent:
+            color = graph.colors[first]
+            if not re.fullmatch(r"#[0-9a-f]{6}", color):
+                raise ValueError("invalid ink")
+            settings.append(f'set text(fill:rgb("{color}"))')
     return "; ".join([*settings, "it"])
+
+
+def rich_opportunities(paragraphs, marks):
+    from bookrecon.ir.publication import annotate
+
+    from .literals import encode_typst_string_literal as quote
+
+    effects = {
+        None: "it",
+        "italic": 'text(style:"italic",it)',
+        "bold": 'text(weight:"bold",it)',
+        "sup": "super(it)",
+        "sub": "sub(it)",
+        "bold-italic": 'text(weight:"bold",style:"italic",it)',
+    }
+    return [
+        " + ".join(
+            f"opportunities({quote(text)},it => {effects[effect]})" for text, effect in spans
+        )
+        for spans in annotate(paragraphs, marks)
+    ]
 
 
 def paired_fields(paragraphs, rows, leading):

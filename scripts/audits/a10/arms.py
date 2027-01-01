@@ -1,0 +1,156 @@
+"""Matched live budget. D shares the fresh structure calls of A. No saved answer input."""
+
+import hashlib
+import sys
+from collections import Counter
+from copy import deepcopy
+from io import BytesIO
+from pathlib import Path
+
+import pdfplumber
+import typst
+
+from bookrecon.cli import _load_config
+from bookrecon.ir.region_graph import RegionGraph
+from bookrecon.vlm_client import record_model_calls, verified_vision
+
+from ..a92.render import norm
+from ..a92.scan import read, write
+from ..a93.render import compile_source
+from . import agent, assemble, faces, joint, review, revision, type_evidence
+from .inverse import Style, slots
+
+
+def inspect_edit(d, trial):
+    """Apply a common narrowing request after freezing. Never refit the result."""
+    plan = deepcopy(read(trial / "proposal.json"))
+    graph = RegionGraph.model_validate_json((trial / "graph.json").read_text(encoding="utf-8"))
+    style = {}
+    if trial.name == "H20" and (trial / "search.json").exists():
+        data = read(trial / "search.json")
+        style = dict.fromkeys(data["scope"], Style(**data["selected"]))
+    widths = {
+        k: -0.5 * read(d / "theme.json")["pt"]
+        for s in plan["streams"]
+        if s["role"] == "body"
+        for k in s["frames"]
+    }
+    old = deepcopy(plan["tree"])
+    list(slots(plan["tree"], [0, 0, *read(d / "ocr.json")["size"]], widths))
+    if plan["tree"] == old:
+        return {"unknown": "no adjacent blank track"}
+    code = compile_source(d, plan, True, graph=graph, typography=style)
+    (trial / "narrow.typ").write_text(code, encoding="utf-8")
+    blob, warnings = typst.compile_with_warnings(
+        code.encode(), root=str(d.resolve()), font_paths=["fonts"]
+    )
+    (trial / "narrow.pdf").write_bytes(blob)
+
+    def extract(file):
+        with pdfplumber.open(file) as doc:
+            return (
+                norm("".join(c["text"] for p in doc.pages for c in p.chars)),
+                [joint.topology(p.chars) for p in doc.pages],
+            )
+
+    before, ends = extract(trial / "trial.pdf")
+    after, new = extract(BytesIO(blob))
+    return {
+        "ordered_text": before == after,
+        "pages": len(new),
+        "breaks_changed": ends != new,
+        "missing": sum((Counter(before) - Counter(after)).values()),
+        "warnings": list(map(str, warnings)),
+    }
+
+
+def audit(root, cfg, arm):
+    records = []
+    for i, _ in enumerate(read(root / "split.json")):
+        d = root / str(i)
+        if arm == "D":
+            valid = (d / "H20/checks.json").is_file() and not (d / "joint-failure.json").exists()
+            write(
+                d / "status.json",
+                {"completed": valid, "selected": "H20" if valid else None, "accepted": False},
+            )
+        report = review.review(d, cfg)
+        write(d / "review.json", report)
+        if report["selected"]:
+            try:
+                edit = inspect_edit(d, d / report["selected"])
+            except (ValueError, typst.TypstError) as exc:
+                edit = {"failure": str(exc)[:300]}
+            write(d / "edit.json", edit)
+        records.append(report)
+    if all(r.get("digest") for r in records):
+        assemble.assemble(root)
+
+
+def account(root):
+    ledger = {}
+    for p in root.rglob("ledger.json"):
+        calls = read(p)
+        ledger[str(p.relative_to(root))] = {
+            "calls": len(calls),
+            "tokens": [(c["status"].get("usage") or {}).get("total_tokens") for c in calls],
+        }
+    write(
+        root / "usage.json", {"ledgers": ledger, "actual_cost": None, "shared_structure": "A and D"}
+    )
+
+
+def run(seed, root, budget):
+    if not 4 <= budget <= 12:
+        raise ValueError("expected 4 to 12 live turns")
+    root.mkdir(parents=True)
+    samples = read(seed / "split.json")
+    write(
+        root / "protocol.json",
+        {
+            "budget": budget,
+            "arms": ["A", "B", "C", "D"],
+            "inputs": {
+                str(p.relative_to(seed)): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(seed.rglob("*"))
+                if p.is_file()
+            },
+            "accepted": False,
+        },
+    )
+    cfg = _load_config(Path("configs/vision-probe.yaml")).vlm
+    try:
+        with record_model_calls(root / "probe") as calls:
+            result = verified_vision(cfg)
+        write(root / "probe/ledger.json", calls)
+        write(root / "probe/result.json", result)
+        if not result["vision_verified"]:
+            raise RuntimeError("verified live vision required")
+        for arm in "ABC":
+            agent.prepare(root / arm, seed)
+        # Rotate call order across samples. No plan or response crosses arms.
+        for i in range(len(samples)):
+            for j in range(3):
+                arm = "ABC"[(i + j) % 3]
+                d = root / arm / str(i)
+                agent.run(d, cfg, budget, arm)
+                if arm == "A":
+                    write(d / "type-evidence.json", type_evidence.observe(d))
+                    faces.measure(d, root / "faces" / str(i))
+        for arm in "ABC":
+            audit(root / arm, cfg, arm)
+        if not all(
+            read(root / "A" / str(i) / "status.json")["completed"] for i in range(len(samples))
+        ):
+            raise RuntimeError("A incomplete, D needs fresh decisions")
+        revision.snapshot(root / "A", root / "D")
+        try:
+            joint.run(root / "D", root / "faces")
+        finally:
+            audit(root / "D", cfg, "D")
+    finally:
+        account(root)
+
+
+if __name__ == "__main__":
+    run(Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]))

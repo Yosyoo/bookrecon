@@ -16,6 +16,7 @@ from bookrecon.nontext.svg_candidate import parse_svg, registration, translated
 from bookrecon.verification.figure_fidelity import verify_revectorized_figure
 
 from ..a92.scan import read, write
+from .direction import audit_direction
 
 
 def vector(root, dest, w, h):
@@ -44,10 +45,15 @@ def inspect(scan, dest, im):
     rgb = cv2.cvtColor(np.array(pic), cv2.COLOR_RGB2BGR)
     cv2.imwrite(str(dest / "compare-p1.png"), np.hstack([im, rgb]))
     v = verify_revectorized_figure(scan, pdf, check_ocr=True, px_per_pt=2.5)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_BGR2GRAY)
+    direction = audit_direction(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY), gray)
+    reversed_arrow = direction["consistent"] is False
     with pdfplumber.open(pdf) as doc:
-        return cv2.cvtColor(rgb, cv2.COLOR_BGR2GRAY), {
-            "gate": v.accepted,
-            "reason": v.reason,
+        return gray, {
+            "gate": v.accepted and not reversed_arrow,
+            "direction": direction,
+            "original_gate": v.accepted,
+            "reason": "reversed connector" if reversed_arrow else v.reason,
             "iou": v.dark_iou,
             "edges": v.edge_corr,
             "ocr": v.ocr_text_recall,

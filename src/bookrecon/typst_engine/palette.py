@@ -76,8 +76,8 @@ def _pick_delicate_family(
 
     cls_fonts = [f for f in fonts if _font_typeface_class(f) == cls]
     pref_order = {
-        "songti": ("FZShuSong-Z01", "Songti SC", "FandolSong", "STSong"),
-        "heiti": ("FZHei-B01", "Heiti SC", "FandolHei", "Lantinghei SC"),
+        "songti": ("FZShuSong-Z01", "Songti SC", "FandolSong", "STSong", "Source Han Serif CN"),
+        "heiti": ("FZHei-B01", "Heiti SC", "FandolHei", "Lantinghei SC", "Source Han Sans CN"),
         "kaiti": ("FZKai-Z03", "Kaiti SC", "FandolKai", "LXGW WenKai GB Lite", "Kai"),
         "fangsong": ("FZFangSong-Z02", "STFangsong", "FandolFang"),
     }[cls]
@@ -85,8 +85,7 @@ def _pick_delicate_family(
         for f in cls_fonts:
             if (
                 f.family == fam
-                and "bold" not in f.subfamily.lower()
-                and "black" not in f.subfamily.lower()
+                and f.subfamily.lower() in {"regular","normal","book","roman"}
             ):
                 dirs.append(str(Path(f.path).resolve().parent))
                 return f.family, dirs

@@ -53,6 +53,15 @@ def build(d, answer, evidence, body_pad=1 / 12, *, graph=None, reserve=None):
     em = theme["pt"]
     padding = {}
     chains = [s["frames"] for s in streams]
+    if graph and graph.composition.grid is not None:
+        from bookrecon.ir.publication import relative_program
+
+        return {
+            "tree": relative_program(graph.composition.grid, set(rects)),
+            "streams": streams,
+            "embedded": embedded,
+            "note": read(d / "note.json").get("note"),
+        }
     rects, chains = coalesce(rects, chains, theme["pitch"], em / 4)
     for stream, chain in zip(streams, chains, strict=True):
         stream["frames"] = chain

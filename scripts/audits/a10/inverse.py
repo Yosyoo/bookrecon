@@ -33,15 +33,17 @@ class Style:
     width: float = 0
     weight: int = 400
     family: str = ""
+    indent: float = 2.0
 
     def __post_init__(self):
         if not all(
             type(v) in (int, float) and isfinite(v)
-            for v in (self.pt, self.pitch, self.tracking, self.width)
+            for v in (self.pt, self.pitch, self.tracking, self.width, self.indent)
         ):
             raise ValueError("invalid numeric type parameters")
         if (
-            type(self.weight) is not int
+            not 0 <= self.indent <= 4
+            or type(self.weight) is not int
             or not 1 <= self.weight <= 1000
             or not isinstance(self.family, str)
         ):
@@ -68,12 +70,17 @@ def slots(tree, rect, extras):
     dim = int(axis == "y")
     total = sum(weights)
     if not dim:
+        # C may express a physical grid with arbitrary proportional weights.
+        units_per_pt = total / (rect[2] - rect[0])
         for i, name in enumerate(children):
             if not isinstance(name, str) or name not in extras:
                 continue
             for j in [i - 1, i + 1]:
                 if 0 <= j < len(children) and children[j] == "_":
-                    change = min(weights[j] - 0.001, extras[name] / 2)
+                    limit = max(0, weights[j] - 0.001 * units_per_pt)
+                    change = min(limit, extras[name] * units_per_pt / 2)
+                    if weights[i] + change <= 0:
+                        raise ValueError("edit would collapse a track")
                     weights[j] -= change
                     weights[i] += change
     pos = rect[dim]
@@ -221,7 +228,10 @@ class Page:
             ):
                 raise ValueError("outside")
             collisions = _count_char_overlap_collisions(chars)
-            loss = deviation(chars, self.refs, self.origin.pt)
+            return self.score(image, chars, area) | {"collisions": collisions}
+
+    def score(self, image, chars, area):
+        loss = deviation(chars, self.refs, self.origin.pt)
         if loss is None:
             raise ValueError("no body evidence")
         mask = np.zeros(self.scan.shape, bool)
@@ -238,8 +248,12 @@ class Page:
             "loss": loss + 0.4 * profile,
             "ends": loss,
             "profile": profile,
-            "collisions": collisions,
         }
+
+    def compile_probe(self, code, event):
+        return typst.compile_with_warnings(
+            code.encode(), root=str(self.d.resolve()), font_paths=["fonts"]
+        )
 
     def test(self, style):
         event = {"parameters": asdict(style)}
@@ -247,9 +261,7 @@ class Page:
         try:
             plan, boxes, styles = self.program(style)
             code = compile_source(self.d, plan, True, graph=self.graph, typography=styles)
-            blob, warnings = typst.compile_with_warnings(
-                code.encode(), root=str(self.d.resolve()), font_paths=["fonts"]
-            )
+            blob, warnings = self.compile_probe(code, event)
             if any("unknown font" in str(w) for w in warnings):
                 raise ValueError("missing font")
             result = self.evaluate(blob, boxes)

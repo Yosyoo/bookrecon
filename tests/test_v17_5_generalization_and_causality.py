@@ -330,7 +330,14 @@ def test_e_font_candidate_causality_and_approximation(tmp_path: Path) -> None:
     kaiti_fams = [f.family for f in cat.by_category("cjk_kaiti")]
     assert heiti_fams and songti_fams and kaiti_fams
 
-    true_fam = "FandolHei" if "FandolHei" in heiti_fams else heiti_fams[0]
+    true_fam = next(
+        (
+            f.family
+            for f in cat.by_category("cjk_heiti")
+            if any(w.lower() == "bold" for w in f.weights)
+        ),
+        heiti_fams[0],
+    )
     true_wt = "bold"
     other_1 = "FandolSong" if "FandolSong" in songti_fams else songti_fams[0]
     other_2 = "FandolKai" if "FandolKai" in kaiti_fams else kaiti_fams[0]

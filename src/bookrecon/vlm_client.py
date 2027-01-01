@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 
 from .config import VLMConfig
+from .env_store import restrict_private_file
 
 _audit: ContextVar[list[dict] | None] = ContextVar("vision_audit", default=None)
 
@@ -33,6 +34,7 @@ def _save_private(path: Path, data: dict, secret: str) -> None:
     if secret and secret in payload:
         payload = payload.replace(secret, "[redacted]")
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as stream:
+        restrict_private_file(path)
         stream.write(payload)
 
 

@@ -112,11 +112,32 @@ def _format_env_value(value: str) -> str:
     return f'"{escaped}"'
 
 
+def restrict_private_file(temp: Path) -> None:
+    """Apply a protected Windows owner-only DACL before writing private data."""
+    if os.name != "nt":
+        return
+    import ctypes as ct
+
+    security = ct.WinDLL("advapi32", use_last_error=True)
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    descriptor = ct.c_void_p()
+    # DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+    if not security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        "D:P(A;;FA;;;OW)", 1, ct.byref(descriptor), None
+    ):
+        raise ct.WinError(ct.get_last_error())
+    try:
+        if not security.SetFileSecurityW(str(temp), ct.c_uint32(0x80000004), descriptor):
+            raise ct.WinError(ct.get_last_error())
+    finally:
+        kernel.LocalFree(descriptor)
+
+
 def update_env_file(
     updates: dict[str, str | None],
     path: str | Path | None = None,
 ) -> Path:
-    """Atomically update or remove keys in the local `.env` file with `0o600` permissions."""
+    """Create a private temporary file before writing any values, then replace atomically."""
     target = resolve_env_file(path, for_write=True)
     if target is None:
         raise ValueError("已通过 BOOKRECON_ENV_FILE 禁用本地 .env 持久化")
@@ -156,6 +177,7 @@ def update_env_file(
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            restrict_private_file(temp)
             handle.write(content)
         os.replace(temp, target)
         try:

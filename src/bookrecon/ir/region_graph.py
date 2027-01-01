@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
+from .publication import Treatment
+
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -34,6 +36,8 @@ class Composition(Strict):
     panels: list[PositiveInt] = Field(default_factory=list)
     rules: list[PositiveInt] = Field(default_factory=list)
     width: Literal["tight", "normal", "wide"] = "normal"
+    treatments: list[Treatment] = Field(default_factory=list, max_length=24)
+    grid: str | None = Field(default=None, max_length=4096)
 
 
 class Relation(Strict):
@@ -66,6 +70,15 @@ class RegionGraph(Strict):
             )
         edges = []
         formulas = {}
+        eligible = {
+            s.order[0]
+            for s in composition.streams
+            if s.role != "embedded" and s.style not in ("formula", "paired", "spaced", "upright")
+        }
+        for choice in composition.treatments:
+            if choice.first not in eligible:
+                raise ValueError("treatment needs one distinct editable text stream")
+            eligible.remove(choice.first)
 
         def edge(kind, a, b):
             edges.append(Relation(kind=kind, source=a, target=b))

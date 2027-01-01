@@ -60,7 +60,8 @@ def compile_source(d, a, free, *, graph=None, probe=False, typography=None):
     cells = {k: f'align(center+horizon,image("{k}.png",width:{r[2]}pt))' for k, r in assets.items()}
     code = []
     for j, s in enumerate(a["streams"]):
-        pars = [q(join_fragments([data["rows"][i - 1][4] for i in p])) for p in s["paragraphs"]]
+        texts = [join_fragments([data["rows"][i - 1][4] for i in p]) for p in s["paragraphs"]]
+        pars = [q(text) for text in texts]
         heading = s["role"] == "heading"
         if not free:
             body = " + parbreak() + ".join("text(" + p + ")" for p in pars)
@@ -81,6 +82,12 @@ def compile_source(d, a, free, *, graph=None, probe=False, typography=None):
             + ")"
             for p in pars
         ]
+        if graph:
+            from bookrecon.typst_engine.components import rich_opportunities
+
+            for treatment in graph.composition.treatments:
+                if treatment.first == int(chain[0][1:]) and treatment.marks:
+                    chunks = rich_opportunities(texts, treatment.marks)
         pieces = " + ".join((f"paragraph-start({c})" if i else c) for i, c in enumerate(chunks))
         if graph:
             first = int(chain[0][1:])
@@ -94,8 +101,11 @@ def compile_source(d, a, free, *, graph=None, probe=False, typography=None):
             elif entry.style == "paired":
                 pieces = paired_fields(s["paragraphs"], data["rows"], lead)
             elif entry.style == "indented":
+                indent = getattr((typography or {}).get(first), "indent", 2)
                 chunks = [
-                    f"(h(2em) + ({c}).first(),) + ({c}).slice(1)" if para[0] in entry.starts else c
+                    f"(h({indent}em) + ({c}).first(),) + ({c}).slice(1)"
+                    if para[0] in entry.starts
+                    else c
                     for c, para in zip(chunks, s["paragraphs"], strict=True)
                 ]
                 pieces = " + ".join(

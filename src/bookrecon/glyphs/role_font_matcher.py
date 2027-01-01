@@ -325,6 +325,8 @@ def _family_matches_embedded(family: str, typst_fam: str, embedded_faces: list[s
         "kaitisc": "stkaiti",
         "sourcehanserif": "sourcehanserif",
         "sourcehansans": "sourcehansans",
+        "霞鶩文楷": "lxgwwenkai",
+        "霞鹜文楷": "lxgwwenkai",
     }
     expanded = set(tokens)
     for tok in list(tokens):
@@ -332,7 +334,8 @@ def _family_matches_embedded(family: str, typst_fam: str, embedded_faces: list[s
             if k in tok:
                 expanded.add(alias)
     for tok in expanded:
-        prefix = tok[: min(len(tok), 8)]
+        # The first eight letters of Source Han Serif and Sans are identical.
+        prefix = tok if tok.startswith("sourcehan") else tok[:8]
         if prefix and any(prefix in fn for fn in faces_norm):
             return True
     return False

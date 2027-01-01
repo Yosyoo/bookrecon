@@ -338,7 +338,7 @@ def discover_multiscript_catalog() -> MultiScriptFontCatalog:
                 grouped[key].font_dirs.append(fdir)
 
     # 2. TeX Live OpenType Latin & Math fonts
-    for root in _TEXLIVE_OTF_ROOTS:
+    for root in (Path(__file__).resolve().parents[3] / "fonts", *_TEXLIVE_OTF_ROOTS):
         if not root.is_dir():
             continue
         rdir = str(root.resolve())

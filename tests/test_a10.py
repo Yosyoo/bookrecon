@@ -109,6 +109,52 @@ def test_fit_requires_inspection_and_keeps_text_and_size(studio):
     assert studio.selected == "H01"
 
 
+@pytest.mark.parametrize("arm", ["A", "B", "C"])
+def test_publication_capabilities_are_separate_and_render(studio, arm):
+    from scripts.audits.a10.agent import Studio
+
+    designer = Studio(studio.d, arm)
+    designer.measure([])
+    graph = [{"role": "body", "order": [1], "starts": []}]
+    treatment = [{"first": 1, "marks": [{"phrase": "small", "effect": "bold"}]}]
+    spec = next(t["function"] for t in designer.tools(8) if t["function"]["name"] == "compose")
+    props = spec["parameters"]["properties"]
+    assert ("grid" in props) == (arm == "C")
+    assert ("treatments" in props) == (arm != "A")
+    if arm == "A":
+        with pytest.raises(ValueError):
+            designer.compose(streams=graph, treatments=treatment)
+        return
+    if arm == "B":
+        with pytest.raises(ValueError):
+            designer.compose(streams=graph, grid='"R1"')
+        designer.compose(streams=graph, treatments=treatment, width="wide")
+    else:
+        with pytest.raises(ValueError):
+            designer.compose(streams=graph)
+        designer.compose(streams=graph, treatments=treatment, grid='["x",[1,8,1],["_","R1","_"]]')
+    assert 'text(weight:"bold",it)' in (designer.current / "trial.typ").read_text()
+    assert (designer.current / "trial.pdf").is_file()
+
+
+def test_joint_measurement_uses_real_render_and_scope(studio):
+    from scripts.audits.a10.joint import JointPage
+
+    studio.measure([])
+    studio.compose(streams=[{"role": "body", "order": [1], "starts": []}])
+    studio.inspect()
+    studio.delivered()
+    studio.fit("overflow")
+    d = studio.d
+    (d / "status.json").write_text(json.dumps({"selected": studio.current.name}))
+    (d / "type-evidence.json").write_text("{}")
+    (d / "scan.png").write_bytes((studio.current / "render-000.png").read_bytes())
+    p = JointPage(d)
+    assert p.test(p.origin) == pytest.approx(0, abs=1e-5)
+    assert (d / "probes/1.pdf").exists()
+    assert p.save(p.origin, "H20")["loss"] == pytest.approx(0, abs=1e-5)
+
+
 def test_no_arbitrary_tools_or_code(studio):
     for request in (
         [],
@@ -347,7 +393,16 @@ def test_proof_reopens_and_checks_spills_and_digests(studio):
     root = studio.d / "run"
     root.mkdir()
     (root / "split.json").write_text('["sample"]')
-    (root / "0").symlink_to(studio.d, target_is_directory=True)
+    # Copy just the proof inputs. Windows may prohibit creating symlinks.
+    import shutil
+
+    def copy_inputs(parent):
+        folder = parent / "0"
+        shutil.copytree(studio.current, folder / "H01")
+        for file in ("status.json", "review.json"):
+            shutil.copyfile(studio.d / file, folder / file)
+
+    copy_inputs(root)
     result = assemble(root)
     assert result["pages"] == 2 and result["trials"][0]["range"] == [1, 2]
     assert result["accepted"] is False and not (root / "book.pdf").exists()
@@ -355,7 +410,7 @@ def test_proof_reopens_and_checks_spills_and_digests(studio):
     other = studio.d / "other"
     other.mkdir()
     (other / "split.json").write_text('["sample"]')
-    (other / "0").symlink_to(studio.d, target_is_directory=True)
+    copy_inputs(other)
     with pytest.raises(ValueError, match="changed PDF"):
         assemble(other)
 

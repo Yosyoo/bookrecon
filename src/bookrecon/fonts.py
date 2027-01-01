@@ -80,14 +80,20 @@ def validate_font(spec: FontSpec) -> set[int]:
     return set(cmap)
 
 
+@lru_cache(maxsize=64)
 def _kpsewhich(filename: str) -> Path | None:
     binary = shutil.which("kpsewhich")
     if binary is None and Path("/Library/TeX/texbin/kpsewhich").is_file():
         binary = "/Library/TeX/texbin/kpsewhich"
     if binary:
-        result = subprocess.run(
-            [binary, filename], check=False, capture_output=True, text=True, timeout=10
-        )
+        # MiKTeX may otherwise launch a package installer for absent fonts.
+        args = ["--disable-installer"] if "miktex" in binary.lower() else []
+        try:
+            result = subprocess.run(
+                [binary, *args, filename], check=False, capture_output=True, text=True, timeout=3
+            )
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            return None
         candidate = Path(result.stdout.strip())
         if result.returncode == 0 and candidate.is_file():
             return candidate
@@ -117,6 +123,7 @@ def discover_fonts(extra_paths: Iterable[str | Path] | None = None) -> dict[str,
     TeX Live, provide a portable fallback. No fonts are installed or downloaded.
     """
     roots = [
+        Path(__file__).resolve().parents[2] / "fonts",
         Path.home() / "Library/Fonts",
         Path("/Library/Fonts"),
         Path("/usr/share/fonts/opentype"),

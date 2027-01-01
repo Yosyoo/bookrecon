@@ -1,0 +1,89 @@
+"""Bounded publication choices for the research agents. Never evaluate model source."""
+
+import json
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .experimental_grid import walk
+
+
+class Mark(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    phrase: str = Field(min_length=1, max_length=96)
+    effect: Literal["bold", "italic", "sup", "sub", "bold-italic"]
+
+
+class Treatment(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    first: int = Field(gt=0)
+    align: Literal["start", "center", "end"] = "start"
+    emphasis: bool = False
+    accent: bool = False
+    marks: list[Mark] = Field(default_factory=list, max_length=16)
+
+
+def relative_program(raw, expected):
+    """Closed grammar with bounded depth, track count and leaf names. No IO operators."""
+    if type(raw) is not str or len(raw) > 4096 or raw.count("[") > 160:
+        raise ValueError("expected compact grid JSON")
+    tree = json.loads(raw)
+
+    def check(node, depth=0):
+        if depth > 10:
+            raise ValueError("grid too deep")
+        if type(node) is str:
+            if node != "_" and node not in expected:
+                raise ValueError("unknown grid leaf")
+            return
+        if (
+            type(node) is not list
+            or len(node) != 3
+            or node[0] not in ("x", "y")
+            or type(node[1]) is not list
+            or type(node[2]) is not list
+            or len(node[2]) > 40
+            or not all(type(w) in (int, float) and 0.001 <= w <= 10000 for w in node[1])
+        ):
+            raise ValueError("invalid grid node")
+        for child in node[2]:
+            check(child, depth + 1)
+
+    check(tree)
+    leaves = list(walk(tree, 1, 1))
+    names = [key for key, _, _ in leaves if key != "_"]
+    if len(leaves) > 120 or len(names) != len(expected) or set(names) != set(expected):
+        raise ValueError("grid must use every frame and asset once")
+    return tree
+
+
+def annotate(paragraphs, marks):
+    """Locate unique literal phrases. No model-provided text enters typesetting."""
+    ranges = [[] for p in paragraphs]
+    for mark in marks:
+        hits = []
+        for i, p in enumerate(paragraphs):
+            start = p.find(mark.phrase)
+            if start >= 0:
+                if p.find(mark.phrase, start + 1) >= 0:
+                    raise ValueError("ambiguous inline phrase")
+                hits.append((i, start))
+        if len(hits) != 1 or mark.phrase != mark.phrase.strip():
+            raise ValueError("expected unique exact inline phrase")
+        i, start = hits[0]
+        ranges[i].append((start, start + len(mark.phrase), mark.effect))
+    output = []
+    for p, spans in zip(paragraphs, ranges, strict=True):
+        parts = []
+        cursor = 0
+        for start, end, effect in sorted(spans):
+            if start < cursor:
+                raise ValueError("overlapping inline marks")
+            if start > cursor:
+                parts.append((p[cursor:start], None))
+            parts.append((p[start:end], effect))
+            cursor = end
+        if cursor < len(p):
+            parts.append((p[cursor:], None))
+        output.append(parts)
+    return output
