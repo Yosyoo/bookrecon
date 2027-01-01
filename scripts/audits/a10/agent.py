@@ -158,6 +158,11 @@ class Studio:
             raise ValueError("treatments unavailable")
         return self.render_graph(args, self.state.get("fit_used", False))
 
+    def regrid(self, grid):
+        if self.arm != "C" or not self.current or self.current != self.viewed:
+            raise ValueError("requires an inspected free layout")
+        return self.render_graph({**self.state["current"], "grid": grid}, False)
+
     def fit(self, defect):
         if not self.current or self.viewed != self.current:
             raise ValueError("inspect first")
@@ -236,7 +241,26 @@ class Studio:
         if scope:
             from .inverse import verify_scope
 
-            verify_scope(self.current, dest, self.size, scope)
+            try:
+                verify_scope(self.current, dest, self.size, scope)
+            except ValueError as rejection:
+                # Diagnose ink outside its nominal frame without extending
+                # permission, changing the selected trial or masking a spill.
+                if drafts is None or not (dest / "scope.json").exists():
+                    raise
+                from .ownership import explain
+
+                try:
+                    details = explain(self.current, dest)
+                except (ValueError, typst.TypstError, OSError) as exc:
+                    write(dest / "attribution-failure.json", str(exc)[:180])
+                    raise rejection from exc
+                raise ValueError(
+                    f"{rejection}, removed old overhang={details['old_overhang_removed']}px, "
+                    f"new overhang={details['new_overhang_introduced']}px, "
+                    f"unattributed={details['other_outside']}px, "
+                    f"other layout changes={details['control_changes']}px"
+                ) from rejection
         self.current = dest
         self.state["current"] = composition.model_dump()
         self.state["trial"] = dest.name
@@ -305,6 +329,8 @@ class Studio:
             allowed.add("recognize")
         if self.arm == "C":
             allowed.difference_update({"fit", "refit"})
+            if self.current and "compose" in allowed:
+                allowed.add("regrid")
         return [t for t in designer_tools(self.arm) if t["function"]["name"] in allowed]
 
     def inspect(self):
@@ -391,7 +417,9 @@ def run(d, cfg, budget, arm="A"):
                 if not raw and ledger[-1]["status"]["outcome"] != "truncated":
                     raise RuntimeError("live vision unavailable")
                 try:
-                    event = agent.dispatch(raw or "[]", allowed)
+                    if not raw:
+                        raise ValueError("truncated at 2400 tokens, incomplete call discarded")
+                    event = agent.dispatch(raw, allowed)
                 except ValidationError as exc:
                     event = {"error": str(exc)[:450]}
                 except (TypeError, KeyError, ValueError) as exc:

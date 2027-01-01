@@ -17,7 +17,7 @@ from ..a93.render import references
 from ..a93.report import inspect
 
 
-def review(d, cfg):
+def measure(d):
     status = read(d / "status.json")
     choice = status.get("selected")
     result = {
@@ -33,7 +33,6 @@ def review(d, cfg):
     checks = inspect(trial)
     if read(trial / "checks.json") != json.loads(json.dumps(checks)):
         raise ValueError("PDF measurements changed")
-    images = [d / "scan.png"]
     with pdfium.PdfDocument(trial / "trial.pdf") as pdf:
         for j, page in enumerate(pdf):
             rendered = page.render(scale=1.5).to_pil().convert("RGB")
@@ -44,7 +43,20 @@ def review(d, cfg):
                     or ImageChops.difference(rendered, previous.convert("RGB")).getbbox()
                 ):
                     raise ValueError("PDF or inspection evidence changed")
-            images.append(path)
+    return result | {
+        "digest": hashlib.sha256((trial / "trial.pdf").read_bytes()).hexdigest(),
+        "checks": checks,
+    }
+
+
+def review(d, cfg):
+    result = measure(d)
+    if "digest" not in result:
+        return result
+    trial = d / result["selected"]
+    images = [d / "scan.png"] + [
+        trial / f"render-{j:03}.png" for j in range(len(result["checks"]["pages"]))
+    ]
     verdict = {"error": "review budget exhausted"}
     for name, budget in [("independent", 1500), ("independent-retry", 2800)]:
         out = d / name
@@ -71,8 +83,6 @@ def review(d, cfg):
             verdict = response
             break
     return result | {
-        "digest": hashlib.sha256((trial / "trial.pdf").read_bytes()).hexdigest(),
-        "checks": checks,
         "visual": verdict,
         "consistent_positive": verdict.get("faithful") is True
         and verdict.get("defects") == []

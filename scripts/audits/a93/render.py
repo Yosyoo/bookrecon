@@ -31,7 +31,7 @@ def grid(node, cells):
     )
 
 
-def compile_source(d, a, free, *, graph=None, probe=False, typography=None):
+def compile_source(d, a, free, *, graph=None, probe=False, typography=None, mask_formulas=()):
     if not isinstance(a, dict):
         raise TypeError("Invalid or truncated: emit compact complete JSON")
     data = read(d / "ocr.json")
@@ -98,7 +98,12 @@ def compile_source(d, a, free, *, graph=None, probe=False, typography=None):
             if entry.style == "formula":
                 from bookrecon.formula_markup import raw_latex
 
-                pieces = f"(mitex({q(raw_latex(graph.formulas[first]))}),)"
+                formula = f"mitex({q(raw_latex(graph.formulas[first]))})"
+                # Measurement only. hide retains intrinsic layout and is never
+                # passed by the trial writer or any model-accessible function.
+                if first in mask_formulas:
+                    formula = f"hide({formula})"
+                pieces = f"({formula},)"
             elif entry.style == "spaced":
                 pieces = spaced_fields(s["paragraphs"], data["rows"], pt)
             elif entry.style == "paired":

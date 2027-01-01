@@ -15,6 +15,74 @@ from bookrecon.solver.imprint import Impression, face_distance
 from bookrecon.typst_engine.components import rich_opportunities
 
 
+def test_formula_attribution_separates_old_ink_from_new_damage():
+    from scripts.audits.a10.ownership import attribution
+
+    base = np.full((10, 10, 3), 255, np.uint8)
+    old, new, control = [base.copy() for _ in range(3)]
+    old[2, 2] = 0
+    old[6, 2] = 0
+    new[7, 3] = 0
+    control[5, 8] = new[5, 8] = 12
+    assert attribution(old, new, base, control, [(0, 0, 2, 2)]) == {
+        "outside_changed_pixels": 3,
+        "old_overhang_removed": 1,
+        "new_overhang_introduced": 1,
+        "other_outside": 1,
+        "control_changes": 1,
+    }
+
+
+def test_paste_requires_order_beyond_matching_counts():
+    from scripts.audits.a10.paste import insertion
+
+    assert insertion("AAABB", "AAAAABB", "AA")
+    assert not insertion("ABCD", "ABXCDY", "XY")
+    assert not insertion("ABCD", "ACXYBD", "XY")
+    assert not insertion("ABCD", "ABCD", "")
+
+
+def test_live_comparison_retains_missing_decisions_and_rejects_mixed_budgets(tmp_path):
+    from scripts.audits.a10.compare import compare
+    from scripts.audits.a92.scan import write
+
+    for i in (1, 2):
+        root = tmp_path / str(i)
+        d = root / "C" / "0"
+        d.mkdir(parents=True)
+        write(root / "protocol.json", {"inputs": {}, "budget": i + 4, "arms": ["C"]})
+        write(d.parent / "split.json", ["sample"])
+        write(d / "ocr.json", {"rows": [[0, 0, 100, 20, "abcdef", 1]]})
+    report = compare([tmp_path / "1"])
+    assert not report["common"] and not report["accepted"]
+    assert report["arms"]["1-C"]["total"] == {
+        "failed": 1,
+        "unattempted": 1,
+        "anchors": 2,
+        "samples": 1,
+    }
+    with pytest.raises(ValueError, match="budget"):
+        compare([tmp_path / "1", tmp_path / "2"])
+
+
+def test_compact_tracks_have_the_same_closed_semantics():
+    expected = {"R9", "R7", "I2"}
+    actual = relative_program("x(3 R9, 8 y(2 R7,3 I2))", expected)
+    assert actual == relative_program('["x",[3,8],["R9",["y",[2,3],["R7","I2"]]]]', expected)
+    for invalid in (
+        "x(1 R1,0 _)",
+        "x(1 R1,2 _);run()",
+        "x(1 R1,2 R1)",
+        "x(3 R1)",
+        "x(1 R1,2 _",
+        "x(1 R1, _)",
+        "x(1 R1,3 ../file)",
+        "x(1 _,1 " * 11 + "R1" + ")" * 11,
+    ):
+        with pytest.raises(ValueError):
+            relative_program(invalid, {"R1"})
+
+
 @pytest.mark.parametrize("axis", [(85, 0), (0, 85), (70, 70)])
 def test_direction_checks_reversed_arrows_and_abstains_on_lines(axis):
     from scripts.audits.a93.direction import audit_direction

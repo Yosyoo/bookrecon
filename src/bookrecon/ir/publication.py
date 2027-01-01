@@ -1,6 +1,7 @@
 """Bounded publication choices for the research agents. Never evaluate model source."""
 
 import json
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -23,12 +24,55 @@ class Treatment(BaseModel):
     marks: list[Mark] = Field(default_factory=list, max_length=16)
 
 
+def _tracks(raw):
+    """Parse weighted children without evaluating expressions or doing IO."""
+    token = re.compile(r"\s*([xy]|[IR][1-9][0-9]*|_|[0-9]+(?:\.[0-9]+)?|[(),])")
+    pos = 0
+
+    def take():
+        nonlocal pos
+        found = token.match(raw, pos)
+        if not found:
+            raise ValueError(f"expected track token at {pos}")
+        pos = found.end()
+        return found[1]
+
+    def parse(depth):
+        if depth > 10:
+            raise ValueError("grid too deep")
+        name = take()
+        if name not in ("x", "y"):
+            if name.startswith(("R", "I", "_")):
+                return name
+            raise ValueError(f"expected leaf or axis at {pos}")
+        if take() != "(":
+            raise ValueError(f"expected opening parenthesis at {pos}")
+        weights, children = [], []
+        for _ in range(40):
+            weight = take()
+            if not weight[0].isdigit():
+                raise ValueError(f"missing track weight at {pos}")
+            weights.append(float(weight))
+            children.append(parse(depth + 1))
+            sep = take()
+            if sep == ")":
+                return [name, weights, children]
+            if sep != ",":
+                raise ValueError(f"expected comma or closing parenthesis at {pos}")
+        raise ValueError("too many tracks")
+
+    tree = parse(0)
+    if raw[pos:].strip():
+        raise ValueError(f"unexpected trailing input at {pos}")
+    return tree
+
+
 def relative_program(raw, expected):
     """Closed grammar with bounded depth, track count and leaf names. No IO operators."""
     if type(raw) is not str or len(raw) > 4096 or raw.count("[") > 160:
         raise ValueError("expected compact grid JSON")
     try:
-        tree = json.loads(raw)
+        tree = json.loads(raw) if raw.lstrip().startswith(("[", '"')) else _tracks(raw)
     except RecursionError as exc:
         raise ValueError("grid nesting exceeded") from exc
 

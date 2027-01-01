@@ -11,8 +11,8 @@ from PIL import Image, ImageChops
 from ..a92.scan import read, write
 
 
-def assemble(root):
-    out = root / "diagnostics"
+def assemble(root, *, measured_only=False):
+    out = root / ("mechanical" if measured_only else "diagnostics")
     out.mkdir(mode=0o700)
     target = out / "proof.pdf"
     pages = []
@@ -21,7 +21,7 @@ def assemble(root):
         for i, _ in enumerate(read(root / "split.json")):
             folder = root / str(i)
             status = read(folder / "status.json")
-            report = read(folder / "review.json")
+            report = read(folder / ("measurement.json" if measured_only else "review.json"))
             choice = status["selected"]
             if (
                 not status["completed"]
@@ -54,8 +54,8 @@ def assemble(root):
                     "median_pt": checks["median_pt"],
                     "missing": checks["missing"],
                     "extra": checks["extra"],
-                    "visual": report["visual"].get("faithful"),
-                    "reading_order": report["visual"].get("reading_order"),
+                    "visual": report.get("visual", {}).get("faithful"),
+                    "reading_order": report.get("visual", {}).get("reading_order"),
                 }
             )
         if not pages:
@@ -80,6 +80,7 @@ def assemble(root):
         "pages": len(pages),
         "trials": trials,
         "accepted": False,
+        "measured_only": measured_only,
     }
     write(out / "audit.json", result)
     return result

@@ -1,6 +1,7 @@
 """Matched live budget. D shares the fresh structure calls of A. No saved answer input."""
 
 import hashlib
+import json
 import sys
 from collections import Counter
 from copy import deepcopy
@@ -64,19 +65,38 @@ def inspect_edit(d, trial):
     }
 
 
-def audit(root, cfg, arm):
+def preserve(path, data):
+    if path.exists():
+        if read(path) != json.loads(json.dumps(data)):
+            raise ValueError(f"evidence changed at {path}")
+        return
+    write(path, data)
+
+
+def audit(root, cfg, arm, *, measured_only=False):
     records = []
     for i, _ in enumerate(read(root / "split.json")):
         d = root / str(i)
+        if arm != "D" and not (d / "status.json").exists():
+            if measured_only:
+                records.append({"failure": "not attempted"})
+                continue
+            raise ValueError("missing live decision status")
         if arm == "D":
             valid = (d / "H20/checks.json").is_file() and not (d / "joint-failure.json").exists()
-            write(
+            preserve(
                 d / "status.json",
                 {"completed": valid, "selected": "H20" if valid else None, "accepted": False},
             )
-        report = review.review(d, cfg)
-        write(d / "review.json", report)
-        if report["selected"]:
+        if measured_only:
+            report = review.measure(d)
+            preserve(d / "measurement.json", report)
+        elif (d / "review.json").is_file():
+            raise ValueError("preserve completed independent reviews")
+        else:
+            report = review.review(d, cfg)
+            write(d / "review.json", report)
+        if report["selected"] and not (d / "edit.json").exists():
             try:
                 edit = inspect_edit(d, d / report["selected"])
             except (ValueError, typst.TypstError) as exc:
@@ -84,7 +104,7 @@ def audit(root, cfg, arm):
             write(d / "edit.json", edit)
         records.append(report)
     if all(r.get("digest") for r in records):
-        assemble.assemble(root)
+        assemble.assemble(root, measured_only=measured_only)
 
 
 def account(root):
@@ -95,23 +115,30 @@ def account(root):
             "calls": len(calls),
             "tokens": [(c["status"].get("usage") or {}).get("total_tokens") for c in calls],
         }
+    shared = "D" in read(root / "protocol.json")["arms"]
     write(
-        root / "usage.json", {"ledgers": ledger, "actual_cost": None, "shared_structure": "A and D"}
+        root / "usage.json",
+        {
+            "ledgers": ledger,
+            "actual_cost": None,
+            "shared_structure": "A and D" if shared else None,
+        },
     )
 
 
-def run(seed, root, budget, *, components_only=False):
+def run(seed, root, budget, *, components_only=False, grid_only=False):
     if not 4 <= budget <= 12:
         raise ValueError("expected 4 to 12 live turns")
     root.mkdir(parents=True)
     samples = read(seed / "split.json")
-    agents = "BC" if components_only else "ABC"
+    agents = "C" if grid_only else ("BC" if components_only else "ABC")
+    revised = agents != "ABC"
     write(
         root / "protocol.json",
         {
             "budget": budget,
-            "arms": list(agents if components_only else "ABCD"),
-            "study": "interface revision" if components_only else "matched",
+            "arms": list(agents if revised else "ABCD"),
+            "study": "interface revision" if revised else "matched",
             "sources": {
                 str(p): hashlib.sha256(p.read_bytes()).hexdigest()
                 for folder in ("scripts/audits/a10", "scripts/audits/a93", "src/bookrecon")
@@ -147,7 +174,7 @@ def run(seed, root, budget, *, components_only=False):
                     faces.measure(d, root / "faces" / str(i))
         for arm in agents:
             audit(root / arm, cfg, arm)
-        if components_only:
+        if revised:
             return
         if not all(
             read(root / "A" / str(i) / "status.json")["completed"] for i in range(len(samples))
@@ -168,4 +195,5 @@ if __name__ == "__main__":
         Path(sys.argv[2]),
         int(sys.argv[3]),
         components_only="--bc" in sys.argv[4:],
+        grid_only="--grid" in sys.argv[4:],
     )

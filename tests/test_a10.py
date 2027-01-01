@@ -133,6 +133,13 @@ def test_publication_capabilities_are_separate_and_render(studio, arm):
         with pytest.raises(ValueError):
             designer.compose(streams=graph)
         designer.compose(streams=graph, treatments=treatment, grid='["x",[1,8,1],["_","R1","_"]]')
+        with pytest.raises(ValueError):
+            designer.regrid("x(2 _,7 R1,1 _)")
+        designer.inspect()
+        designer.delivered()
+        assert "regrid" in {t["function"]["name"] for t in designer.tools(3)}
+        designer.regrid("x(2 _,7 R1,1 _)")
+        assert designer.state["current"]["streams"][0]["order"] == [1]
     assert 'text(weight:"bold",it)' in (designer.current / "trial.typ").read_text()
     assert (designer.current / "trial.pdf").is_file()
 
