@@ -27,14 +27,19 @@ def relative_program(raw, expected):
     """Closed grammar with bounded depth, track count and leaf names. No IO operators."""
     if type(raw) is not str or len(raw) > 4096 or raw.count("[") > 160:
         raise ValueError("expected compact grid JSON")
-    tree = json.loads(raw)
+    try:
+        tree = json.loads(raw)
+    except RecursionError as exc:
+        raise ValueError("grid nesting exceeded") from exc
 
     def check(node, depth=0):
         if depth > 10:
             raise ValueError("grid too deep")
         if type(node) is str:
             if node != "_" and node not in expected:
-                raise ValueError("unknown grid leaf")
+                raise ValueError(
+                    f"unknown grid leaf {node[:24]!r}, allowed {sorted(expected)} or _"
+                )
             return
         if (
             type(node) is not list
@@ -45,7 +50,9 @@ def relative_program(raw, expected):
             or len(node[2]) > 40
             or not all(type(w) in (int, float) and 0.001 <= w <= 10000 for w in node[1])
         ):
-            raise ValueError("invalid grid node")
+            raise ValueError(
+                f"invalid grid node at depth {depth}, expected [axis,weights[],children[]]"
+            )
         for child in node[2]:
             check(child, depth + 1)
 
@@ -53,23 +60,28 @@ def relative_program(raw, expected):
     leaves = list(walk(tree, 1, 1))
     names = [key for key, _, _ in leaves if key != "_"]
     if len(leaves) > 120 or len(names) != len(expected) or set(names) != set(expected):
-        raise ValueError("grid must use every frame and asset once")
+        raise ValueError(
+            f"grid must use every frame and asset once, missing {sorted(set(expected) - set(names))}, "
+            f"repeated {sorted({k for k in names if names.count(k) > 1})}, leaves {len(leaves)}/120"
+        )
     return tree
 
 
 def annotate(paragraphs, marks):
     """Locate unique literal phrases. No model-provided text enters typesetting."""
     ranges = [[] for p in paragraphs]
-    for mark in marks:
+    for index, mark in enumerate(marks, 1):
         hits = []
         for i, p in enumerate(paragraphs):
             start = p.find(mark.phrase)
             if start >= 0:
                 if p.find(mark.phrase, start + 1) >= 0:
-                    raise ValueError("ambiguous inline phrase")
+                    raise ValueError(f"mark {index} matches multiple positions")
                 hits.append((i, start))
         if len(hits) != 1 or mark.phrase != mark.phrase.strip():
-            raise ValueError("expected unique exact inline phrase")
+            raise ValueError(
+                f"mark {index} needs an exact trimmed phrase, matching paragraphs={len(hits)}"
+            )
         i, start = hits[0]
         ranges[i].append((start, start + len(mark.phrase), mark.effect))
     output = []

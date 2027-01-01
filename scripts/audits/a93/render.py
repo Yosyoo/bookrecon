@@ -87,7 +87,10 @@ def compile_source(d, a, free, *, graph=None, probe=False, typography=None):
 
             for treatment in graph.composition.treatments:
                 if treatment.first == int(chain[0][1:]) and treatment.marks:
-                    chunks = rich_opportunities(texts, treatment.marks)
+                    try:
+                        chunks = rich_opportunities(texts, treatment.marks)
+                    except ValueError as exc:
+                        raise ValueError(f"stream first={treatment.first}, {exc}") from exc
         pieces = " + ".join((f"paragraph-start({c})" if i else c) for i, c in enumerate(chunks))
         if graph:
             first = int(chain[0][1:])

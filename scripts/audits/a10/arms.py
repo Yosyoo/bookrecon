@@ -100,16 +100,24 @@ def account(root):
     )
 
 
-def run(seed, root, budget):
+def run(seed, root, budget, *, components_only=False):
     if not 4 <= budget <= 12:
         raise ValueError("expected 4 to 12 live turns")
     root.mkdir(parents=True)
     samples = read(seed / "split.json")
+    agents = "BC" if components_only else "ABC"
     write(
         root / "protocol.json",
         {
             "budget": budget,
-            "arms": ["A", "B", "C", "D"],
+            "arms": list(agents if components_only else "ABCD"),
+            "study": "interface revision" if components_only else "matched",
+            "sources": {
+                str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+                for folder in ("scripts/audits/a10", "scripts/audits/a93", "src/bookrecon")
+                for p in sorted(Path(folder).rglob("*"))
+                if p.suffix in {".py", ".typ"} and p.is_file()
+            },
             "inputs": {
                 str(p.relative_to(seed)): hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in sorted(seed.rglob("*"))
@@ -126,19 +134,21 @@ def run(seed, root, budget):
         write(root / "probe/result.json", result)
         if not result["vision_verified"]:
             raise RuntimeError("verified live vision required")
-        for arm in "ABC":
+        for arm in agents:
             agent.prepare(root / arm, seed)
         # Rotate call order across samples. No plan or response crosses arms.
         for i in range(len(samples)):
-            for j in range(3):
-                arm = "ABC"[(i + j) % 3]
+            for j in range(len(agents)):
+                arm = agents[(i + j) % len(agents)]
                 d = root / arm / str(i)
                 agent.run(d, cfg, budget, arm)
                 if arm == "A":
                     write(d / "type-evidence.json", type_evidence.observe(d))
                     faces.measure(d, root / "faces" / str(i))
-        for arm in "ABC":
+        for arm in agents:
             audit(root / arm, cfg, arm)
+        if components_only:
+            return
         if not all(
             read(root / "A" / str(i) / "status.json")["completed"] for i in range(len(samples))
         ):
@@ -153,4 +163,9 @@ def run(seed, root, budget):
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]))
+    run(
+        Path(sys.argv[1]),
+        Path(sys.argv[2]),
+        int(sys.argv[3]),
+        components_only="--bc" in sys.argv[4:],
+    )

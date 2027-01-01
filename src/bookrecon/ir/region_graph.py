@@ -77,7 +77,10 @@ class RegionGraph(Strict):
         }
         for choice in composition.treatments:
             if choice.first not in eligible:
-                raise ValueError("treatment needs one distinct editable text stream")
+                raise ValueError(
+                    f"treatment first={choice.first} unavailable or repeated, "
+                    f"remaining eligible first IDs {sorted(eligible)}"
+                )
             eligible.remove(choice.first)
 
         def edge(kind, a, b):

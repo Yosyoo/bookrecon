@@ -1190,7 +1190,10 @@ def designer_tools(arm="A"):
         composition["treatments"] = {"type": "array", "items": treatment}
     if arm == "C":
         composition.pop("width")
-        composition["grid"]=string
+        composition["grid"] = {
+            "type": "string",
+            "description": 'JSON string. Example ["x",[3,8],["R9",["y",[2,3],["R7","I2"]]]]. Replace all sample leaves. Include all assets and nonembedded regions.',
+        }
     return [
         function(
             "correct",
@@ -1233,7 +1236,7 @@ def designer_tools(arm="A"):
             "compose",
             "Replace the complete semantic graph and run Typst. Use every region once.",
             composition,
-            ["streams","grid"] if arm=="C" else ["streams"],
+            ["streams", "grid"] if arm == "C" else ["streams"],
         ),
         function(
             "refit",
@@ -1275,16 +1278,23 @@ def designer_prompt(state, arm="A"):
 
     extra = ""
     if arm in ("B", "C"):
-        extra += """Compose treatments per stream using its first region ID. Combine measured accent,
-emphasis, alignment and inline marks. A mark references a unique exact phrase in a paragraph.
-Use for real bold, italic, superscript or subscript only. Never supply replacement text.
+        extra += """First obtain a valid trial with streams, styles and NO optional treatments.
+Inspect it, then refine the design with optional treatments for visible differences.
+One treatment per eligible stream. first MUST equal that stream's order[0] (region ID).
 Exclude formulas, upright, paired, spaced and embedded streams from treatments.
+Combine measured accent, emphasis and alignment. Use marks only for real inline bold,
+italic, superscript or subscript, never as content correction. Copy a unique exact
+substring of its OCR paragraph, including spaces. If unresolved, omit that mark.
 """
     if arm == "C":
         extra += """Write your own relative layout in grid, a compact JSON string. Each internal node
 is an array of axis (x for columns or y for rows), positive relative weights, and child nodes.
 Leaves are strings. Include each nonembedded region R followed by its integer ID and each
 image asset ID exactly once. Use _ for blank tracks. Allocate full space for images.
+Syntax example only for three fictitious leaves:
+["x",[1,4,1],["_",["y",[2,5,1],["R8","I4","R9"]],"_"]]
+Each node has exactly THREE fields. Weights and children are arrays of the same
+length (at least two). Use measured relative dimensions, preserving margins and gaps.
 Inspect every render. Repair by recomposing the tree. Automatic width and fit are unavailable.
 """
     return (

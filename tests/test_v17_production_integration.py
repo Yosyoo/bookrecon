@@ -531,6 +531,21 @@ def test_c_real_typst_solver_eliminates_overflow_and_reduces_error(tmp_path: Pat
     ]
     page_ir = PageIR(page_number=1, template_id="T_toc", semantic_role="toc", layout_mode="grid", root_nodes=entries)
 
+    # The physical line box varies with the installed face. Use a short
+    # calibration strip to give the untouched baseline room for 27 rows.
+    strip = page_ir.model_copy(update={"root_nodes": entries[:5]})
+    strip_doc = (
+        theme_typ
+        + f"\n#set page(width: {pw}pt, height: {ph}pt, margin: (left: {m_l}pt, right: {m_r}pt, top: {m_top}pt, bottom: {m_bot}pt))\n"
+        + compile_page_ir(strip, use_mitex=False)
+    )
+    calibration = compile_book_typst(strip_doc, palette, tmp_path / "row_probe", ppi=72.0)
+    with pdfplumber.open(calibration.pdf_path) as measured:
+        rows = measured.pages[0].extract_text_lines()
+    assert len(rows) == 5
+    pitch = (rows[-1]["top"] - rows[0]["top"]) / (len(rows) - 1)
+    ph = m_top + m_bot + 27 * pitch
+
     # Confirm baseline genuinely overflows in real Typst BEFORE solver!
     base_body = compile_page_ir(page_ir, use_mitex=False)
     base_doc = (
@@ -571,7 +586,7 @@ def test_c_real_typst_solver_eliminates_overflow_and_reduces_error(tmp_path: Pat
     # Verify zero content deletion in solved PDF
     with pdfplumber.open(outcome.winning_compile_res.pdf_path) as pdf:
         txt = pdf.pages[0].extract_text() or ""
-    assert "第1章" in txt and "第29章" in txt
+    assert all(txt.count(f"第{i}章") == 1 for i in range(1, 30))
 
 
 # ---------------------------------------------------------------------------
