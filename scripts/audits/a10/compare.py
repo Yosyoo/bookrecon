@@ -86,9 +86,14 @@ def compare(roots):
     totals = []
     for number, root in enumerate(roots, 1):
         protocol = read(root / "protocol.json")
-        scope = (protocol["inputs"], protocol["budget"])
+        scope = (
+            protocol["inputs"],
+            protocol["budget"],
+            protocol.get("model"),
+            protocol.get("fonts"),
+        )
         if samples and samples != scope:
-            raise ValueError("inputs or call budget changed")
+            raise ValueError("inputs or call budget changed, or model/font scope differs")
         samples = scope
         totals.append(usage(root))
         for name in protocol["arms"]:

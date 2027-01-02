@@ -83,6 +83,13 @@ class Studio:
             for k, (x, y, w, h) in self.assets.items()
         }
         self.state["column_route_suggestion"] = vertical_route(self.rows)
+        if arm == "C":
+            from bookrecon.ir.measured_tracks import sketch
+
+            enclosed = {i for ids in self.state["inside_images"].values() for i in ids}
+            frames = {f"R{i}": r for i, r, _, _ in self.rows if i not in enclosed}
+            frames.update({k: [x, y, x + w, y + h] for k, (x, y, w, h) in self.assets.items()})
+            self.state["whitespace_cut_hint"] = sketch(frames, self.size, self.theme["pt"])
         self.colors = {}
         self.drafts = {}
         self.images = []
@@ -213,7 +220,13 @@ class Studio:
         dest = self.d / f"H{self.count:02}"
         dest.mkdir()
         write(dest / "graph.json", graph.model_dump())
+        restoration = None
         try:
+            if drafts is not None and scope and self.current:
+                from .ownership import freeze
+
+                if read(self.current / "report.json")["pages"] == 1:
+                    restoration = freeze(self.current, dest, scope)
             if fit:
                 plan, samples = solve(self.d, graph, self.rows)
                 write(dest / "search.json", samples)
@@ -244,23 +257,29 @@ class Studio:
             try:
                 verify_scope(self.current, dest, self.size, scope)
             except ValueError as rejection:
-                # Diagnose ink outside its nominal frame without extending
-                # permission, changing the selected trial or masking a spill.
+                # Only an exact restoration in a precomputed mask is eligible.
                 if drafts is None or not (dest / "scope.json").exists():
                     raise
-                from .ownership import explain
+                from .ownership import explain, restored
 
                 try:
                     details = explain(self.current, dest)
                 except (ValueError, typst.TypstError, OSError) as exc:
                     write(dest / "attribution-failure.json", str(exc)[:180])
                     raise rejection from exc
-                raise ValueError(
-                    f"{rejection}, removed old overhang={details['old_overhang_removed']}px, "
-                    f"new overhang={details['new_overhang_introduced']}px, "
-                    f"unattributed={details['other_outside']}px, "
-                    f"other layout changes={details['control_changes']}px"
-                ) from rejection
+                if restoration is None or not restored(self.current, dest, details, restoration):
+                    blocked = (
+                        read(dest / "frozen-scope.json")["protected_frames"]
+                        if restoration is not None
+                        else {}
+                    )
+                    raise ValueError(
+                        f"{rejection}, removed old overhang={details['old_overhang_removed']}px, "
+                        f"new overhang={details['new_overhang_introduced']}px, "
+                        f"unattributed={details['other_outside']}px, "
+                        f"old ink in protected frames={blocked}, "
+                        f"other layout changes={details['control_changes']}px"
+                    ) from rejection
         self.current = dest
         self.state["current"] = composition.model_dump()
         self.state["trial"] = dest.name
@@ -328,7 +347,9 @@ class Studio:
         ):
             allowed.add("recognize")
         if self.arm == "C":
-            allowed.difference_update({"fit", "refit"})
+            allowed.discard("refit")
+            if not (self.state.get("current", {}).get("grid") or "").startswith("auto:"):
+                allowed.discard("fit")
             if self.current and "compose" in allowed:
                 allowed.add("regrid")
         return [t for t in designer_tools(self.arm) if t["function"]["name"] in allowed]

@@ -6,15 +6,59 @@ from .experimental_grid import partition
 from .publication import relative_program
 
 
+def sketch(boxes, size, em):
+    """Optional geometric cut order. Contains no stream, style or paragraph labels."""
+    if not boxes:
+        return None
+    try:
+        source = partition(boxes, [0, 0, *size], em / 2)
+    except ValueError:
+        return None
+
+    def unpack(tree, axis):
+        if isinstance(tree, list) and tree[0] == axis:
+            for child in tree[2]:
+                yield from unpack(child, axis)
+        else:
+            yield tree
+
+    def compact(tree):
+        if isinstance(tree, str):
+            return "" if tree == "_" else tree
+        children = list(unpack(tree, tree[0]))
+        if len(children) > 40:
+            children = tree[2]
+        parts = [s for child in children if (s := compact(child))]
+        return parts[0] if len(parts) == 1 else f"{tree[0]}({','.join(parts)})"
+
+    text = compact(source)
+    try:
+        relative_program(text, set(boxes), measured=True)
+    except ValueError:
+        return None
+    return "auto:" + text
+
+
+def natural_gaps(node):
+    # In measured mode "_" requests the existing free gap. The leaf fit
+    # already emits its surrounding blank tracks from measured boundaries.
+    if isinstance(node, str):
+        if node == "_":
+            raise ValueError("empty measured group")
+        return node
+    parts = [natural_gaps(c) for c in node[2] if c != "_"]
+    if not parts:
+        raise ValueError("empty measured group")
+    return parts[0] if len(parts) == 1 else [node[0], [1] * len(parts), parts]
+
+
 def measured_tracks(source, boxes, size, em, padding):
-    tree = relative_program(source, set(boxes), measured=True)
+    tree = natural_gaps(relative_program(source, set(boxes), measured=True))
 
     # Infer the union of each subtree's measured ink and the minimum realizable
     # size. An image always keeps both source dimensions, even in a nested grid.
     def bounds(node):
         if isinstance(node, str):
-            if node == "_":
-                raise ValueError("measured tracks insert whitespace automatically")
             box = boxes[node]
             minimum = [
                 box[k + 2] - box[k] + 0.01 if node.startswith("I") else em + 0.01 for k in (0, 1)
