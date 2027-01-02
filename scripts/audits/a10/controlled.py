@@ -1,6 +1,5 @@
 """Controlled typography inversion. No model response, OCR plan or scan-book output."""
 
-import sys
 from dataclasses import asdict, replace
 from io import BytesIO
 from pathlib import Path
@@ -14,11 +13,14 @@ from PIL import Image
 
 from bookrecon.bench.flow_truth import compare_truth
 from bookrecon.solver.imprint import Impression
+from bookrecon.solver.paragraph_optics import ParagraphOptics
 from bookrecon.typst_engine.literals import encode_typst_string_literal as quote
 
+from ..a92.render import norm
 from ..a92.scan import write
 from .inverse import Style
 from .joint import search, topology
+from .optical_fit import refine
 
 
 def article(seed, latin):
@@ -77,20 +79,43 @@ def compile_pdf(compiler, folder, code):
     return path
 
 
-def fit(folder, compiler, image, initial, width, text):
+def fit(folder, compiler, image, initial, width, text, *, optical=False):
     observation = Impression.observe(np.asarray(image), [(0, 0, *image.size)], 2 * initial.pt)
     log = []
+    metrics = {}
+
+    def measure(bitmap):
+        if optical:
+            try:
+                return ParagraphOptics.measure(np.asarray(bitmap), 2, initial.pitch)
+            except ValueError:
+                return None
+        return None
+
+    target = measure(image)
 
     def evaluate(s):
         trial = compile_pdf(compiler, folder / f"fit-{len(log):03}", proposal(s, width, text))
         rendered = raster(trial)
         if len(rendered) != 1:
+            metrics[s] = (float("inf"), target, None, 0)
             log.append({"style": asdict(s), "error": "spill"})
             return [float("inf")], None, False
         with pdfplumber.open(BytesIO(trial.read_bytes())) as pdf:
             signature = topology(pdf.pages[0].chars)
+            count = sum(len(norm(c["text"])) for c in pdf.pages[0].chars)
         stats = observation.compare(np.asarray(rendered[0]))
-        log.append(dict(style=asdict(s), breaks=signature, **stats))
+        current = measure(rendered[0])
+        tail = count - signature[-1] if signature else 0
+        metrics[s] = (stats["loss"], target, current, tail)
+        log.append(
+            dict(
+                style=asdict(s),
+                breaks=signature,
+                optics=asdict(current) if current else None,
+                **stats,
+            )
+        )
         return [stats["loss"]], signature, True
 
     seeds = [
@@ -104,7 +129,12 @@ def fit(folder, compiler, image, initial, width, text):
         for ratio in (1, 0.96, 1.04)
     ]
     pitch = observation.pitch(initial.pitch * 2)
-    choice, stats = search(initial, seeds, evaluate, pitch=pitch / 2 if pitch else None)
+    choice, stats = search(
+        initial, seeds, evaluate, budget=48 if target else 96, pitch=pitch / 2 if pitch else None
+    )
+    if target:
+        choice, stats["refinement"] = refine(initial, metrics, evaluate, 96, len(text))
+        stats["observed"] = asdict(target)
     write(folder / "frozen.json", {"selected": asdict(choice), "search": stats, "log": log})
     return choice
 
@@ -159,28 +189,47 @@ def proof(root):
     )
 
 
-def run(root):
+def run(root, *, optical=False, seed=811, vary=False):
     root.mkdir(parents=True)
     cases = [
         ("Libertinus Serif", 10.8, 0.16, 15.7, 1.5, 231.6),
         ("Source Han Serif", 11.6, 0.12, 17.2, 2, 235.4),
     ]
+    if vary:
+        rng = Random(seed)
+        cases = [
+            (
+                family,
+                rng.uniform(10.5, 11.8),
+                rng.uniform(-0.1, 0.3),
+                rng.uniform(15.3, 17.7),
+                rng.choice((1, 1.5, 2, 2.5)),
+                rng.uniform(226, 238),
+            )
+            for family, *_ in cases
+        ]
     write(
         root / "protocol.json",
-        {"cases": cases, "seed": 811, "perturbations": ["original", "append", "narrow"]},
+        {
+            "cases": cases,
+            "seed": seed,
+            "optical": optical,
+            "vary": vary,
+            "perturbations": ["original", "append", "narrow"],
+        },
     )
     compiler = typst.Compiler(font_paths=["fonts"])
     for i, (family, pt, tracking, pitch, indent, width) in enumerate(cases):
         folder = root / str(i)
         folder.mkdir()
         initial = Style(11, 16, 0, weight=700, family=family)
-        text = article(811, i == 0)
+        text = article(seed, i == 0)
 
         def source(name, w, content, folder=folder, design=(family, pt, tracking, pitch, indent)):
             return compile_pdf(compiler, folder / name, reference(*design, w, content))
 
         truth = source("source", width, text)
-        choice = fit(folder, compiler, raster(truth)[0], initial, 232, text)
+        choice = fit(folder, compiler, raster(truth)[0], initial, 232, text, optical=optical)
         # Counterfactuals are generated only after the choice is sealed.
         scores = {}
         for tag, delta, body in [
@@ -205,4 +254,12 @@ def run(root):
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]))
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--optical", action="store_true")
+    parser.add_argument("--seed", type=int, default=811)
+    parser.add_argument("--vary", action="store_true")
+    args = parser.parse_args()
+    run(args.out, optical=args.optical, seed=args.seed, vary=args.vary)

@@ -15,6 +15,7 @@ from bookrecon.cli import _load_config
 from bookrecon.harness.prompts import designer_prompt, designer_tools
 from bookrecon.ir.region_graph import Composition, RegionGraph, vertical_route
 from bookrecon.measure.components import components, field_evidence, ink_color, matrix_columns
+from bookrecon.solver.paragraph_optics import ParagraphOptics
 from bookrecon.vlm_client import call_mllm_vision, record_model_calls, verified_vision
 
 from ..a92.scan import read, write
@@ -108,6 +109,21 @@ class Studio:
             _, rect, _, data = self.rows[i - 1]
             self.colors[i] = ink_color(self.scan, rect, self.scale)
             self.state["measured"][i] = {"rows": data, "ink": self.colors[i]}
+            if len(data) >= 4 and "pitch" in self.theme:
+                x, y, r, b = [max(0, round(v * self.scale)) for v in rect]
+                crop = self.scan[y:b, x:r]
+                if crop.size:
+                    try:
+                        observed = ParagraphOptics.measure(
+                            cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), self.scale, self.theme["pitch"]
+                        )
+                    except ValueError:
+                        continue
+                    self.state["measured"][i]["ink_geometry_pt"] = {
+                        "first_offset": round(observed.first_indent, 2),
+                        "width": round(observed.body_width, 2),
+                        "pitch": round(observed.pitch, 2),
+                    }
         if len(self.colors) == len(self.rows):
             self.state["transitions"] = transitions(self.rows)
             self.state["field_pairs"] = field_evidence(
