@@ -15,7 +15,7 @@ from bookrecon.cli import _load_config
 from bookrecon.harness.prompts import designer_prompt, designer_tools
 from bookrecon.ir.region_graph import Composition, RegionGraph, vertical_route
 from bookrecon.measure.components import components, field_evidence, ink_color, matrix_columns
-from bookrecon.solver.paragraph_optics import ParagraphOptics
+from bookrecon.solver.paragraph_optics import ParagraphOptics, diagnose_stream_optics
 from bookrecon.vlm_client import call_mllm_vision, record_model_calls, verified_vision
 
 from ..a92.scan import read, write
@@ -109,21 +109,41 @@ class Studio:
             _, rect, _, data = self.rows[i - 1]
             self.colors[i] = ink_color(self.scan, rect, self.scale)
             self.state["measured"][i] = {"rows": data, "ink": self.colors[i]}
-            if len(data) >= 4 and "pitch" in self.theme:
+            if len(data) >= 3 and "pitch" in self.theme:
                 x, y, r, b = [max(0, round(v * self.scale)) for v in rect]
                 crop = self.scan[y:b, x:r]
                 if crop.size:
+                    gray_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
                     try:
                         observed = ParagraphOptics.measure(
-                            cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), self.scale, self.theme["pitch"]
+                            gray_crop, self.scale, self.theme["pitch"]
                         )
+                        self.state["measured"][i]["ink_geometry_pt"] = {
+                            "first_offset": round(observed.first_indent, 2),
+                            "width": round(observed.body_width, 2),
+                            "pitch": round(observed.pitch, 2),
+                        }
                     except ValueError:
-                        continue
-                    self.state["measured"][i]["ink_geometry_pt"] = {
-                        "first_offset": round(observed.first_indent, 2),
-                        "width": round(observed.body_width, 2),
-                        "pitch": round(observed.pitch, 2),
-                    }
+                        try:
+                            blk = ParagraphOptics.measure_block(
+                                gray_crop, self.scale, self.theme["pitch"]
+                            )
+                        except ValueError:
+                            continue
+                        geom = {
+                            "width": round(blk.body_width, 2),
+                            "pitch": round(blk.pitch, 2),
+                            "paragraphs": blk.paragraph_count,
+                        }
+                        if blk.first_paragraph_indent is not None:
+                            geom["first_offset"] = round(blk.first_paragraph_indent, 2)
+                        if blk.indented_offsets:
+                            geom["indented_offsets"] = [round(v, 2) for v in blk.indented_offsets]
+                        if blk.flush_count:
+                            geom["flush_paragraphs"] = blk.flush_count
+                        if blk.wrap_shifted:
+                            geom["wrap_shifted"] = True
+                        self.state["measured"][i]["ink_geometry_pt"] = geom
         if len(self.colors) == len(self.rows):
             self.state["transitions"] = transitions(self.rows)
             self.state["field_pairs"] = field_evidence(
@@ -191,13 +211,20 @@ class Studio:
             raise ValueError("inspect first")
         return {"diagnosis": defect, **self.render_graph(self.state["current"], True)}
 
-    def correct(self, defect, patches):
+    def correct(self, defect, patches, affected_neighbors=None):
         from bookrecon.formula_markup import raw_latex
 
         if not self.current or self.current != self.viewed:
             raise ValueError("inspect first")
         if not isinstance(patches, list) or not 1 <= len(patches) <= 8:
             raise ValueError("expected 1 to 8 corrections")
+        neighbors = set()
+        if affected_neighbors is not None:
+            if not isinstance(affected_neighbors, list) or any(
+                type(n) is not int or n < 1 or n > len(self.rows) for n in affected_neighbors
+            ):
+                raise ValueError("affected_neighbors must be valid region IDs")
+            neighbors = set(affected_neighbors)
         active = read(self.current / "graph.json")["formulas"]
         revised = {}
         for patch in patches:
@@ -210,13 +237,17 @@ class Studio:
             revised[i] = raw_latex(latex)
         updated = self.drafts | revised
         result = self.render_graph(
-            self.state["current"], self.state["fit_used"], updated, scope=set(revised)
+            self.state["current"],
+            self.state["fit_used"],
+            updated,
+            scope=set(revised),
+            cleared_neighbors=neighbors,
         )
         self.drafts = updated
         self.state["formula_drafts"] = updated
         return {"diagnosis": defect, "corrected": list(revised), **result}
 
-    def render_graph(self, args, fit, drafts=None, *, scope=None):
+    def render_graph(self, args, fit, drafts=None, *, scope=None, cleared_neighbors=()):
         if len(self.colors) != len(self.rows):
             raise ValueError("measure all remaining regions before composition")
         composition = Composition.model_validate(args)
@@ -242,7 +273,9 @@ class Studio:
                 from .ownership import freeze
 
                 if read(self.current / "report.json")["pages"] == 1:
-                    restoration = freeze(self.current, dest, scope)
+                    restoration = freeze(
+                        self.current, dest, scope, cleared_neighbors=cleared_neighbors
+                    )
             if fit:
                 plan, samples = solve(self.d, graph, self.rows)
                 write(dest / "search.json", samples)
@@ -296,12 +329,15 @@ class Studio:
                         f"old ink in protected frames={blocked}, "
                         f"other layout changes={details['control_changes']}px"
                     ) from rejection
+        optical_diagnostics = self._diagnose_trial_optics(dest, plan, graph)
+        if optical_diagnostics:
+            write(dest / "optical-diagnostics.json", optical_diagnostics)
         self.current = dest
         self.state["current"] = composition.model_dump()
         self.state["trial"] = dest.name
         self.state["fit_used"] = fit
         self.state["inspection_required"] = True
-        return {
+        payload = {
             **{
                 k: v
                 for k, v in result.items()
@@ -314,6 +350,71 @@ class Studio:
             "line_endings": breaks,
             "trial": dest.name,
         }
+        if optical_diagnostics:
+            payload["optical_diagnostics"] = optical_diagnostics
+        return payload
+
+    def _diagnose_trial_optics(self, dest, plan, graph):
+        """Detect structural choices (e.g. plain vs indented) that block continuous optimization."""
+        if "pitch" not in self.theme or "pt" not in self.theme:
+            return []
+        render_path = dest / "render-000.png"
+        if not render_path.is_file():
+            return []
+        trial_gray = cv2.imread(str(render_path), 0)
+        if trial_gray is None:
+            return []
+        scan_gray = cv2.cvtColor(self.scan, cv2.COLOR_BGR2GRAY)
+        scan_gray = cv2.resize(scan_gray, trial_gray.shape[::-1], interpolation=cv2.INTER_AREA)
+        from .inverse import slots
+
+        frames = dict(slots(plan["tree"], [0, 0, *self.size], {}))
+        meta_by_first = {s.order[0]: s for s in graph.composition.streams}
+        pitch = self.theme["pitch"]
+        em = self.theme["pt"]
+        diagnostics = []
+        for stream in plan["streams"]:
+            if stream["role"] != "body":
+                continue
+            keys = stream["frames"]
+            first = int(keys[0][1:])
+            meta = meta_by_first.get(first)
+            if meta is None or meta.style not in ("plain", "indented"):
+                continue
+            scan_blocks = []
+            trial_blocks = []
+            for k in keys:
+                if k not in frames:
+                    continue
+                x, y, r, b = [max(0, round(v * 1.5)) for v in frames[k]]
+                s_crop = scan_gray[y:b, x:r]
+                t_crop = trial_gray[y:b, x:r]
+                if not s_crop.size or not t_crop.size:
+                    continue
+                try:
+                    sb = ParagraphOptics.measure_block(s_crop, 1.5, pitch)
+                except ValueError:
+                    continue
+                try:
+                    tb = ParagraphOptics.measure_block(t_crop, 1.5, pitch)
+                except ValueError:
+                    tb = None
+                scan_blocks.append(sb)
+                trial_blocks.append(tb)
+            first_row_id = stream["paragraphs"][0][0] if stream["paragraphs"] else None
+            diagnostics.extend(
+                diagnose_stream_optics(
+                    scan_blocks,
+                    trial_blocks,
+                    stream_first=first,
+                    stream_style=meta.style,
+                    stream_starts=meta.starts,
+                    first_row_id=first_row_id,
+                    declared_paragraphs=len(stream["paragraphs"]),
+                    em_pt=em,
+                )
+            )
+        return diagnostics
 
     def refit(self, defect, width=None, first=None, style=None, order=None, starts=None):
         if not self.current or self.current != self.viewed:
@@ -386,6 +487,15 @@ class Studio:
             result["explicit_matrix_columns_per_row"] = {
                 i: counts for i, latex in formulas.items() if (counts := matrix_columns(latex))
             }
+            if read(self.current / "report.json")["pages"] == 1:
+                from .ownership import overhang_neighbors
+
+                overhang = overhang_neighbors(self.current, {int(k) for k in formulas})
+                if overhang:
+                    result["formula_overhang_into_neighbors"] = [
+                        {"neighbor_region": nid, "overhang_pixels": px}
+                        for nid, px in sorted(overhang.items())
+                    ]
         elif self.viewed and self.viewed != self.current:
             self.images.append(self.viewed / "render-000.png")
             result["last_image_for_comparison_only"] = self.viewed.name + " page 1 before edit"
@@ -419,7 +529,12 @@ class Studio:
         if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
             raise ValueError("one function call required")
         name = calls[0]["name"]
-        args = json.loads(calls[0]["arguments"])
+        try:
+            args = json.loads(calls[0]["arguments"])
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"malformed tool arguments JSON ({exc.msg}); emit exactly ONE valid JSON object"
+            ) from exc
         if name not in {t["function"]["name"] for t in allowed}:
             raise ValueError("unknown tool")
         return {"tool": name, "result": getattr(self, name)(**args)}

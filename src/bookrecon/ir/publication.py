@@ -128,9 +128,16 @@ def annotate(paragraphs, marks):
                 start = p.find(mark.phrase, start + 1)
         if mark.occurrence is not None:
             hits = hits[mark.occurrence - 1 : mark.occurrence]
-        if len(hits) != 1 or mark.phrase != mark.phrase.strip():
+        if mark.phrase != mark.phrase.strip():
+            raise ValueError(f"mark {index} needs an exact trimmed phrase without outer spaces")
+        if len(hits) == 0:
             raise ValueError(
-                f"mark {index} needs an exact trimmed phrase, matching paragraphs={len(hits)}"
+                f"mark {index} ({mark.phrase!r}) not found in stream OCR text; copy exact substring or omit mark"
+            )
+        if len(hits) > 1:
+            raise ValueError(
+                f"mark {index} ({mark.phrase!r}) matched {len(hits)} times; specify 1-based "
+                f"occurrence (1..{len(hits)}) or use a longer unique phrase"
             )
         i, start = hits[0]
         ranges[i].append((start, start + len(mark.phrase), mark.effect))

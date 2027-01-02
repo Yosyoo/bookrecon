@@ -54,6 +54,12 @@ def similarity(a, b):
     return float(2 * np.sum(a * b) / max(float(np.sum(a * a) + np.sum(b * b)), 1e-6))
 
 
+def _gradient_magnitude(field):
+    gx = cv2.Sobel(field, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(field, cv2.CV_32F, 0, 1, ksize=3)
+    return np.hypot(gx, gy)
+
+
 @dataclass
 class Impression:
     target: np.ndarray
@@ -95,6 +101,9 @@ class Impression:
 
         Estimate it from coarse ink correlation. Do not align individual lines,
         clip shifted text at mask edges, or reward a candidate for losing ink.
+        Also compute stroke-weight-debiased edge, blur-profiled detail, and ink
+        density diagnostics so geometry optimization does not systematically favor
+        thicker sans-serif/bold strokes over thinner serif/fangsong faces.
         """
         if gray.shape != self.target.shape:
             raise ValueError("page geometry changed")
@@ -112,15 +121,50 @@ class Impression:
         x, y = cv2.minMaxLoc(scores)[3]
         dy, dx = y - radius, x - radius
         # Zero padding prevents wraparound, preserving all foreground mass.
-        a = np.pad(a, pad)
-        b = np.roll(np.pad(candidate, pad), (dy, dx), axis=(0, 1))
-        profile = similarity(a.sum(1), b.sum(1))
-        coarse = similarity(smooth(a), smooth(b))
-        fine = similarity(a, b)
+        a_pad = np.pad(a, pad)
+        b_pad = np.roll(np.pad(candidate, pad), (dy, dx), axis=(0, 1))
+        profile = similarity(a_pad.sum(1), b_pad.sum(1))
+        coarse = similarity(smooth(a_pad), smooth(b_pad))
+        fine = similarity(a_pad, b_pad)
+
+        # Edge-gradient similarity emphasizes stroke boundaries & serif terminals rather
+        # than filled stroke area, reducing bias toward bold/sans faces under small shifts.
+        edge_sigma = max(0.4, self.em / 24)
+        a_edge = _gradient_magnitude(cv2.GaussianBlur(a_pad, (0, 0), edge_sigma))
+        b_edge = _gradient_magnitude(cv2.GaussianBlur(b_pad, (0, 0), edge_sigma))
+        edge_sim = similarity(a_edge, b_edge)
+
+        # Profile candidate fine similarity over mild scanner optical PSF blur so crisp
+        # digital hairlines are not penalized against scanned dot gain.
+        blurred_detail = max(
+            fine,
+            similarity(a_pad, cv2.GaussianBlur(b_pad, (0, 0), 0.55)),
+            similarity(a_pad, cv2.GaussianBlur(b_pad, (0, 0), 1.1)),
+        )
+
+        a_mass = float(a[self.mask].sum())
+        b_mass = float(candidate[self.mask].sum())
+        mask_px = max(int(self.mask.sum()), 1)
+        density_ratio = b_mass / max(a_mass, 1e-6)
+        density_delta = (b_mass - a_mass) / mask_px
+        density_penalty = 0.08 * min(0.5, abs(density_ratio - 1.0))
+
+        geometry_loss = 1.0 - (0.45 * profile + 0.35 * coarse + 0.20 * edge_sim)
+        debiased_loss = (
+            1.0 - (0.35 * profile + 0.30 * coarse + 0.20 * edge_sim + 0.15 * blurred_detail)
+            + density_penalty
+        )
+
         return {
             "loss": 1 - (profile + coarse + fine) / 3,
+            "debiased_loss": float(debiased_loss),
+            "geometry_loss": float(geometry_loss),
             "projection": profile,
             "coarse": coarse,
             "detail": fine,
+            "edge_sim": float(edge_sim),
+            "blurred_detail": float(blurred_detail),
+            "density_ratio": float(density_ratio),
+            "density_delta": float(density_delta),
             "shift_px": [dx, dy],
         }

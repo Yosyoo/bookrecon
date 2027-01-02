@@ -90,7 +90,10 @@ def import_pdf(stream, size, name):
                 size -= len(chunk)
         document(temp)
         try:
-            os.link(temp, path)
+            if os.name == "nt":
+                os.rename(temp, path)
+            else:
+                os.link(temp, path)
         except FileExistsError:
             raise ValueError("已有同名文件，请从书库选择或重命名后导入") from None
     finally:

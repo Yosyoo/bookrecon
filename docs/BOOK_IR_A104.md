@@ -182,3 +182,5 @@ foreach ($s in 104,105) {
 }
 & $py -m scripts.audits.a10.optical_coverage "$run-extended/D" "$run-optical/coverage.json"
 ```
+
+后续 A10.6–A10.7 多段多框联合光学反演、去偏视觉仲裁、次级角色拟合、公式邻区联合清除及最新三轮真实多模态对照实验见 [BOOK_IR_A106.md](BOOK_IR_A106.md)。

@@ -27,9 +27,12 @@ def inspect_edit(d, trial):
     plan = deepcopy(read(trial / "proposal.json"))
     graph = RegionGraph.model_validate_json((trial / "graph.json").read_text(encoding="utf-8"))
     style = {}
-    if trial.name == "H20" and (trial / "search.json").exists():
+    if trial.name in ("H20", "H25") and (trial / "search.json").exists():
         data = read(trial / "search.json")
-        style = dict.fromkeys(data["scope"], Style(**data["selected"]))
+        body_scope = data.get("body_scope", data["scope"])
+        style = dict.fromkeys(body_scope, Style(**data["selected"]))
+        for k, v in (data.get("secondary_overrides") or {}).items():
+            style[int(k)] = Style(**v)
     widths = {
         k: -0.5 * read(d / "theme.json")["pt"]
         for s in plan["streams"]

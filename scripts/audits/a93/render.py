@@ -31,7 +31,9 @@ def grid(node, cells):
     )
 
 
-def compile_source(d, a, free, *, graph=None, probe=False, typography=None, mask_formulas=()):
+def compile_source(
+    d, a, free, *, graph=None, probe=False, typography=None, mask_formulas=(), mask_streams=()
+):
     if not isinstance(a, dict):
         raise TypeError("Invalid or truncated: emit compact complete JSON")
     data = read(d / "ocr.json")
@@ -105,9 +107,15 @@ def compile_source(d, a, free, *, graph=None, probe=False, typography=None, mask
                     formula = f"hide({formula})"
                 pieces = f"({formula},)"
             elif entry.style == "spaced":
-                pieces = spaced_fields(s["paragraphs"], data["rows"], pt)
+                try:
+                    pieces = spaced_fields(s["paragraphs"], data["rows"], pt)
+                except ValueError as exc:
+                    raise ValueError(f"stream first={first} (spaced): {exc}") from exc
             elif entry.style == "paired":
-                pieces = paired_fields(s["paragraphs"], data["rows"], lead)
+                try:
+                    pieces = paired_fields(s["paragraphs"], data["rows"], lead)
+                except ValueError as exc:
+                    raise ValueError(f"stream first={first} (paired): {exc}") from exc
             elif entry.style == "indented":
                 indent = getattr((typography or {}).get(first), "indent", 2)
                 chunks = [
@@ -130,6 +138,8 @@ def compile_source(d, a, free, *, graph=None, probe=False, typography=None, mask
             style = f"it => {{let base = {style}; let it = base(it); {settings}}}"
             if override is not None:
                 style = override.wrap(style)
+            if first in mask_streams:
+                style = f"it => {{let base = {style}; hide(base(it))}}"
         code.append(
             f"let st{j} = {style}\nlet p{j} = {pieces}\nlet (v{j},n{j}) = thread(p{j},({dims}),partial:true,style:st{j})\nif n{j} < p{j}.len() {{ spill.push(st{j}(p{j}.slice(n{j}).join([]))) }}"
         )

@@ -15,23 +15,93 @@ from ..a93.render import compile_source
 from .inverse import render, slots
 
 
-def clearance(ink, frames, owned):
-    """Count old overhang in each protected frame before excluding their union."""
+def clearance(ink, frames, owned, cleared_neighbors=()):
+    """Count old overhang in each protected frame before excluding their union.
+
+    Only non-owned frames explicitly listed in `cleared_neighbors` (and verified
+    to actually contain old formula ink on blank paper) remain in the restorable
+    clearance mask. Unlisted neighbor frames are always excluded.
+    """
     mask = ink.copy()
     neighbors = {}
     owned_slots = {f"R{i}" for i in owned}
-    for name, (x, y, r, b) in frames:
+    allowed_neighbor_slots = {f"R{i}" for i in cleared_neighbors}
+    if allowed_neighbor_slots & owned_slots:
+        raise ValueError("cleared_neighbors must not include owned formula regions")
+    frames_list = list(frames)
+    known_slots = {name for name, _ in frames_list}
+    unknown = allowed_neighbor_slots - known_slots
+    if unknown:
+        raise ValueError(f"unknown cleared_neighbors: {sorted(unknown)}")
+    for name, (x, y, r, b) in frames_list:
         region = np.s_[
             max(0, int(y * 1.5)) : int(b * 1.5) + 1, max(0, int(x * 1.5)) : int(r * 1.5) + 1
         ]
         if name not in owned_slots and (count := int(ink[region].sum())):
             neighbors[name] = count
-        mask[region] = False
+        if name not in allowed_neighbor_slots:
+            mask[region] = False
+    uninvolved = [n for n in sorted(allowed_neighbor_slots) if n not in neighbors]
+    if uninvolved:
+        valid_ids = sorted(
+            int(n[1:]) for n in neighbors if n.startswith("R") and n[1:].isdigit()
+        )
+        raise ValueError(
+            f"cleared_neighbors {uninvolved} have no old formula overhang on blank paper; "
+            f"neighbor regions with old overhang: {valid_ids}"
+        )
     return mask, neighbors
 
 
-def freeze(before, dest, owned):
-    """Pre-authorize only old formula ink on otherwise empty, unowned paper."""
+def _resolve_neighbor_slots(graph, plan, known_slots, cleared_neighbors):
+    """Map integer region IDs (including coalesced regions) to rendered non-owned slot IDs."""
+    # Map every region ID in a stream to the rendered frame slot(s) of that stream.
+    region_to_first = {}
+    for s in graph.composition.streams:
+        first_slot = f"R{s.order[0]}"
+        for rid in s.order:
+            region_to_first[rid] = first_slot
+    resolved = set()
+    for rid in cleared_neighbors:
+        direct = f"R{rid}"
+        if direct in known_slots:
+            resolved.add(rid)
+        elif (owner := region_to_first.get(rid)) and owner in known_slots:
+            resolved.add(int(owner[1:]))
+        else:
+            resolved.add(rid)
+    return resolved
+
+
+def overhang_neighbors(before, owned):
+    """Measure which non-owned frame IDs currently contain pure-paper overhang from `owned` formulas."""
+    d = before.parent
+    graph = RegionGraph.model_validate_json((before / "graph.json").read_bytes())
+    if not owned or not owned <= graph.formulas.keys():
+        return {}
+    plan = read(before / "proposal.json")
+    hidden = compile_source(d, plan, True, graph=graph, mask_formulas=owned)
+    blob, warnings = typst.compile_with_warnings(
+        hidden.encode(), root=str(d.resolve()), font_paths=["fonts"]
+    )
+    if warnings:
+        return {}
+    original = (before / "trial.pdf").read_bytes()
+    base = render(blob)
+    visible = render(original)
+    if visible.shape != base.shape:
+        return {}
+    mask = np.any(visible != base, axis=2) & np.all(base == 255, axis=2)
+    size = read(d / "ocr.json")["size"]
+    _, neighbors = clearance(mask, slots(plan["tree"], [0, 0, *size], {}), owned)
+    return {
+        int(name[1:]): count for name, count in neighbors.items() if name.startswith("R") and name[1:].isdigit()
+    }
+
+
+def freeze(before, dest, owned, cleared_neighbors=()):
+    """Pre-authorize only old formula ink on otherwise empty, unowned paper (plus explicit
+    model-named neighboring frames whose pure-paper margin holds old formula overhang)."""
     d = before.parent
     graph = RegionGraph.model_validate_json((before / "graph.json").read_bytes())
     if not owned or not owned <= graph.formulas.keys():
@@ -49,16 +119,22 @@ def freeze(before, dest, owned):
     if visible.shape != base.shape:
         raise ValueError("formula measurement changed page dimensions")
     # No permission to paint beyond the frame. Permit only exact restoration
-    # of paper formerly under this formula. Exclude neighboring slots too.
+    # of paper formerly under this formula. Exclude non-authorized neighbor slots.
     mask = np.any(visible != base, axis=2) & np.all(base == 255, axis=2)
     size = read(d / "ocr.json")["size"]
-    mask, neighbors = clearance(mask, slots(plan["tree"], [0, 0, *size], {}), owned)
+    frames_list = list(slots(plan["tree"], [0, 0, *size], {}))
+    known_slots = {name for name, _ in frames_list}
+    resolved_neighbors = _resolve_neighbor_slots(graph, plan, known_slots, cleared_neighbors)
+    mask, neighbors = clearance(
+        mask, frames_list, owned, cleared_neighbors=resolved_neighbors
+    )
     Image.fromarray(mask).save(dest / "old-ink.png")
     write(
         dest / "frozen-scope.json",
         {
             "source_digest": hashlib.sha256(original).hexdigest(),
             "owned": sorted(owned),
+            "cleared_neighbors": sorted(resolved_neighbors),
             "restorable": int(mask.sum()),
             "protected_frames": neighbors,
             "mask_digest": hashlib.sha256(mask.tobytes()).hexdigest(),
@@ -86,7 +162,12 @@ def restored(before, after, details, mask):
     ok = int(cleared.sum()) == details["outside_changed_pixels"]
     write(
         after / "restoration.json",
-        {"restored": int(cleared.sum()), "scope_valid": ok, "accepted": False},
+        {
+            "restored": int(cleared.sum()),
+            "cleared_neighbors": frozen.get("cleared_neighbors", []),
+            "scope_valid": ok,
+            "accepted": False,
+        },
     )
     return ok
 

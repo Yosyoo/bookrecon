@@ -92,10 +92,16 @@ def paired_fields(paragraphs, rows, leading):
         if a[2] <= b[0] and min(a[3], b[3]) > max(a[1], b[1]):
             pairs.append((a[0], b[0], b[2]))
     if len(pairs) < 2:
-        raise ValueError("paired style needs at least two aligned pairs of OCR fields")
+        raise ValueError(
+            "paired style needs at least two aligned pairs of OCR fields inside ONE stream "
+            "(group consecutive paired regions into one stream with each pair's left OCR ID in starts, or use style='plain')"
+        )
     x, tab, right = map(median, zip(*pairs, strict=True))
     if max(abs(t - tab) for _, t, _ in pairs) > (right - x) * 0.1:
-        raise ValueError("inconsistent tab evidence")
+        raise ValueError(
+            "inconsistent tab evidence across pairs (if horizontal gaps are uniform while left "
+            "field widths vary, use style='spaced' instead of 'paired', or split streams)"
+        )
     ratio = (tab - x) / (right - x)
     if not 0.1 < ratio < 0.9:
         raise ValueError("ambiguous field widths")
@@ -126,10 +132,16 @@ def spaced_fields(paragraphs, rows, em):
             if gap:
                 pairs[a] = gap / em
     if len(pairs) < 2:
-        raise ValueError("spaced requires at least two horizontal pairs")
+        raise ValueError(
+            "spaced requires at least two horizontal pairs inside ONE stream "
+            "(group consecutive paired regions into one stream with each pair's left OCR ID in starts, or use style='plain')"
+        )
     width = median(pairs.values())
     if width < 0.5 or max(abs(v - width) for v in pairs.values()) > 0.5:
-        raise ValueError("inconsistent gap evidence")
+        raise ValueError(
+            "inconsistent gap evidence across pairs (use style='paired' if right fields share a "
+            "tab stop, or split incompatible lines / use style='plain')"
+        )
     chunks = []
     for ids in paragraphs:
         texts = [rows[i - 1][4] for i in ids]
